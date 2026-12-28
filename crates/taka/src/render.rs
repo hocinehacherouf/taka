@@ -5,6 +5,7 @@
 
 use std::collections::BTreeMap;
 
+use taka_core::engine;
 use taka_core::model::{Fact, Signal, fact};
 use taka_core::policy::{Action, Verdict};
 use taka_core::report::{DependencyReport, Proposal, Report};
@@ -51,23 +52,53 @@ fn counts(by_action: &BTreeMap<Action, usize>) -> String {
 
 pub fn terminal(report: &Report) -> String {
     let mut out = String::new();
+    if report.command != "check" {
+        totals(&mut out, report);
+    }
+    for one in &report.dependencies {
+        if !out.is_empty() {
+            line(&mut out, "");
+        }
+        dependency(&mut out, one);
+    }
+    if !report.errors.is_empty() {
+        line(&mut out, "");
+        line(&mut out, "Errors and unknowns");
+        for error in &report.errors {
+            line(&mut out, &format!("  {}: {}", error.scope, error.message));
+        }
+    }
+    if report.command == "check" {
+        line(&mut out, "");
+        line(&mut out, &answer(report));
+    }
+    out
+}
+
+/// The last line of `check`. A failed source is never a go-ahead, whatever the rules say.
+fn answer(report: &Report) -> String {
+    let refused = report.dependencies.iter().map(|d| d.verdict());
+    match refused.max_by_key(|v| v.action) {
+        Some(v) if v.action > Action::Allow => {
+            format!("Do not download: {} ({})", v.rule, v.origin)
+        }
+        Some(_) if !engine::failed(report) => "OK to download".into(),
+        _ => "Do not download: the check is incomplete".into(),
+    }
+}
+
+fn totals(out: &mut String, report: &Report) {
     let summary = &report.summary;
     line(
-        &mut out,
+        out,
         &format!(
             "{} dependencies, {} unresolved",
             summary.dependencies, summary.unresolved
         ),
     );
-    line(
-        &mut out,
-        &format!("Findings:  {}", counts(&summary.findings)),
-    );
+    line(out, &format!("Findings:  {}", counts(&summary.findings)));
     if report.command == "plan" {
-        line(
-            &mut out,
-            &format!("Proposals: {}", counts(&summary.proposals)),
-        );
+        line(out, &format!("Proposals: {}", counts(&summary.proposals)));
     }
     let each: Vec<_> = summary
         .libyears
@@ -79,7 +110,7 @@ pub fn terminal(report: &Report) -> String {
         each => format!(" ({})", each.join(", ")),
     };
     line(
-        &mut out,
+        out,
         &format!(
             "Libyears:  {:.2}{each}, {} undated",
             summary.libyears_total, summary.undated
@@ -87,21 +118,9 @@ pub fn terminal(report: &Report) -> String {
     );
     if !summary.not_assessed.is_empty() {
         let listed = summary.not_assessed.join(", ");
-        line(&mut out, &format!("Not assessed: {listed}"));
+        line(out, &format!("Not assessed: {listed}"));
     }
-    line(&mut out, &format!("Errors: {}", report.errors.len()));
-    for one in &report.dependencies {
-        line(&mut out, "");
-        dependency(&mut out, one);
-    }
-    if !report.errors.is_empty() {
-        line(&mut out, "");
-        line(&mut out, "Errors and unknowns");
-        for error in &report.errors {
-            line(&mut out, &format!("  {}: {}", error.scope, error.message));
-        }
-    }
-    out
+    line(out, &format!("Errors: {}", report.errors.len()));
 }
 
 /// What a verdict was given without: never to be read as clean.
@@ -153,6 +172,9 @@ fn dependency(out: &mut String, one: &DependencyReport) {
         );
     }
     gaps(out, &one.facts);
+    if let Some(verdict) = &one.adoption {
+        verdict_line(out, "  adoption", verdict);
+    }
     if let Some(shown) = &one.proposal {
         proposal(out, "proposal", shown);
     }

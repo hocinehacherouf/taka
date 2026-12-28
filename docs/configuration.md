@@ -71,7 +71,8 @@ are not supported.
 ## Rules
 
 Each dependency is judged twice by the same ordered list: the reference in use (rules
-with `on: current`), and, in `plan`, each newer version (`on: candidate`). **The first
+with `on: current`), and, in `plan`, each newer version (`on: candidate`; see "Before you
+download" for `check`). **The first
 rule that matches wins.** A rule matches when its `match` and every condition of `when`
 hold. If none matches, the verdict is `review` (`no-rule-matched`). A reference taka
 cannot resolve, such as `${BASE}`, is `review` (`unresolved-reference`).
@@ -85,6 +86,22 @@ cannot resolve, such as `${BASE}`, is `review` (`unresolved-reference`).
 
 A candidate is a newer tag of the same format: as many number parts and the same
 suffix. At most 20 are judged per dependency, newest first.
+
+## Before you download
+
+```sh
+taka check docker nginx:1.27
+taka check github-actions actions/checkout@v4.2.2
+```
+
+`check` judges one named version before you download it, with the configuration of the
+current directory. It judges it twice: by the `on: current` rules, and, as `adoption`, by
+the `on: candidate` rules on its `age`, `vulnerabilities` and `malicious`; the facts about an
+update do not apply. `pinned` does not apply either, as there is no file to pin in. The
+stricter verdict decides.
+
+In this stage it only knows malware that an advisory already lists. There are no such
+records for Docker images, whose contents are `not_assessed`, and few for Actions.
 
 ## Facts and conditions
 

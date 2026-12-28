@@ -12,11 +12,11 @@ use clap::{ArgAction, Parser, Subcommand, ValueEnum};
 use taka_core::actions::GithubActions;
 use taka_core::config::{self, Config};
 use taka_core::docker::Docker;
-use taka_core::ecosystem::{Env, Net};
+use taka_core::ecosystem::{Ecosystem, Env, Net};
 use taka_core::engine::{self, Mode};
 use taka_core::fetch::{CachedFetch, Fetch, FixtureFetch, HttpFetch};
 use taka_core::policy::Action;
-use taka_core::report::Report;
+use taka_core::report::{DependencyReport, Report};
 
 use crate::render::clean;
 
@@ -64,11 +64,23 @@ enum Command {
         #[arg(default_value = ".")]
         path: PathBuf,
     },
+    /// Say whether to download one dependency, from registry metadata only.
+    Check {
+        ecosystem: Kind,
+        /// As written in a file, such as `nginx:1.27` or `actions/checkout@v4.2.2`.
+        reference: String,
+    },
     /// Work with the configuration.
     Config {
         #[command(subcommand)]
         command: ConfigCommand,
     },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum Kind {
+    Docker,
+    GithubActions,
 }
 
 #[derive(Subcommand)]
@@ -108,8 +120,12 @@ fn main() -> ExitCode {
 fn run(cli: &Cli) -> Result<u8, Box<dyn Error>> {
     logging::init(cli.verbose, cli.log_file.as_deref()).map_err(|e| format!("log file: {e}"))?;
     let out = match &cli.command {
-        Command::Scan { path } => return report(cli, path, Mode::Scan),
-        Command::Plan { path } => return report(cli, path, Mode::Plan),
+        Command::Scan { path } => return repository(cli, path, Mode::Scan),
+        Command::Plan { path } => return repository(cli, path, Mode::Plan),
+        Command::Check {
+            ecosystem,
+            reference,
+        } => return check(cli, *ecosystem, reference),
         Command::Config { command } => match command {
             ConfigCommand::Show { path } => show(&load(cli, path)?)?,
             ConfigCommand::Validate { path } => match load(cli, path) {
@@ -149,8 +165,48 @@ fn environment() -> Env {
         .collect()
 }
 
-fn report(cli: &Cli, path: &Path, mode: Mode) -> Result<u8, Box<dyn Error>> {
+fn repository(cli: &Cli, path: &Path, mode: Mode) -> Result<u8, Box<dyn Error>> {
     let config = load(cli, path)?;
+    let docker = Docker::default();
+    let report = report(cli, &config, |net| {
+        engine::run(path, &config, &[&docker, &GithubActions], net, mode)
+    })?;
+    Ok(exit_code(&report, cli.exit_code))
+}
+
+fn check(cli: &Cli, kind: Kind, reference: &str) -> Result<u8, Box<dyn Error>> {
+    // The project's own policy applies.
+    let config = load(cli, Path::new("."))?;
+    let docker = Docker::default();
+    let (ecosystem, form): (&dyn Ecosystem, _) = match kind {
+        Kind::Docker => (&docker, "an image such as `nginx:1.27`"),
+        Kind::GithubActions => (&GithubActions, "`owner/repo@ref`"),
+    };
+    // `docker://` in an action reference names an image, which is not this ecosystem's.
+    let dep = ecosystem
+        .parse_arg(reference)
+        .filter(|dep| dep.ecosystem == ecosystem.id())
+        .ok_or_else(|| format!("`{reference}`: expected {form}"))?;
+    let report = report(cli, &config, |net| {
+        engine::check(dep, &config, ecosystem, net)
+    })?;
+    // Without `--exit-code`: the answer is the point of the command.
+    let refused = |d: &DependencyReport| d.verdict().action > Action::Allow;
+    Ok(if engine::failed(&report) {
+        1
+    } else if report.dependencies.iter().any(refused) {
+        3
+    } else {
+        0
+    })
+}
+
+/// Builds a report over the network and the cache, and prints it.
+fn report(
+    cli: &Cli,
+    config: &Config,
+    build: impl FnOnce(&Net) -> Report,
+) -> Result<Report, Box<dyn Error>> {
     // Test hooks, not for users: `TAKA_TEST_FIXTURES` is a directory of recorded answers
     // that replaces the network, `TAKA_TEST_NOW` an RFC 3339 time that replaces the clock.
     let now = match std::env::var("TAKA_TEST_NOW") {
@@ -174,8 +230,7 @@ fn report(cli: &Cli, path: &Path, mode: Mode) -> Result<u8, Box<dyn Error>> {
         now,
         env: &env,
     };
-    let docker = Docker::default();
-    let report = engine::run(path, &config, &[&docker, &GithubActions], &net, mode);
+    let report = build(&net);
     match cli.format {
         Format::Json => print(&format!("{}\n", serde_json::to_string_pretty(&report)?))?,
         // Drops the colours when stdout is not a terminal or `NO_COLOR` is set.
@@ -185,7 +240,7 @@ fn report(cli: &Cli, path: &Path, mode: Mode) -> Result<u8, Box<dyn Error>> {
             render::terminal(&report)
         ))?,
     }
-    Ok(exit_code(&report, cli.exit_code))
+    Ok(report)
 }
 
 fn print(text: &str) -> io::Result<()> {

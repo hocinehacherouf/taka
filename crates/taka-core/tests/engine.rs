@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use taka_core::actions::GithubActions;
 use taka_core::config;
 use taka_core::docker::Docker;
-use taka_core::ecosystem::{Env, Net};
+use taka_core::ecosystem::{Ecosystem, Env, Net};
 use taka_core::engine::{self, CANDIDATE_CAP, Mode, failed};
 use taka_core::fetch::{CachedFetch, Fetch, FixtureFetch, OFFLINE_MISS};
 use taka_core::model::{Fact, Signal, fact};
@@ -295,4 +295,84 @@ fn digest_is_a_candidate_and_transitive_is_left_alone() {
         .map(|d| d.dependency.name.as_str())
         .collect();
     assert_eq!(names, ["actions/setup-node"]);
+}
+
+/// `taka check` on an action, under the default configuration.
+fn check(arg: &str, fetch: &dyn Fetch) -> DependencyReport {
+    let config = config::load(&fixtures("repos/mixed"), None).unwrap();
+    let net = Net {
+        fetch,
+        github_api_url: &config.github_api_url,
+        now: "2026-12-28T00:00:00Z".parse().unwrap(),
+        env: &Env::new(),
+    };
+    let dep = GithubActions.parse_arg(arg).unwrap();
+    let mut report = engine::check(dep, &config, &GithubActions, &net);
+    assert_eq!(report.command, "check");
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert_eq!(report.dependencies.len(), 1);
+    report.dependencies.remove(0)
+}
+
+fn rulings(one: &DependencyReport) -> [(Action, &str); 2] {
+    [ruling(&one.finding), ruling(one.adoption.as_ref().unwrap())]
+}
+
+#[test]
+fn check_blocks_known_exploited_action() {
+    let one = check("tj-actions/changed-files@v45.0.0", &mixed_with(&[]));
+    assert_eq!(ruling(&one.finding), (Action::Block, "exploited-current"));
+}
+
+#[test]
+fn check_waits_on_a_fresh_version() {
+    let one = check("tj-actions/changed-files@v46.0.1", &mixed_with(&[]));
+    let want = [
+        (Action::Allow, "default-current"),
+        (Action::Wait, "cooldown"),
+    ];
+    assert_eq!(rulings(&one), want);
+}
+
+#[test]
+fn check_allows_an_old_clean_version() {
+    // Unpinned, but there is no file to pin in.
+    let one = check("actions/checkout@v4.2.2", &mixed_with(&[]));
+    let want = [
+        (Action::Allow, "default-current"),
+        (Action::Allow, "default-candidate"),
+    ];
+    assert_eq!(rulings(&one), want);
+}
+
+#[test]
+fn check_flags_a_malicious_record() {
+    let api = "https://api.github.com/repos/some/action";
+    let answer = |url: String, body: Value| json!({"method": "GET", "url": url, "status": 200, "body": body.to_string()});
+    let record = json!({"vulns": [{"id": "MAL-2026-1", "affected": [{
+        "package": {"ecosystem": "GitHub Actions", "name": "some/action"},
+        "versions": ["1.0.0"],
+    }]}]});
+    let fetch = mixed_with(&[
+        answer(
+            api.into(),
+            json!({"full_name": "some/action", "archived": false}),
+        ),
+        answer(
+            format!("{api}/tags?per_page=100"),
+            json!([{"name": "v1.0.0", "commit": {"sha": "d".repeat(40)}}]),
+        ),
+        answer(
+            format!("{api}/releases/tags/v1.0.0"),
+            json!({"published_at": "2026-01-01T00:00:00Z"}),
+        ),
+        json!({"method": "POST", "url": "https://api.osv.dev/v1/query",
+            "body_contains": "some/action", "status": 200, "body": record.to_string()}),
+    ]);
+    let one = check("some/action@v1.0.0", &fetch);
+    let want = [
+        (Action::Block, "malicious-current"),
+        (Action::Block, "malicious-candidate"),
+    ];
+    assert_eq!(rulings(&one), want);
 }

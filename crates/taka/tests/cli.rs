@@ -97,6 +97,61 @@ fn exit_codes() {
 }
 
 #[test]
+fn check_exit_codes_and_last_line() {
+    // The end-of-life source fails, and no rule reads that gap: still not a go-ahead.
+    let eol_down = repo(
+        "index.json",
+        r#"[
+        {"method":"GET","url":"https://registry-1.docker.io/v2/library/nginx/tags/list?n=1000","status":200,"body":"{\"tags\":[\"1.27\"]}"},
+        {"method":"GET","url":"https://hub.docker.com/v2/namespaces/library/repositories/nginx/tags/1.27","status":200,"body":"{\"tag_last_pushed\":\"2026-11-18T00:00:00Z\"}"},
+        {"method":"GET","url":"https://endoflife.date/api/nginx.json","error":"timeout"}]"#,
+    );
+    let http = fixtures("http/mixed");
+    let cases: [(&str, &str, &Path, i32, &str); 6] = [
+        (
+            "github-actions",
+            "tj-actions/changed-files@v45.0.0",
+            &http,
+            3,
+            "Do not download: exploited-current (balanced)",
+        ),
+        (
+            "github-actions",
+            "tj-actions/changed-files@v46.0.1",
+            &http,
+            3,
+            "Do not download: cooldown (balanced)",
+        ),
+        (
+            "github-actions",
+            "actions/checkout@v4.2.2",
+            &http,
+            0,
+            "OK to download",
+        ),
+        (
+            "docker",
+            "nginx:1.27",
+            eol_down.path(),
+            1,
+            "Do not download: the check is incomplete",
+        ),
+        ("docker", "${X}", &http, 1, ""),
+        // An image named as an action is not an action.
+        ("github-actions", "docker://nginx:1.27", &http, 1, ""),
+    ];
+    for (ecosystem, reference, http, want, last) in cases {
+        let output = taka(&["check", ecosystem, reference], http, &[]);
+        let (stdout, stderr) = (text(&output.stdout), text(&output.stderr));
+        assert_eq!(code(&output), want, "{reference}: {stdout}{stderr}");
+        assert_eq!(stdout.lines().last().unwrap_or_default(), last, "{stdout}");
+        if last.is_empty() {
+            assert!(stderr.contains("expected"), "{stderr}");
+        }
+    }
+}
+
+#[test]
 fn terminal_report_shows_rule_and_origin() {
     let output = run(&["plan", &mixed()]);
     let stdout = text(&output.stdout);

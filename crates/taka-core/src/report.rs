@@ -56,6 +56,16 @@ pub struct DependencyReport {
     pub candidates_capped: bool,
 }
 
+impl DependencyReport {
+    /// The stricter of the finding and the adoption verdict; the finding when they tie.
+    pub fn verdict(&self) -> &Verdict {
+        match &self.adoption {
+            Some(adoption) if adoption.action > self.finding.action => adoption,
+            _ => &self.finding,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Proposal {
     pub version: String,

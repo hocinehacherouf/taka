@@ -21,6 +21,7 @@ cargo install --path crates/taka
 ```sh
 taka scan [PATH]              # the dependencies and a verdict on each version in use
 taka plan [PATH]              # the same, with proposed updates
+taka check <ECOSYSTEM> <REF>  # may I download this one?
 taka config show [PATH]       # the merged configuration
 taka config validate [PATH]   # check it
 taka config schema            # its JSON Schema
@@ -40,9 +41,28 @@ tj-actions/changed-files  v45.0.0  .github/workflows/ci.yml:7
             pin 2f7c5bfce28377bc069a65ba478de0a74aa0ca32
 ```
 
-Exit code `1` means an error, including a source that could not be reached. Otherwise it
+For `scan` and `plan`, exit code `1` means an error, including a source that could not be reached. Otherwise it
 is `0`, unless `--exit-code` is given: `3` when a version in use is `review` or `block`,
 else `2` when `plan` shows an update, else `0`.
+
+## Before you download
+
+Ask before a `docker pull`, or before adding an action to a workflow. Only registry
+metadata is read: nothing of the dependency is downloaded.
+
+```sh
+taka check docker nginx:1.27
+taka check github-actions actions/checkout@v4.2.2
+```
+
+The configuration of the current directory applies (or `--config`). The last line is
+`OK to download` or `Do not download`, and the exit code, without `--exit-code`, is `0`
+when allowed, `3` for `wait`, `review` or `block`, and `1` for an error or a source that
+could not be reached.
+
+In this stage `check` only knows malware that an advisory already lists. There are no
+such records for Docker images, and few for Actions: `OK to download` is not proof that
+the content is safe.
 
 Set `GITHUB_TOKEN` to avoid GitHub's low anonymous rate limit.
 [Configuration, credentials and known limits](docs/configuration.md).

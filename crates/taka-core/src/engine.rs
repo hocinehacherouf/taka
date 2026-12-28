@@ -43,7 +43,7 @@ pub fn run(
     mode: Mode,
 ) -> Report {
     let found = discover(root, config, ecosystems);
-    let mut errors: Vec<ReportError> = found
+    let errors: Vec<ReportError> = found
         .errors
         .into_iter()
         .map(|e| ReportError {
@@ -60,6 +60,19 @@ pub fn run(
     let assessed = in_parallel(&covered, |(dep, ecosystem)| {
         assess(dep, config, *ecosystem, net, mode)
     });
+    let command = match mode {
+        Mode::Scan => "scan",
+        Mode::Plan => "plan",
+    };
+    assemble(command, assessed, errors, net)
+}
+
+fn assemble(
+    command: &str,
+    assessed: Vec<Assessed>,
+    mut errors: Vec<ReportError>,
+    net: &Net,
+) -> Report {
     for one in &assessed {
         for message in &one.errors {
             let error = ReportError {
@@ -82,11 +95,7 @@ pub fn run(
     }
     Report {
         schema_version: SCHEMA_VERSION,
-        command: match mode {
-            Mode::Scan => "scan",
-            Mode::Plan => "plan",
-        }
-        .into(),
+        command: command.into(),
         generated_at: net.now,
         summary: summarise(&assessed),
         dependencies: assessed.into_iter().map(|a| a.report).collect(),
@@ -94,9 +103,24 @@ pub fn run(
     }
 }
 
-/// The report on one named dependency, for `taka check`: comes with that command.
-pub fn check(_: Dependency, _: &Config, _: &dyn Ecosystem, _: &Net) -> Report {
-    unimplemented!()
+/// Whether to download one named dependency: its current state, as `run` judges it, and
+/// whether to adopt it, by the candidate rules.
+pub fn check(dep: Dependency, config: &Config, ecosystem: &dyn Ecosystem, net: &Net) -> Report {
+    let mut one = assess(&dep, config, ecosystem, net, Mode::Scan);
+    let report = &mut one.report;
+    // An unresolved reference was not assessed: its verdict stands.
+    if !dep.reference.unresolved {
+        // There is no file to pin it in.
+        report.facts.insert(fact::PINNED, Fact::NotApplicable);
+        report.finding = evaluate(&config.rules, Scope::Current, &dep, &report.facts);
+        // The facts about an update are left out: nothing is being updated.
+        let mut facts = Facts::from([(fact::AGE, age(&report.release_date, net.now))]);
+        for key in [fact::VULNERABILITIES, fact::MALICIOUS] {
+            facts.extend(report.facts.get(key).map(|f| (key, f.clone())));
+        }
+        report.adoption = Some(evaluate(&config.rules, Scope::Candidate, &dep, &facts));
+    }
+    assemble("check", vec![one], Vec::new(), net)
 }
 
 /// Whether something went wrong, other than an answer missing from the cache offline.

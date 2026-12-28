@@ -7,6 +7,7 @@ use std::time::Duration;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
+use serde::Deserialize;
 
 use super::image_ref::{ImageRef, valid_tag};
 use crate::ecosystem::Net;
@@ -190,18 +191,21 @@ pub(super) fn checked_digest(host: &str, digest: Option<&str>) -> Result<String,
         .ok_or_else(|| SourceError::Unexpected(format!("{host}: missing or invalid digest")))
 }
 
+/// The one part of a listing that is read: some registries add a large `manifest` map.
+#[derive(Deserialize)]
+struct TagPage {
+    tags: Option<Vec<String>>,
+}
+
 pub fn list_tags(image: &ImageRef, net: &Net, tokens: &Tokens) -> Result<Vec<String>, SourceError> {
     let mut session = Session::new(image, net, tokens);
     let base = format!("https://{}", session.host);
     let first = session.url("tags/list?n=1000");
-    let pages = json_pages(&base, first, MAX_PAGES, |url| {
+    let pages: Vec<TagPage> = json_pages(&base, first, MAX_PAGES, |url| {
         session.send(Method::Get, url, None, HOUR)
     })?;
-    let names = pages
-        .iter()
-        .flat_map(|page| page["tags"].as_array().into_iter().flatten());
-    let names = names.filter_map(|t| t.as_str()).filter(|t| valid_tag(t));
-    Ok(names.map(String::from).collect())
+    let names = pages.into_iter().filter_map(|page| page.tags).flatten();
+    Ok(names.filter(|t| valid_tag(t)).collect())
 }
 
 pub fn digest_of(

@@ -6,14 +6,18 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use ureq::config::RedirectAuthHeaders;
 use ureq::http::Uri;
 
-/// For one answer, and for all the pages of a listing: parsed JSON takes many times more
-/// memory. The largest known answer, the CISA KEV catalogue, is about 2 MB.
-const MAX_BODY: u64 = 8 * 1024 * 1024;
+/// For one answer, and for all the pages of a tag listing: `gcr.io/distroless/base` sends
+/// 14.5 MB at once.
+const MAX_BODY: u64 = 32 * 1024 * 1024;
+/// For an answer kept as a `Value`, which takes many times more memory than its text. The
+/// largest known one, the CISA KEV catalogue, is about 2 MB.
+const MAX_VALUE: usize = 8 * 1024 * 1024;
 /// The longest a 404 is believed: what is missing may be published later.
 const MISSING_TTL: Duration = Duration::from_secs(3600);
 
@@ -68,7 +72,7 @@ impl fmt::Display for FetchError {
         match self {
             FetchError::Offline => f.write_str(OFFLINE_MISS),
             FetchError::NotHttps(url) => write!(f, "not an https URL: {url}"),
-            FetchError::TooLarge => f.write_str("response larger than 8 MiB"),
+            FetchError::TooLarge => f.write_str("response larger than 32 MiB"),
             FetchError::Timeout => f.write_str("timed out"),
             FetchError::Transport(cause) => f.write_str(cause),
         }
@@ -406,11 +410,20 @@ pub(crate) fn send_json(
 pub(crate) fn transport_error(host: &str, error: FetchError) -> SourceError {
     match error {
         FetchError::Offline => SourceError::Unreachable(OFFLINE_MISS.into()),
+        FetchError::TooLarge => SourceError::Unexpected(format!("{host}: {error}")),
         other => SourceError::Unreachable(format!("{host} unreachable: {other}")),
     }
 }
 
 pub(crate) fn parse_json(host: &str, body: &[u8]) -> Result<serde_json::Value, SourceError> {
+    if body.len() > MAX_VALUE {
+        let text = format!("{host}: response larger than 8 MiB");
+        return Err(SourceError::Unexpected(text));
+    }
+    parse_as(host, body)
+}
+
+fn parse_as<T: DeserializeOwned>(host: &str, body: &[u8]) -> Result<T, SourceError> {
     serde_json::from_slice(body)
         .map_err(|e| SourceError::Unexpected(format!("{host}: invalid JSON: {e}")))
 }
@@ -443,13 +456,14 @@ fn next_page(base: &str, response: &Response) -> Result<Option<String>, SourceEr
     }
 }
 
-/// Every page of a tag listing, following `Link` headers that stay under `base`.
-pub(crate) fn json_pages(
+/// Every page of a tag listing, following `Link` headers that stay under `base`. `T` holds
+/// only what is used of a page.
+pub(crate) fn json_pages<T: DeserializeOwned>(
     base: &str,
     first: String,
     max: usize,
     mut send: impl FnMut(&str) -> Result<Response, SourceError>,
-) -> Result<Vec<serde_json::Value>, SourceError> {
+) -> Result<Vec<T>, SourceError> {
     let mut url = first;
     let mut pages = Vec::new();
     let mut size = 0;
@@ -457,12 +471,9 @@ pub(crate) fn json_pages(
         let response = send(&url)?;
         size += response.body.len() as u64;
         if size > MAX_BODY {
-            return Err(SourceError::Unexpected(format!(
-                "{}: tag list larger than 8 MiB",
-                host_of(base)
-            )));
+            return Err(transport_error(&host_of(base), FetchError::TooLarge));
         }
-        pages.push(parse_json(&host_of(base), &response.body)?);
+        pages.push(parse_as(&host_of(base), &response.body)?);
         match next_page(base, &response)? {
             Some(next) => url = next,
             None => return Ok(pages),
@@ -661,26 +672,28 @@ mod tests {
         }
     }
 
-    /// A hostile registry cannot make a run hold gigabytes of tags.
+    /// A hostile registry cannot make a run hold gigabytes of tags, and a real one, such as
+    /// `gcr.io/distroless`, may list all of its tags in one large page.
     #[test]
     fn pages_share_one_size_limit() {
-        let mut calls = 0;
-        let pages = json_pages(
-            "https://h.example",
-            "https://h.example/1".into(),
-            20,
-            |_| {
+        let list = |page_size: usize, link: &str| {
+            let mut calls = 0;
+            let first = "https://h.example/1".into();
+            let pages = json_pages::<String>("https://h.example", first, 20, |_| {
                 calls += 1;
                 Ok(Response {
                     status: 200,
-                    headers: vec![("link".into(), "</next>; rel=\"next\"".into())],
-                    body: format!("\"{}\"", "a".repeat(3 << 20)).into_bytes(),
+                    headers: vec![("link".into(), link.into())],
+                    body: format!("\"{}\"", "a".repeat(page_size)).into_bytes(),
                 })
-            },
-        );
-        let error = pages.unwrap_err().to_string();
-        assert_eq!(error, "h.example: tag list larger than 8 MiB");
-        assert_eq!(calls, 3);
+            });
+            (pages.map(|p| p.len()).map_err(|e| e.to_string()), calls)
+        };
+        assert_eq!(list(10 << 20, ""), (Ok(1), 1));
+        let error = "h.example: response larger than 32 MiB".to_string();
+        assert_eq!(list(12 << 20, "</next>; rel=\"next\""), (Err(error), 3));
+        let refused = transport_error("h.example", FetchError::TooLarge).to_string();
+        assert_eq!(refused, "h.example: response larger than 32 MiB");
     }
 
     #[test]

@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use jiff::Timestamp;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
+use serde::Deserialize;
 use serde_json::Value;
 use ureq::http::Uri;
 
@@ -80,26 +81,31 @@ fn unexpected(what: &str) -> SourceError {
     SourceError::Unexpected(format!("GitHub API: missing or invalid {what}"))
 }
 
+#[derive(Deserialize)]
+struct Tag {
+    name: String,
+    commit: Commit,
+}
+
+#[derive(Deserialize)]
+struct Commit {
+    sha: String,
+}
+
 /// Every tag, with the commit it points to.
 pub fn tags(repo: &str, net: &Net) -> Result<Vec<Release>, SourceError> {
     let api = base(net)?;
     let first = format!("{api}/repos/{repo}/tags?per_page=100");
-    let pages = json_pages(api, first, MAX_PAGES, |url| get(url, HOUR, net))?;
-    let mut releases = Vec::new();
-    for page in pages {
-        for tag in page.as_array().ok_or_else(|| unexpected("tag list"))? {
-            let name = tag["name"].as_str();
-            let sha = tag["commit"]["sha"].as_str().filter(|s| is_commit(s));
-            let (Some(name), Some(sha)) = (name, sha) else {
-                return Err(unexpected("tag"));
-            };
-            releases.push(Release {
-                version: name.into(),
-                pin: Some(sha.into()),
-            });
-        }
-    }
-    Ok(releases)
+    let pages: Vec<Vec<Tag>> = json_pages(api, first, MAX_PAGES, |url| get(url, HOUR, net))?;
+    let release = |tag: Tag| {
+        is_commit(&tag.commit.sha)
+            .then_some(Release {
+                version: tag.name,
+                pin: Some(tag.commit.sha),
+            })
+            .ok_or_else(|| unexpected("tag"))
+    };
+    pages.into_iter().flatten().map(release).collect()
 }
 
 /// When the release of `tag` was published; `None` when the tag has no release.

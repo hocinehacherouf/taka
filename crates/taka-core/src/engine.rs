@@ -191,7 +191,7 @@ fn assess(
     let pin = reference.pin.as_deref();
     let exact = exact_version(dep, reference.version.as_deref(), pin, &versions);
     let mut facts = ecosystem.current_facts(dep, &versions, net);
-    let advisories = noted(ecosystem.advisories(dep, &versions, net), &mut errors);
+    let advisories = noted(ecosystem.advisories(dep, net), &mut errors);
     errors.extend(listing_error.clone());
     errors.extend(facts.values().filter_map(|f| match f {
         Fact::Unknown(reason) => Some(reason.clone()),

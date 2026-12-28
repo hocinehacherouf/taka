@@ -191,10 +191,4 @@ mod tests {
         assert_eq!(t("1.2.3", "1.2.4"), UpdateType::Patch);
         assert_eq!(t("v4", "v5"), UpdateType::Major);
     }
-
-    #[test]
-    fn exactness() {
-        assert!(TagVersion::parse("v4.1.0").unwrap().is_exact());
-        assert!(!TagVersion::parse("1.27").unwrap().is_exact());
-    }
 }

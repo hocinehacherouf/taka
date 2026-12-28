@@ -89,7 +89,7 @@ impl Ecosystem for GithubActions {
     }
 
     /// Every advisory of the repository: the caller matches them to versions.
-    fn advisories(&self, dep: &Dependency, _: &[Release], net: &Net) -> Signal<Vec<Advisory>> {
+    fn advisories(&self, dep: &Dependency, net: &Net) -> Signal<Vec<Advisory>> {
         match repository_advisories(dep, net) {
             Ok(mut found) => {
                 mark_exploitation(&mut found, net);

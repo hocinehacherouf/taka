@@ -2,19 +2,19 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::io::{self, Read};
+use std::io;
 use std::path::{Component, Path, PathBuf};
 
 use schemars::JsonSchema;
 use serde::Deserialize;
 
 use crate::model::EcosystemId;
+use crate::parse::read_text;
 use crate::policy::{self, Rule, SourcedRule};
 
 const FILE: &str = ".taka.yaml";
 const DEFAULT_PRESET: &str = "balanced";
 const GITHUB_API_URL: &str = "https://api.github.com";
-const MAX_BYTES: u64 = 1024 * 1024;
 /// Bounds the recursion over presets.
 const MAX_DEPTH: usize = 16;
 
@@ -154,22 +154,10 @@ fn resolve_explicit(path: &Path) -> Result<PathBuf, ConfigError> {
 }
 
 fn read(name: &str, path: &Path) -> Result<String, ConfigError> {
-    let meta = path.symlink_metadata().map_err(|e| io_error(name, &e))?;
-    if meta.is_symlink() {
-        return Err(invalid(name, "symlinks are not followed"));
-    }
-    // A FIFO or a device would block or never end.
-    if !meta.is_file() {
-        return Err(invalid(name, "not a regular file"));
-    }
-    let mut bytes = Vec::new();
-    std::fs::File::open(path)
-        .and_then(|file| file.take(MAX_BYTES + 1).read_to_end(&mut bytes))
-        .map_err(|e| io_error(name, &e))?;
-    if bytes.len() as u64 > MAX_BYTES {
-        return Err(invalid(name, "file is larger than 1 MiB"));
-    }
-    String::from_utf8(bytes).map_err(|_| invalid(name, "file is not UTF-8"))
+    read_text(path).map_err(|error| match error.kind() {
+        io::ErrorKind::InvalidData => invalid(name, error.to_string()),
+        _ => io_error(name, &error),
+    })
 }
 
 fn parse(name: &str, text: &str) -> Result<ConfigFile, ConfigError> {
@@ -475,7 +463,11 @@ mod tests {
     fn oversized_file_is_refused() {
         let dir = std::env::temp_dir().join(format!("taka-config-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join(FILE), "#".repeat(MAX_BYTES as usize + 1)).unwrap();
+        std::fs::write(
+            dir.join(FILE),
+            "#".repeat(crate::parse::MAX_BYTES as usize + 1),
+        )
+        .unwrap();
         let result = load(&dir, None);
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(

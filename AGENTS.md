@@ -33,6 +33,7 @@ It is a work in progress, so expect breaking changes until 1.0.
 - `engine`: discovery, sources, facts and policy put together into a report.
 - `fetch`: the only door to the network.
 - `model`: the data every part exchanges.
+- `parse`: reading files and text that are not trusted.
 - `policy`: ordered rules that map facts to a verdict; the first match wins.
 - `report`: the result every renderer reads.
 - `version`: version tags, parsing and comparison.

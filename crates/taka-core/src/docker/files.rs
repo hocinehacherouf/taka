@@ -8,6 +8,7 @@ use serde_saphyr::Spanned;
 
 use crate::docker::image_ref::image_dependency;
 use crate::model::{Dependency, Location};
+use crate::parse::yaml_documents;
 
 fn dependency(raw: &str, path: &Path, line: u32) -> Dependency {
     let location = Location {
@@ -131,20 +132,6 @@ struct Compose {
 struct Service {
     #[serde(default)]
     image: Option<Spanned<String>>,
-}
-
-/// Read with `serde-saphyr`, which bounds alias expansion and nesting: the file
-/// is not trusted.
-pub(crate) fn yaml_documents<T: serde::de::DeserializeOwned>(
-    content: &str,
-) -> Result<Vec<T>, String> {
-    let options = serde_saphyr::options! { with_snippet: false };
-    serde_saphyr::from_multiple_with_options(content, options).map_err(|error| {
-        match error.location() {
-            Some(at) => format!("line {}: {error}", at.line()),
-            None => error.to_string(),
-        }
-    })
 }
 
 /// Every `services.<name>.image`.

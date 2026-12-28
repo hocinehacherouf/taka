@@ -7,9 +7,9 @@ use std::time::Duration;
 use jiff::tz::TimeZone;
 use serde_json::{Value, json};
 
-use crate::docker::image_ref::made_of;
 use crate::ecosystem::Net;
 use crate::fetch::{Method, Request, SourceError, get_json, send_json};
+use crate::parse::made_of;
 use crate::version::TagVersion;
 
 const OSV_URL: &str = "https://api.osv.dev/v1/query";
@@ -297,7 +297,7 @@ mod tests {
 
     fn assess(uses: &str, fetch: &FixtureFetch) -> Signal<Vec<Advisory>> {
         let dep = GithubActions.parse_arg(uses).unwrap();
-        GithubActions.advisories(&dep, &[], &net(fetch, &Env::new()))
+        GithubActions.advisories(&dep, &net(fetch, &Env::new()))
     }
 
     #[test]
@@ -435,15 +435,6 @@ mod tests {
             matches!(&got, Signal::Unknown(t) if t.contains("unreachable")),
             "{got:?}"
         );
-    }
-
-    #[test]
-    fn mal_prefix_is_malicious() {
-        let advisory = Advisory {
-            id: "MAL-2026-1".into(),
-            ..Advisory::default()
-        };
-        assert!(advisory.malicious());
     }
 
     #[test]

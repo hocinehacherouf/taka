@@ -7,8 +7,8 @@ use serde::Deserialize;
 use serde_saphyr::Spanned;
 
 use crate::actions::files::{action_dependency, is_commit};
-use crate::docker::files::yaml_documents;
 use crate::model::{Dependency, EcosystemId, Location, PinSource};
+use crate::parse::yaml_documents;
 
 const VERSION: &str = "v0.0.3";
 

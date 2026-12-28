@@ -8,12 +8,13 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 
-use super::image_ref::{ImageRef, made_of, valid_tag};
+use super::image_ref::{ImageRef, valid_tag};
 use crate::ecosystem::Net;
 use crate::fetch::{
     FetchError, Method, Request, Response, SourceError, auth_for, check_status, get_json, header,
     host_of, json_pages, parse_json, transport_error,
 };
+use crate::parse::made_of;
 
 pub(super) const HOUR: Duration = Duration::from_secs(3600);
 /// For content fetched by digest, which cannot change.

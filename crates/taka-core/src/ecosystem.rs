@@ -46,10 +46,5 @@ pub trait Ecosystem: Sync {
     fn date(&self, dep: &Dependency, version: &str, net: &Net) -> Signal<Dated>;
     /// pinned, moved_tag, eol, archived.
     fn current_facts(&self, dep: &Dependency, versions: &[Release], net: &Net) -> Facts;
-    fn advisories(
-        &self,
-        dep: &Dependency,
-        versions: &[Release],
-        net: &Net,
-    ) -> Signal<Vec<Advisory>>;
+    fn advisories(&self, dep: &Dependency, net: &Net) -> Signal<Vec<Advisory>>;
 }

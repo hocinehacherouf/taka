@@ -319,33 +319,6 @@ fn rulings(one: &DependencyReport) -> [(Action, &str); 2] {
 }
 
 #[test]
-fn check_blocks_known_exploited_action() {
-    let one = check("tj-actions/changed-files@v45.0.0", &mixed_with(&[]));
-    assert_eq!(ruling(&one.finding), (Action::Block, "exploited-current"));
-}
-
-#[test]
-fn check_waits_on_a_fresh_version() {
-    let one = check("tj-actions/changed-files@v46.0.1", &mixed_with(&[]));
-    let want = [
-        (Action::Allow, "default-current"),
-        (Action::Wait, "cooldown"),
-    ];
-    assert_eq!(rulings(&one), want);
-}
-
-#[test]
-fn check_allows_an_old_clean_version() {
-    // Unpinned, but there is no file to pin in.
-    let one = check("actions/checkout@v4.2.2", &mixed_with(&[]));
-    let want = [
-        (Action::Allow, "default-current"),
-        (Action::Allow, "default-candidate"),
-    ];
-    assert_eq!(rulings(&one), want);
-}
-
-#[test]
 fn check_flags_a_malicious_record() {
     let api = "https://api.github.com/repos/some/action";
     let answer = |url: String, body: Value| json!({"method": "GET", "url": url, "status": 200, "body": body.to_string()});

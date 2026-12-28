@@ -1,6 +1,5 @@
 //! Walks a repository and hands each file to the ecosystems.
 
-use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
@@ -10,8 +9,7 @@ use crate::actions::{LOCK_PATH, lockfile};
 use crate::config::Config;
 use crate::ecosystem::Ecosystem;
 use crate::model::{Dependency, EcosystemId};
-
-const MAX_BYTES: u64 = 1024 * 1024;
+use crate::parse::read_text;
 
 /// Something that could not be read, so its dependencies are unknown.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,14 +61,7 @@ pub fn discover(root: &Path, config: &Config, ecosystems: &[&dyn Ecosystem]) -> 
         if matching.is_empty() {
             continue;
         }
-        let content = if kind.is_symlink() {
-            Err("symlinks are not followed".to_string())
-        } else if !kind.is_file() {
-            // A FIFO or a device would block or never end.
-            Err("not a regular file".to_string())
-        } else {
-            read(entry.path())
-        };
+        let content = read_text(entry.path()).map_err(|e| e.to_string());
         if path == Path::new(LOCK_PATH)
             && matching
                 .iter()
@@ -134,17 +125,6 @@ fn ignore_set(patterns: &[String], errors: &mut Vec<FileError>) -> GlobSet {
     })
 }
 
-fn read(path: &Path) -> Result<String, String> {
-    let mut bytes = Vec::new();
-    std::fs::File::open(path)
-        .and_then(|file| file.take(MAX_BYTES + 1).read_to_end(&mut bytes))
-        .map_err(|e| e.to_string())?;
-    if bytes.len() as u64 > MAX_BYTES {
-        return Err("file larger than 1 MiB".to_string());
-    }
-    String::from_utf8(bytes).map_err(|_| "not valid UTF-8".to_string())
-}
-
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -180,6 +160,7 @@ mod tests {
         let root = fixture("docker-basic");
         let mut config = config::load(&root, None).unwrap();
         let all = run(&root, &config);
+        // The fixture's `.gitignore` lists `vendor/`: no such file hides anything.
         assert_eq!(
             paths(&all),
             ["Dockerfile", "compose.yaml", "vendor/Dockerfile"]
@@ -203,14 +184,6 @@ mod tests {
         assert_eq!(found.errors[0].path, Path::new("a["));
         assert!(found.errors[0].message.contains("a["));
         assert!(!found.dependencies.is_empty());
-    }
-
-    #[test]
-    fn gitignored_dockerfile_is_still_found() {
-        // The fixture's `.gitignore` lists `vendor/`.
-        let root = fixture("docker-basic");
-        let found = run(&root, &config::load(&root, None).unwrap());
-        assert!(paths(&found).contains(&"vendor/Dockerfile".to_string()));
     }
 
     #[test]

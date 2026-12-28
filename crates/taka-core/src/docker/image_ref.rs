@@ -1,6 +1,7 @@
 //! Image references: `[registry/]repository[:tag][@sha256:digest]`.
 
 use crate::model::{Dependency, EcosystemId, Location, PinSource, Reference};
+use crate::parse::made_of;
 
 const DOCKER_HUB: &str = "docker.io";
 
@@ -10,13 +11,6 @@ pub struct ImageRef {
     pub repository: String,
     pub tag: Option<String>,
     pub digest: Option<String>,
-}
-
-/// Whether `s` is not empty and holds only ASCII letters, digits and `extra`.
-pub(crate) fn made_of(s: &str, extra: &str) -> bool {
-    !s.is_empty()
-        && s.chars()
-            .all(|c| c.is_ascii_alphanumeric() || extra.contains(c))
 }
 
 pub(crate) fn valid_tag(tag: &str) -> bool {

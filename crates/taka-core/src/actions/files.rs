@@ -1,4 +1,4 @@
-//! Finds the `uses:` references of a workflow or an action.
+//! Finds the `uses:` references and the images of a workflow or an action.
 
 use std::fmt;
 use std::path::Path;
@@ -6,9 +6,9 @@ use std::path::Path;
 use serde::de::{Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_saphyr::Spanned;
 
-use crate::docker::files::yaml_documents;
-use crate::docker::image_ref::{image_dependency, made_of};
+use crate::docker::image_ref::image_dependency;
 use crate::model::{Dependency, EcosystemId, Location, PinSource, Reference};
+use crate::parse::{made_of, yaml_documents};
 
 /// `None` for a local action. Anything else that is not `owner/repo[/path]@ref`
 /// gives an unresolved dependency: the parts end up in API URLs.

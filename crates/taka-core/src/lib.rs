@@ -9,6 +9,7 @@ pub mod ecosystem;
 pub mod engine;
 pub mod fetch;
 pub mod model;
+mod parse;
 pub mod policy;
 pub mod report;
 pub mod version;

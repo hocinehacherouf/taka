@@ -99,7 +99,7 @@ impl Ecosystem for Docker {
         ])
     }
 
-    fn advisories(&self, _: &Dependency, _: &[Release], _: &Net) -> Signal<Vec<Advisory>> {
+    fn advisories(&self, _: &Dependency, _: &Net) -> Signal<Vec<Advisory>> {
         Signal::NotAssessed
     }
 }

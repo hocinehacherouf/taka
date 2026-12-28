@@ -1,6 +1,7 @@
 [
   {"method":"GET","url":"https://registry-1.docker.io/v2/library/nginx/tags/list?n=1000","status":200,"body":"{\"name\":\"library/nginx\",\"tags\":[\"1.26\",\"1.27\",\"1.28\",\"1.28-alpine\",\"latest\"]}"},
   {"method":"HEAD","url":"https://registry-1.docker.io/v2/library/nginx/manifests/1.28","status":200,"headers":{"docker-content-digest":"sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}},
+  {"method":"HEAD","url":"https://registry-1.docker.io/v2/library/nginx/manifests/1.27","status":200,"headers":{"docker-content-digest":"sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"}},
   {"method":"GET","url":"https://hub.docker.com/v2/namespaces/library/repositories/nginx/tags/1.26","status":200,"body":"{\"tag_last_pushed\":\"2026-01-01T00:00:00Z\"}"},
   {"method":"GET","url":"https://hub.docker.com/v2/namespaces/library/repositories/nginx/tags/1.27","status":200,"body":"{\"tag_last_pushed\":\"2026-11-18T00:00:00Z\"}"},
   {"method":"GET","url":"https://hub.docker.com/v2/namespaces/library/repositories/nginx/tags/1.28","status":200,"body":"{\"tag_last_pushed\":\"2026-12-26T00:00:00Z\"}"},

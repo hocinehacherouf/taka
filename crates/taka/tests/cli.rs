@@ -107,7 +107,8 @@ fn check_exit_codes_and_last_line() {
         {"method":"GET","url":"https://endoflife.date/api/nginx.json","error":"timeout"}]"#,
     );
     let http = fixtures("http/mixed");
-    let cases: [(&[&str], &Path, i32, &str); 7] = [
+    let other_digest = format!("nginx:1.27@sha256:{}", "f".repeat(64));
+    let cases: [(&[&str], &Path, i32, &str); 8] = [
         (
             &["github-actions", "tj-actions/changed-files@v45.0.0"],
             &http,
@@ -131,6 +132,13 @@ fn check_exit_codes_and_last_line() {
             eol_down.path(),
             1,
             "Do not download: the check is incomplete",
+        ),
+        // Docker pulls the digest, whose age the tag beside it does not tell.
+        (
+            &["docker", &other_digest],
+            &http,
+            3,
+            "Do not download: age-unknown (balanced)",
         ),
         (&["docker", "${X}"], &http, 1, ""),
         // Offline with nothing cached: a missing answer fails no `scan`, but is no go-ahead.

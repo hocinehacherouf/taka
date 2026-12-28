@@ -108,6 +108,18 @@ fn assemble(
 pub fn check(dep: Dependency, config: &Config, ecosystem: &dyn Ecosystem, net: &Net) -> Report {
     let mut one = assess(&dep, config, ecosystem, net, Mode::Scan);
     let report = &mut one.report;
+    if let (Some(tag), Some(pin)) = (&dep.reference.version, &dep.reference.pin) {
+        // The pin is what gets downloaded: the date of the tag must be its own.
+        let mismatch = match noted(ecosystem.pin_of(&dep, tag, net), &mut one.errors) {
+            Signal::Value(current) if current == *pin => None,
+            Signal::Unknown(reason) => Some(reason),
+            _ => Some("the tag does not point to this digest".into()),
+        };
+        if let Some(reason) = mismatch {
+            report.release_date = Signal::Unknown(reason);
+            one.libyears = None;
+        }
+    }
     // An unresolved reference was not assessed: its verdict stands.
     if !dep.reference.unresolved {
         // There is no file to pin it in.

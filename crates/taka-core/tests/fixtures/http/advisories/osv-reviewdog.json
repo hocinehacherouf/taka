@@ -1,0 +1,22 @@
+{
+ "id": "GHSA-qmg3-hpqr-gqvc",
+ "summary": "Multiple Reviewdog actions were compromised during a specific time period",
+ "aliases": [
+  "CVE-2025-30154"
+ ],
+ "modified": "2025-10-22T19:29:23Z",
+ "affected": [
+  {
+   "package": {
+    "name": "reviewdog/action-setup",
+    "ecosystem": "GitHub Actions"
+   },
+   "versions": [
+    "1"
+   ],
+   "database_specific": {
+    "source": "https://github.com/github/advisory-database/blob/main/advisories/github-reviewed/2025/03/GHSA-qmg3-hpqr-gqvc/GHSA-qmg3-hpqr-gqvc.json"
+   }
+  }
+ ]
+}

@@ -1,17 +1,22 @@
 //! When an image tag was released.
 
+use std::collections::BTreeMap;
+
 use jiff::Timestamp;
 
 use super::image_ref::ImageRef;
 use super::registry::{HOUR, MANIFEST_TYPES, MONTH, Session, Tokens, checked_digest};
+use crate::advisories::eol_cycle;
 use crate::ecosystem::Net;
 use crate::fetch::{SourceError, auth_for, get_json, host_of};
 use crate::model::{DateOrigin, Dated, Fact, Signal};
+use crate::version::TagVersion;
 
 /// No image is older than Docker itself; reproducible builds often say 1970.
 const OLDEST: &str = "2013-01-01T00:00:00Z";
 const MAX_PAGES: usize = 5;
 const PER_PAGE: usize = 100;
+const EOL_MAP: &str = include_str!("../../presets/eol-map.yaml");
 
 fn timestamp(value: &serde_json::Value) -> Option<Timestamp> {
     value.as_str()?.parse().ok()
@@ -132,7 +137,24 @@ pub fn tag_date(image: &ImageRef, tag: &str, net: &Net, tokens: &Tokens) -> Sign
     }
 }
 
+/// The endoflife.date product of a Docker Hub official image.
+fn eol_product(image: &ImageRef) -> Option<String> {
+    let name = image.repository.strip_prefix("library/")?;
+    let mut products: BTreeMap<String, String> =
+        serde_saphyr::from_str(EOL_MAP).expect("a valid preset");
+    products
+        .remove(name)
+        .filter(|_| image.registry == "docker.io")
+}
+
 /// Whether the tag's release line is past its end of life.
-pub fn eol(_: &ImageRef, _: &str, _: &Net) -> Fact {
-    Fact::NotApplicable
+pub fn eol(image: &ImageRef, tag: &str, net: &Net) -> Fact {
+    let (Some(product), Some(version)) = (eol_product(image), TagVersion::parse(tag)) else {
+        return Fact::NotApplicable;
+    };
+    match eol_cycle(&product, &version.parts, net) {
+        Ok(Some(ended)) => Fact::Bool(ended),
+        Ok(None) => Fact::NotApplicable,
+        Err(error) => Fact::Unknown(error.to_string()),
+    }
 }

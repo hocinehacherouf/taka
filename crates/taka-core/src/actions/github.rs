@@ -128,6 +128,14 @@ pub fn archived(repo: &str, net: &Net) -> Result<bool, SourceError> {
         .ok_or_else(|| unexpected("archived flag"))
 }
 
+/// `owner/repo` as GitHub spells it today.
+pub fn full_name(repo: &str, net: &Net) -> Result<String, SourceError> {
+    let repository = record(repo, HOUR, net)?;
+    let name = repository["full_name"].as_str();
+    name.map(String::from)
+        .ok_or_else(|| unexpected("repository name"))
+}
+
 /// The exact version behind a reference, to match advisories and to display.
 pub fn exact_version_for(
     version: Option<&str>,

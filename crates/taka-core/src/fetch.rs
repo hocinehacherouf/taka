@@ -378,8 +378,16 @@ pub fn get_json(
         body: None,
         ttl,
     };
-    let host = host_of(url);
-    let res = fetch.send(&req).map_err(|e| transport_error(&host, e))?;
+    send_json(fetch, &req)
+}
+
+/// The JSON a successful answer to `req` holds.
+pub(crate) fn send_json(
+    fetch: &dyn Fetch,
+    req: &Request,
+) -> Result<serde_json::Value, SourceError> {
+    let host = host_of(&req.url);
+    let res = fetch.send(req).map_err(|e| transport_error(&host, e))?;
     parse_json(&host, &check_status(&host, res)?.body)
 }
 

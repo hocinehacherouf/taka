@@ -4,9 +4,10 @@ pub mod files;
 pub mod github;
 pub mod lockfile;
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use crate::advisories::Advisory;
+use crate::advisories::{self, Advisory};
 use crate::ecosystem::{Ecosystem, Net};
 use crate::fetch::SourceError;
 use crate::model::{
@@ -85,8 +86,62 @@ impl Ecosystem for GithubActions {
         ])
     }
 
-    fn advisories(&self, _: &Dependency, _: &[Release], _: &Net) -> Signal<Vec<Advisory>> {
-        Signal::NotAssessed
+    /// Every advisory of the repository: the caller matches them to versions.
+    fn advisories(&self, dep: &Dependency, _: &[Release], net: &Net) -> Signal<Vec<Advisory>> {
+        match repository_advisories(dep, net) {
+            Ok(mut found) => {
+                mark_exploitation(&mut found, net);
+                Signal::Value(found)
+            }
+            Err(error) => Signal::Unknown(error.to_string()),
+        }
+    }
+}
+
+/// OSV finds a package only under its exact name, so GitHub's spelling is asked for too:
+/// `uses:` ignores case and follows renames.
+fn repository_advisories(dep: &Dependency, net: &Net) -> Result<Vec<Advisory>, SourceError> {
+    let written = repo_of(dep)?;
+    let canonical = github::full_name(written, net)?;
+    let mut found = BTreeMap::new();
+    for name in BTreeSet::from([written, &canonical]) {
+        let advisories = advisories::osv_for_action(name, dep.reference.pin.as_deref(), net)?;
+        for advisory in advisories {
+            // Both spellings may answer a record: keep the answer that has its ranges.
+            let kept = found
+                .entry(advisory.id.clone())
+                .or_insert_with(|| advisory.clone());
+            if kept.ranges.is_empty() && kept.versions.is_empty() {
+                *kept = advisory;
+            }
+        }
+    }
+    Ok(found.into_values().collect())
+}
+
+/// Best effort: without KEV or EPSS the advisories still stand.
+fn mark_exploitation(found: &mut [Advisory], net: &Net) {
+    let cves: Vec<String> = found
+        .iter()
+        .flat_map(|a| &a.aliases)
+        .filter(|alias| alias.starts_with("CVE-"))
+        .cloned()
+        .collect();
+    if cves.is_empty() {
+        return;
+    }
+    let exploited = advisories::kev(net).unwrap_or_else(|error| {
+        log::warn!("known exploited vulnerabilities not checked: {error}");
+        BTreeSet::new()
+    });
+    let scores = advisories::epss(&cves, net).unwrap_or_else(|error| {
+        log::warn!("exploitation probabilities not read: {error}");
+        BTreeMap::new()
+    });
+    for advisory in found {
+        advisory.exploited = advisory.aliases.iter().any(|a| exploited.contains(a));
+        let scored = advisory.aliases.iter().filter_map(|a| scores.get(a));
+        advisory.epss = scored.copied().reduce(f64::max);
     }
 }
 

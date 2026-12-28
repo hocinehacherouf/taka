@@ -1,0 +1,15 @@
+# Docker Hub official image name to endoflife.date product.
+nginx: nginx
+node: nodejs
+python: python
+postgres: postgresql
+redis: redis
+alpine: alpine-linux
+debian: debian
+ubuntu: ubuntu
+golang: go
+php: php
+ruby: ruby
+mysql: mysql
+mariadb: mariadb
+mongo: mongodb

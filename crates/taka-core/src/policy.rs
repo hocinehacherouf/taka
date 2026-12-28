@@ -478,6 +478,54 @@ mod tests {
     }
 
     #[test]
+    fn balanced_hard_case() {
+        let root =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/config/empty");
+        let rules = crate::config::load(&root, None).unwrap().rules;
+        let verdict = |dep: &Dependency, facts: &Facts| {
+            let v = evaluate(&rules, Scope::Candidate, dep, facts);
+            (v.action, v.rule)
+        };
+        let age = |days| Fact::Age {
+            days,
+            origin: DateOrigin::Registry,
+        };
+        let mut young_fix = facts(&[
+            (fact::AGE, age(2)),
+            (fact::FIXES_EXPLOITED, Fact::Bool(true)),
+            (fact::VULNERABILITIES, Fact::Count(0)),
+            (fact::MALICIOUS, Fact::Bool(false)),
+            (fact::UPDATE_TYPE, Fact::Kind(UpdateType::Patch)),
+        ]);
+        assert_eq!(
+            verdict(&dep(), &young_fix),
+            (Action::Allow, "exploited-fix".into())
+        );
+        young_fix.insert(fact::INTRODUCES_VULNERABILITY, Fact::Bool(true));
+        young_fix.insert(fact::VULNERABILITIES, Fact::Count(1));
+        assert_eq!(
+            verdict(&dep(), &young_fix),
+            (Action::Review, "introduces-vulnerability".into())
+        );
+        let image = Dependency {
+            ecosystem: EcosystemId::Docker,
+            ..dep()
+        };
+        let unassessed = facts(&[
+            (fact::VULNERABILITIES, Fact::NotAssessed),
+            (fact::MALICIOUS, Fact::NotAssessed),
+            (fact::FIXES_EXPLOITED, Fact::NotAssessed),
+            (fact::INTRODUCES_VULNERABILITY, Fact::NotAssessed),
+            (fact::AGE, age(30)),
+            (fact::UPDATE_TYPE, Fact::Kind(UpdateType::Minor)),
+        ]);
+        assert_eq!(
+            verdict(&image, &unassessed),
+            (Action::Allow, "default-candidate".into())
+        );
+    }
+
+    #[test]
     fn deserialisation() {
         let r: Rule = serde_json::from_value(json!({
             "name": "unpinned-action",

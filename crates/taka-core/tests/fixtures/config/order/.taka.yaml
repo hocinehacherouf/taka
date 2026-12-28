@@ -1,0 +1,3 @@
+extends: [./a.yaml, strict]
+rules:
+  - { name: mine, action: allow }

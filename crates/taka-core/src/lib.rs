@@ -1,5 +1,6 @@
 //! Core library of taka.
 
+pub mod config;
 pub mod model;
 pub mod policy;
 pub mod version;

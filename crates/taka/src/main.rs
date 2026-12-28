@@ -210,14 +210,16 @@ fn report(
 ) -> Result<Report, Box<dyn Error>> {
     // Test hooks, not for users: `TAKA_TEST_FIXTURES` is a directory of recorded answers
     // that replaces the network, `TAKA_TEST_NOW` an RFC 3339 time that replaces the clock.
-    let now = match std::env::var("TAKA_TEST_NOW") {
-        Ok(now) => now.parse().map_err(|e| format!("TAKA_TEST_NOW: {e}"))?,
-        Err(_) => jiff::Timestamp::now(),
+    // A release build ignores both: they could fake every answer.
+    let hook = |name| std::env::var(name).ok().filter(|_| cfg!(debug_assertions));
+    let now = match hook("TAKA_TEST_NOW") {
+        Some(now) => now.parse().map_err(|e| format!("TAKA_TEST_NOW: {e}"))?,
+        None => jiff::Timestamp::now(),
     };
     let cache = dirs::cache_dir()
         .ok_or("no cache directory: HOME is not set")?
         .join("taka");
-    let fetch: Box<dyn Fetch> = match std::env::var_os("TAKA_TEST_FIXTURES") {
+    let fetch: Box<dyn Fetch> = match hook("TAKA_TEST_FIXTURES") {
         Some(dir) => {
             let fixtures = FixtureFetch::new(Path::new(&dir));
             Box::new(CachedFetch::new(fixtures, cache, cli.offline))

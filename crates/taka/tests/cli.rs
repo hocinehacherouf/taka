@@ -1,4 +1,6 @@
 //! The binary, over the recorded answers of `taka-core`: no network, no real cache.
+// A release build has no test hooks: it would go to the network.
+#![cfg(debug_assertions)]
 
 use std::collections::BTreeMap;
 use std::fs;

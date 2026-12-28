@@ -67,6 +67,16 @@ pub enum DateOrigin {
     Publisher,
 }
 
+impl DateOrigin {
+    /// As written in the configuration and the report.
+    pub fn name(self) -> &'static str {
+        match self {
+            DateOrigin::Registry => "registry",
+            DateOrigin::Publisher => "publisher",
+        }
+    }
+}
+
 /// Why a date is unknown when every source answered and none has one.
 pub const NO_RELEASE_DATE: &str = "no release date available";
 
@@ -184,6 +194,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::policy::Action;
 
     #[test]
     fn fact_serialisation() {
@@ -212,5 +223,20 @@ mod tests {
         assert_eq!(names, json!(named));
         let kind: UpdateType = serde_json::from_value(json!("minor")).unwrap();
         assert_eq!(kind, UpdateType::Minor);
+        for action in [Action::Allow, Action::Wait, Action::Review, Action::Block] {
+            assert_eq!(serde_json::to_value(action).unwrap(), action.name());
+        }
+        for kind in [
+            UpdateType::Major,
+            UpdateType::Minor,
+            UpdateType::Patch,
+            UpdateType::Digest,
+            UpdateType::Pin,
+        ] {
+            assert_eq!(serde_json::to_value(kind).unwrap(), kind.name());
+        }
+        for origin in [DateOrigin::Registry, DateOrigin::Publisher] {
+            assert_eq!(serde_json::to_value(origin).unwrap(), origin.name());
+        }
     }
 }

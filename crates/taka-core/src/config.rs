@@ -352,7 +352,8 @@ mod tests {
     use std::path::PathBuf;
 
     use super::*;
-    use crate::policy::{Action, Scope};
+    use crate::model::{Dependency, Fact, Facts, Reference, fact};
+    use crate::policy::{Action, Scope, evaluate};
 
     fn fixture(case: &str) -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -504,6 +505,34 @@ mod tests {
                 let last = &rules.iter().rfind(|r| r.rule.on == scope).unwrap().rule;
                 assert!(last.when.is_empty(), "{name}");
                 assert_eq!(last.r#match, Default::default(), "{name}");
+            }
+        }
+    }
+
+    /// What could not be checked on the version in use is never clean.
+    #[test]
+    fn presets_review_an_unchecked_current_version() {
+        let dep = Dependency {
+            ecosystem: EcosystemId::GithubActions,
+            name: "actions/checkout".into(),
+            reference: Reference {
+                version: Some("v4".into()),
+                pin: None,
+                pin_source: None,
+                unresolved: false,
+            },
+            location: None,
+            raw: "actions/checkout@v4".into(),
+            transitive: false,
+        };
+        for name in ["balanced", "strict"] {
+            for key in [fact::VULNERABILITIES, fact::EXPLOITED, fact::MOVED_TAG] {
+                let facts = Facts::from([
+                    (fact::PINNED, Fact::Bool(true)),
+                    (key, Fact::Unknown("no answer".into())),
+                ]);
+                let verdict = evaluate(&preset(name).rules, Scope::Current, &dep, &facts);
+                assert_eq!(verdict.action, Action::Review, "{name} {key}");
             }
         }
     }

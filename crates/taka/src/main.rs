@@ -112,10 +112,14 @@ fn run(cli: &Cli) -> Result<u8, Box<dyn Error>> {
         Command::Plan { path } => return report(cli, path, Mode::Plan),
         Command::Config { command } => match command {
             ConfigCommand::Show { path } => show(&load(cli, path)?)?,
-            ConfigCommand::Validate { path } => {
-                load(cli, path)?;
-                "ok\n".into()
-            }
+            ConfigCommand::Validate { path } => match load(cli, path) {
+                Ok(_) => "ok\n".into(),
+                // Bare, so that the line starts with `<file>:<line>:`.
+                Err(error) => {
+                    eprintln!("{}", clean(&error.to_string()));
+                    return Ok(1);
+                }
+            },
             ConfigCommand::Schema => {
                 format!("{}\n", serde_json::to_string_pretty(&config::schema())?)
             }

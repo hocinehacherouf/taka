@@ -32,6 +32,18 @@ pub enum Action {
     Block,
 }
 
+impl Action {
+    /// As written in the configuration and the report.
+    pub fn name(self) -> &'static str {
+        match self {
+            Action::Allow => "allow",
+            Action::Wait => "wait",
+            Action::Review => "review",
+            Action::Block => "block",
+        }
+    }
+}
+
 /// Narrows the dependencies a rule applies to.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]

@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 
-use taka_core::model::{DateOrigin, Fact, Signal, fact};
+use taka_core::model::{Fact, Signal, fact};
 use taka_core::policy::{Action, Verdict};
 use taka_core::report::{DependencyReport, Proposal, Report};
 
@@ -16,15 +16,6 @@ pub fn clean(text: &str) -> String {
             || matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
     };
     text.replace(hidden, "\u{fffd}")
-}
-
-fn word(action: Action) -> &'static str {
-    match action {
-        Action::Allow => "allow",
-        Action::Wait => "wait",
-        Action::Review => "review",
-        Action::Block => "block",
-    }
 }
 
 fn line(out: &mut String, text: &str) {
@@ -40,7 +31,7 @@ fn verdict_line(out: &mut String, label: &str, verdict: &Verdict) {
         Action::Block => anstyle::AnsiColor::Red,
     };
     let style = colour.on_default();
-    let action = word(verdict.action).to_uppercase();
+    let action = verdict.action.name().to_uppercase();
     let rule = clean(&format!("{} ({})", verdict.rule, verdict.origin));
     let label = clean(label);
     out.push_str(&format!("{label}  {style}{action}{style:#}  {rule}\n"));
@@ -50,7 +41,7 @@ fn counts(by_action: &BTreeMap<Action, usize>) -> String {
     let all: Vec<_> = by_action
         .iter()
         .rev()
-        .map(|(action, n)| format!("{n} {}", word(*action)))
+        .map(|(action, n)| format!("{n} {}", action.name()))
         .collect();
     if all.is_empty() {
         return "none".into();
@@ -83,13 +74,15 @@ pub fn terminal(report: &Report) -> String {
         .iter()
         .map(|(id, years)| format!("{} {years:.2}", id.name()))
         .collect();
+    let each = match each.as_slice() {
+        [] => String::new(),
+        each => format!(" ({})", each.join(", ")),
+    };
     line(
         &mut out,
         &format!(
-            "Libyears:  {:.2} ({}), {} undated",
-            summary.libyears_total,
-            each.join(", "),
-            summary.undated
+            "Libyears:  {:.2}{each}, {} undated",
+            summary.libyears_total, summary.undated
         ),
     );
     if !summary.not_assessed.is_empty() {
@@ -172,17 +165,13 @@ fn dependency(out: &mut String, one: &DependencyReport) {
 }
 
 fn proposal(out: &mut String, label: &str, shown: &Proposal) {
-    let kind = format!("{:?}", shown.update_type).to_lowercase();
+    let kind = shown.update_type.name();
     let label = format!("  {label}  {} ({kind})", shown.version);
     verdict_line(out, &label, &shown.verdict);
     let mut details = Vec::new();
     match shown.facts.get(fact::AGE) {
         Some(Fact::Age { days, origin }) => {
-            let origin = match origin {
-                DateOrigin::Registry => "registry",
-                DateOrigin::Publisher => "publisher",
-            };
-            details.push(format!("age {days} days ({origin} date)"));
+            details.push(format!("age {days} days ({} date)", origin.name()));
         }
         Some(Fact::Unknown(reason)) => details.push(format!("age unknown: {reason}")),
         _ => {}

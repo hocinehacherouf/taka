@@ -15,6 +15,9 @@ rules:
   - { name: malicious-current, on: current, when: { malicious: "true" }, action: block }
   - { name: moved-tag, on: current, when: { moved_tag: "true" }, action: block }
   - { name: exploited-current, on: current, when: { exploited: "true" }, action: block }
+  - { name: unknown-vulnerabilities, on: current, when: { vulnerabilities: unknown }, action: review }
+  - { name: unknown-exploitation, on: current, when: { exploited: unknown }, action: review }
+  - { name: unknown-moved-tag, on: current, when: { moved_tag: unknown }, action: review }
   - { name: vulnerable-current, on: current, when: { vulnerabilities: any }, action: review }
   - { name: end-of-life, on: current, when: { eol: "true" }, action: review }
   - { name: archived, on: current, when: { archived: "true" }, action: review }

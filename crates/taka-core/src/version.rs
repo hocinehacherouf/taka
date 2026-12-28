@@ -17,6 +17,19 @@ pub enum UpdateType {
     Pin,
 }
 
+impl UpdateType {
+    /// As written in the configuration and the report.
+    pub fn name(self) -> &'static str {
+        match self {
+            UpdateType::Major => "major",
+            UpdateType::Minor => "minor",
+            UpdateType::Patch => "patch",
+            UpdateType::Digest => "digest",
+            UpdateType::Pin => "pin",
+        }
+    }
+}
+
 /// A tag read as `[v]N[.N]*suffix`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct TagVersion {

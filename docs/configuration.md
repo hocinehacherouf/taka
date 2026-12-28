@@ -140,6 +140,9 @@ rules:
   - { name: malicious-current, on: current, when: { malicious: "true" }, action: block }
   - { name: moved-tag, on: current, when: { moved_tag: "true" }, action: block }
   - { name: exploited-current, on: current, when: { exploited: "true" }, action: block }
+  - { name: unknown-vulnerabilities, on: current, when: { vulnerabilities: unknown }, action: review }
+  - { name: unknown-exploitation, on: current, when: { exploited: unknown }, action: review }
+  - { name: unknown-moved-tag, on: current, when: { moved_tag: unknown }, action: review }
   - { name: vulnerable-current, on: current, when: { vulnerabilities: any }, action: review }
   - { name: end-of-life, on: current, when: { eol: "true" }, action: review }
   - { name: archived, on: current, when: { archived: "true" }, action: review }
@@ -167,6 +170,9 @@ rules:
   - { name: malicious-current, on: current, when: { malicious: "true" }, action: block }
   - { name: moved-tag, on: current, when: { moved_tag: "true" }, action: block }
   - { name: exploited-current, on: current, when: { exploited: "true" }, action: block }
+  - { name: unknown-vulnerabilities, on: current, when: { vulnerabilities: unknown }, action: review }
+  - { name: unknown-exploitation, on: current, when: { exploited: unknown }, action: review }
+  - { name: unknown-moved-tag, on: current, when: { moved_tag: unknown }, action: review }
   - { name: vulnerable-current, on: current, when: { vulnerabilities: any }, action: review }
   - { name: end-of-life, on: current, when: { eol: "true" }, action: review }
   - { name: archived, on: current, when: { archived: "true" }, action: review }
@@ -176,7 +182,7 @@ rules:
 
 ## Credentials
 
-taka reads these environment variables, and no other setting from the environment:
+The settings taka takes from the environment are these:
 
 - `GITHUB_TOKEN`: sent only to `api.github.com`. It is sent to the API of the
   repository's `github.api_url` only when your own environment sets
@@ -194,6 +200,14 @@ export TAKA_REGISTRY_AUTH_WORK='registry.example.com=ci:secret'
 ```
 
 Without `GITHUB_TOKEN`, GitHub allows few requests per hour.
+
+The libraries taka uses read a few variables too:
+
+- `ALL_PROXY`, `HTTPS_PROXY`, `HTTP_PROXY` and `NO_PROXY`, or their lower-case forms: the
+  proxy requests go through. The first of the first three that is set, in that order, is
+  used.
+- `NO_COLOR`, `CLICOLOR`, `CLICOLOR_FORCE` and `TERM`: colours in the terminal report.
+- `HOME` and, on Linux, `XDG_CACHE_HOME`: where the cache is.
 
 ## Cache and offline mode
 

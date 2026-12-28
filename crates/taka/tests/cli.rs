@@ -110,7 +110,8 @@ fn config_validate_reports_file_and_line() {
     let dir = repo(".taka.yaml", "nope: 1\n");
     let output = run(&["config", "validate", path(&dir)]);
     assert_eq!(code(&output), 1);
-    assert!(text(&output.stderr).contains(".taka.yaml:1:"));
+    let stderr = text(&output.stderr);
+    assert!(stderr.starts_with(".taka.yaml:1:"), "{stderr}");
 }
 
 #[test]

@@ -54,14 +54,17 @@ fn compare(a: &[u64], b: &[u64]) -> Ordering {
 
 impl Range {
     /// A bound that is not a version does not narrow the range.
-    fn contains(&self, version: &[u64]) -> bool {
-        let to = |bound: &Option<String>| {
-            let bound = TagVersion::parse(bound.as_deref()?)?;
-            Some(compare(version, &bound.parts))
+    fn contains(&self, version: &TagVersion) -> bool {
+        let parse = |bound: &Option<String>| TagVersion::parse(bound.as_deref()?);
+        let to = |bound: &TagVersion| compare(&version.parts, &bound.parts);
+        // `2.0.0-rc1` comes before a fix in `2.0.0`.
+        let unfixed = |fixed: &TagVersion| {
+            let before = !version.suffix.is_empty() && version.suffix != fixed.suffix;
+            to(fixed).is_lt() || (to(fixed).is_eq() && before)
         };
-        to(&self.introduced).is_none_or(Ordering::is_ge)
-            && to(&self.fixed).is_none_or(Ordering::is_lt)
-            && to(&self.last_affected).is_none_or(Ordering::is_le)
+        parse(&self.introduced).is_none_or(|v| to(&v).is_ge())
+            && parse(&self.fixed).is_none_or(|v| unfixed(&v))
+            && parse(&self.last_affected).is_none_or(|v| to(&v).is_le())
     }
 }
 
@@ -80,7 +83,7 @@ impl Advisory {
         let bare = |v: &str| v.strip_prefix('v').unwrap_or(v).to_string();
         self.versions.iter().any(|v| bare(v) == bare(version))
             || TagVersion::parse(version)
-                .is_some_and(|v| self.ranges.iter().any(|r| r.contains(&v.parts)))
+                .is_some_and(|v| self.ranges.iter().any(|r| r.contains(&v)))
     }
 
     pub fn fixed_in(&self) -> Vec<String> {
@@ -325,6 +328,8 @@ mod tests {
             (&fixed, Some("46.0.0"), None, true),
             (&fixed, Some("v46.0.1"), None, false),
             (&fixed, Some("47.0.0"), None, false),
+            // Released before the fix it is named after.
+            (&fixed, Some("v46.0.1-rc1"), None, true),
             (&last, Some("0.9.0"), None, false),
             (&last, Some("1.2"), None, true),
             (&last, Some("1.2.1"), None, false),

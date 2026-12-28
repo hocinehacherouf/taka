@@ -275,6 +275,8 @@ check is incomplete: `Do not download`, exit code `1`.
   age, archived repositories) are the main protection.
 - A date marked `publisher` can be set by the author of the release, so it is weak proof
   of age. `strict` sends such candidates to review.
+- In a Dockerfile, a line starting with `FROM` inside a heredoc or a continued line is
+  reported as unresolved, because taka cannot tell it from an instruction.
 - The age of an action is the age of its release. A tag moved to a new commit afterwards
   keeps that age, and the metadata does not show the move unless the action is pinned to a
   commit. Pinning is the protection: taka reports the actions that are not pinned.

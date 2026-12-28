@@ -50,10 +50,9 @@ fn open_quote(mut open: Option<char>, word: &str) -> Option<char> {
     open
 }
 
-/// The terminator a word such as `<<EOF` or `<<-"EOF"` announces. A stray quote,
+/// The terminator that `EOF` or `-"EOF"`, written after `<<`, announces. A stray quote,
 /// as in `echo "use <<EOF"`, means the marker is only text.
-fn heredoc_end(word: &str) -> Option<&str> {
-    let end = word.strip_prefix("<<")?;
+fn heredoc_end(end: &str) -> Option<&str> {
     let end = end.strip_prefix('-').unwrap_or(end);
     let end = ['"', '\'']
         .iter()
@@ -79,9 +78,10 @@ fn instructions(content: &str) -> Vec<(u32, String)> {
     let mut first = 0;
     let mut i = 0;
     while i < lines.len() {
-        let line = lines[i].trim_end();
+        // Other blanks after the escape character are text: nothing is continued.
+        let line = lines[i].trim_end_matches([' ', '\t']);
         i += 1;
-        if line.trim_start().starts_with('#') || line.is_empty() {
+        if line.trim_start().starts_with('#') || line.trim().is_empty() {
             continue;
         }
         if text.is_empty() {
@@ -101,12 +101,16 @@ fn instructions(content: &str) -> Vec<(u32, String)> {
                 .any(|k| keyword.eq_ignore_ascii_case(k))
         });
         let mut quote = None;
+        // Whether the word before is `<<` alone.
+        let mut marker = false;
         for word in words.filter(|_| heredocs) {
             let quoted = quote.is_some();
             quote = open_quote(quote, word);
+            let end = word.strip_prefix("<<").or(marker.then_some(word));
+            marker = !quoted && matches!(word, "<<" | "<<-");
             // Without its terminator this is not a heredoc, and nothing is skipped.
             if !quoted
-                && let Some(end) = heredoc_end(word)
+                && let Some(end) = end.and_then(heredoc_end)
                 && let Some(found) = ends.get(end)
                 && let Some(&n) = found.get(found.partition_point(|&n| n < i))
             {
@@ -121,12 +125,30 @@ fn instructions(content: &str) -> Vec<(u32, String)> {
     all
 }
 
+/// The image a `--mount` takes files from.
+fn mount_from(mount: &str) -> Option<&str> {
+    let quotes = ['"', '\''];
+    mount.split(',').find_map(|part| {
+        let (key, value) = part.trim_matches(quotes).split_once('=')?;
+        key.eq_ignore_ascii_case("from")
+            .then_some(value.trim_matches(quotes))
+    })
+}
+
+fn is_from(line: &str) -> bool {
+    let first = line.split_whitespace().next();
+    first.is_some_and(|word| word.eq_ignore_ascii_case("from"))
+}
+
 /// The images of `FROM`, `COPY --from=` and `RUN --mount=from=`, without `scratch` and
-/// earlier stages.
+/// earlier stages. A line that starts with `FROM` and was not read as an instruction is
+/// unresolved: Docker may split the file otherwise.
 pub fn extract_dockerfile(path: &Path, content: &str) -> Vec<Dependency> {
     let mut stages = BTreeSet::new();
     let mut found = Vec::new();
+    let mut read = BTreeSet::new();
     for (line, text) in instructions(content) {
+        read.insert(line);
         let mut words = text.split_whitespace();
         let Some(keyword) = words.next() else {
             continue;
@@ -153,7 +175,7 @@ pub fn extract_dockerfile(path: &Path, content: &str) -> Vec<Dependency> {
             for flag in words.take_while(|w| w.starts_with("--")) {
                 let mount = flag.strip_prefix("--mount=").filter(|_| run);
                 let from = mount
-                    .and_then(|m| m.split(',').find_map(|part| part.strip_prefix("from=")))
+                    .and_then(mount_from)
                     .or(flag.strip_prefix("--from=").filter(|_| copy));
                 if let Some(image) = from
                     && !image.chars().all(|c| c.is_ascii_digit())
@@ -164,6 +186,18 @@ pub fn extract_dockerfile(path: &Path, content: &str) -> Vec<Dependency> {
             }
         }
     }
+    let lines = content.trim_start_matches('\u{feff}').lines();
+    for (line, text) in (1..).zip(lines).filter(|(_, text)| is_from(text)) {
+        if !read.contains(&line) {
+            let raw = text.trim();
+            let why = "inside a heredoc or a continued line: not read as an image";
+            found.push(Dependency {
+                raw: raw.into(),
+                ..dependency(&format!("{raw} ({why})"), path, line)
+            });
+        }
+    }
+    found.sort_by(|a, b| a.location.cmp(&b.location));
     found
 }
 
@@ -244,27 +278,47 @@ mod tests {
             rows(&deps),
             [
                 ("docker.io/library/nginx", Some("1"), 1, false),
+                (
+                    "FROM users (inside a heredoc or a continued line: not read as an image)",
+                    None,
+                    7,
+                    true
+                ),
                 ("docker.io/library/redis", Some("7"), 9, false),
                 ("docker.io/library/alpine", Some("3"), 11, false),
             ]
         );
     }
 
-    /// What could be written to hide the image that comes next.
+    /// What could be written to hide an image: its line gives it, or an unresolved entry.
     #[test]
     fn no_image_is_hidden() {
-        let hidden = |text: &str| {
+        let after = |start: &str| format!("{start}\nFROM evil\nRUN a \\\nEOF\n");
+        let rows = [
+            after("RUN echo \"x <<EOF y\""),
+            after("RUN echo \\ <<EOF"),
+            after("RUN echo ${x:- <<EOF }"),
+            after("RUN echo <<EOF it's"),
+            "RUN cat << EOF\nRUN <<Z\nEOF\nFROM evil\nZ\n".into(),
+            "RUN a \\\u{a0}\nFROM evil\n".into(),
+            "RUN --mount=type=bind,FROM=evil true\n".into(),
+            "RUN --mount=type=bind,\"from=evil\" true\n".into(),
+            "RUN --mount=type=cache,target=/c --mount=type=bind,from=evil,target=/x ls\n".into(),
+            "# syntax=x\n# Escape = `\nWORKDIR C:\\\nFROM evil\n".into(),
+            // Not a directive: it follows a plain comment.
+            "# about\n# escape=`\nRUN a `\nFROM evil\n".into(),
+            // An escaped backslash continues nothing.
+            "RUN echo \\\\\nFROM evil\n".into(),
+        ];
+        let hidden = rows.iter().filter(|text| {
+            let line = text.lines().position(|l| l.contains("evil")).unwrap() as u32 + 1;
             let deps = extract_dockerfile(Path::new("Dockerfile"), text);
-            let found = deps.iter().any(|d| d.name == "docker.io/library/evil");
-            assert!(found, "{text}");
-        };
-        hidden("RUN echo \"x <<EOF y\"\nFROM evil\nRUN a \\\nEOF\n");
-        hidden("# syntax=x\n# Escape = `\nWORKDIR C:\\\nFROM evil\n");
-        // Not a directive: it follows a plain comment.
-        hidden("# about\n# escape=`\nRUN a `\nFROM evil\n");
-        // An escaped backslash continues nothing.
-        hidden("RUN echo \\\\\nFROM evil\n");
-        hidden("RUN --mount=type=cache,target=/c --mount=type=bind,from=evil,target=/x ls\n");
+            let shown = |d: &Dependency| d.name.ends_with("/evil") || d.reference.unresolved;
+            !deps
+                .iter()
+                .any(|d| d.location.as_ref().unwrap().line == line && shown(d))
+        });
+        assert_eq!(hidden.collect::<Vec<_>>(), Vec::<&String>::new());
     }
 
     #[test]

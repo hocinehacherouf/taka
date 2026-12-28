@@ -72,6 +72,11 @@ pub fn update_type(from: &TagVersion, to: &TagVersion) -> UpdateType {
     }
 }
 
+/// A first part such as 20240807 is a snapshot date, not a major version.
+fn date_like(v: &TagVersion) -> bool {
+    matches!(v.parts.first(), Some(10_000_000..=99_999_999))
+}
+
 /// The releases that can replace `current`, newest first.
 pub fn candidates<'a>(current: &str, all: &'a [Release]) -> Vec<&'a Release> {
     let Some(current) = TagVersion::parse(current) else {
@@ -80,7 +85,9 @@ pub fn candidates<'a>(current: &str, all: &'a [Release]) -> Vec<&'a Release> {
     let mut found: Vec<(TagVersion, &Release)> = all
         .iter()
         .filter_map(|r| Some((TagVersion::parse(&r.version)?, r)))
-        .filter(|(v, _)| same_format(v, &current) && newer(v, &current))
+        .filter(|(v, _)| {
+            same_format(v, &current) && date_like(v) == date_like(&current) && newer(v, &current)
+        })
         .collect();
     found.sort_by(|(a, _), (b, _)| b.parts.cmp(&a.parts));
     found.into_iter().map(|(_, r)| r).collect()
@@ -141,6 +148,18 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["v5"]
         );
+
+        let got = |current: &str, tags: &[&str]| -> Vec<String> {
+            let all: Vec<Release> = tags.iter().map(|t| rel(t)).collect();
+            candidates(current, &all)
+                .iter()
+                .map(|r| r.version.clone())
+                .collect()
+        };
+        assert_eq!(got("3", &["4", "20240807"]), ["4"]);
+        assert_eq!(got("20240101", &["20240807", "4"]), ["20240807"]);
+        assert_eq!(got("1.9", &["1.10"]), ["1.10"]);
+        assert_eq!(got("v1.2.3", &["1.3.0"]), ["1.3.0"]);
     }
 
     #[test]

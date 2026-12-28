@@ -226,7 +226,8 @@ impl<F: Fetch> Fetch for CachedFetch<F> {
                 404 => req.ttl.min(MISSING_TTL),
                 _ => req.ttl,
             };
-            if entry.stored_at.elapsed().is_ok_and(|age| age < ttl) {
+            // Offline, an old answer beats none.
+            if self.offline || entry.stored_at.elapsed().is_ok_and(|age| age < ttl) {
                 return Ok(entry.response);
             }
         }
@@ -551,6 +552,15 @@ mod tests {
         let res = fetch.send(&get("https://example.com/a"));
         assert!(matches!(res, Err(FetchError::Offline)));
         assert_eq!(calls(&fetch), 0);
+
+        // What the cache holds answers offline whatever its age.
+        let req = get("https://example.com/missing");
+        cached(&[404], &dir, false).send(&req).unwrap();
+        let path = fetch.path(&req);
+        let mut entry: Entry = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        entry.stored_at -= Duration::from_secs(2 * 3600);
+        std::fs::write(&path, serde_json::to_vec(&entry).unwrap()).unwrap();
+        assert_eq!(fetch.send(&req).unwrap().status, 404);
     }
 
     #[test]

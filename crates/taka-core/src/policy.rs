@@ -203,6 +203,17 @@ pub fn evaluate(rules: &[SourcedRule], scope: Scope, dep: &Dependency, facts: &F
         )
 }
 
+/// The age in days at which the `wait` rule behind `verdict` no longer matches.
+pub fn wait_days(rules: &[SourcedRule], verdict: &Verdict) -> Option<u32> {
+    let decided = rules.iter().find(|s| {
+        s.rule.action == Action::Wait && s.rule.name == verdict.rule && s.origin == verdict.origin
+    })?;
+    match Condition::parse(fact::AGE, decided.rule.when.get(fact::AGE)?)? {
+        Condition::Age(0, max) => max.checked_add(1),
+        _ => None,
+    }
+}
+
 fn applies(rule: &Rule, dep: &Dependency, facts: &Facts) -> bool {
     let m = &rule.r#match;
     m.ecosystem.is_none_or(|e| e == dep.ecosystem)
@@ -307,6 +318,19 @@ mod tests {
             evaluate(&rules, Scope::Candidate, &dep(), &young_plain).rule,
             "cooldown"
         );
+    }
+
+    #[test]
+    fn wait_ends_when_the_age_condition_does() {
+        for (age, want) in [("< 7d", Some(7)), ("<= 7d", Some(8)), ("> 7d", None)] {
+            let rules = [rule("w", Scope::Candidate, &[("age", age)], Action::Wait)];
+            let verdict = Verdict {
+                action: Action::Wait,
+                rule: "w".into(),
+                origin: "test".into(),
+            };
+            assert_eq!(wait_days(&rules, &verdict), want, "{age}");
+        }
     }
 
     #[test]

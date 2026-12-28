@@ -17,6 +17,16 @@ pub enum EcosystemId {
     GithubActions,
 }
 
+impl EcosystemId {
+    /// As written in the configuration and the report.
+    pub fn name(self) -> &'static str {
+        match self {
+            EcosystemId::Docker => "docker",
+            EcosystemId::GithubActions => "github-actions",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 pub struct Location {
     /// Relative to the scanned root.
@@ -195,6 +205,8 @@ mod tests {
         let names =
             serde_json::to_value([EcosystemId::Docker, EcosystemId::GithubActions]).unwrap();
         assert_eq!(names, json!(["docker", "github-actions"]));
+        let named = [EcosystemId::Docker, EcosystemId::GithubActions].map(EcosystemId::name);
+        assert_eq!(names, json!(named));
         let kind: UpdateType = serde_json::from_value(json!("minor")).unwrap();
         assert_eq!(kind, UpdateType::Minor);
     }

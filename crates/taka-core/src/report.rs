@@ -1,0 +1,101 @@
+//! The result every renderer reads.
+
+use std::collections::BTreeMap;
+
+use serde::Serialize;
+
+use crate::advisories::Advisory;
+use crate::model::{Dated, Dependency, EcosystemId, Facts, Signal};
+use crate::policy::{Action, Verdict};
+use crate::version::UpdateType;
+
+/// Changes only when the JSON report breaks its readers.
+pub const SCHEMA_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Report {
+    pub schema_version: u32,
+    pub command: String,
+    pub generated_at: jiff::Timestamp,
+    pub summary: Summary,
+    pub dependencies: Vec<DependencyReport>,
+    pub errors: Vec<ReportError>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct Summary {
+    pub dependencies: usize,
+    pub unresolved: usize,
+    pub findings: BTreeMap<Action, usize>,
+    /// Verdicts on the proposals and on what was held back.
+    pub proposals: BTreeMap<Action, usize>,
+    /// `<ecosystem>: <fact key>`, once each.
+    pub not_assessed: Vec<String>,
+    pub libyears: BTreeMap<EcosystemId, f64>,
+    pub libyears_total: f64,
+    /// Dependencies left out of the libyears for want of a date.
+    pub undated: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct DependencyReport {
+    pub dependency: Dependency,
+    pub exact_version: Option<String>,
+    pub release_date: Signal<Dated>,
+    pub facts: Facts,
+    pub finding: Verdict,
+    /// Whether to adopt the dependency at all. Only `check` answers.
+    pub adoption: Option<Verdict>,
+    /// Those that affect the current reference.
+    pub advisories: Vec<AdvisoryReport>,
+    /// `None` when the versions could not be listed.
+    pub newest: Option<String>,
+    pub proposal: Option<Proposal>,
+    /// The newest candidate, when it is not the proposal.
+    pub held_back: Option<Proposal>,
+    pub candidates_capped: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Proposal {
+    pub version: String,
+    pub pin: Signal<String>,
+    pub update_type: UpdateType,
+    pub facts: Facts,
+    pub verdict: Verdict,
+    /// When a `wait` verdict ends.
+    pub eligible_on: Option<jiff::civil::Date>,
+    /// Ids of the advisories that affect the current reference and not this one.
+    pub fixes: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct AdvisoryReport {
+    pub id: String,
+    pub aliases: Vec<String>,
+    pub summary: String,
+    /// `None` when the list of exploited vulnerabilities could not be read.
+    pub exploited: Option<bool>,
+    pub epss: Option<f64>,
+    pub fixed_in: Vec<String>,
+}
+
+impl From<&Advisory> for AdvisoryReport {
+    fn from(advisory: &Advisory) -> Self {
+        AdvisoryReport {
+            id: advisory.id.clone(),
+            aliases: advisory.aliases.clone(),
+            summary: advisory.summary.clone(),
+            exploited: advisory.exploited,
+            epss: advisory.epss,
+            fixed_in: advisory.fixed_in(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ReportError {
+    /// A file path, a dependency name or a source name.
+    pub scope: String,
+    pub message: String,
+}

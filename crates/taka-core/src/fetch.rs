@@ -256,6 +256,8 @@ struct Fixture {
     url: String,
     /// Matches only requests with (or without) an `Authorization` header.
     authorized: Option<bool>,
+    /// Matches only requests whose body contains this text.
+    body_contains: Option<String>,
     #[serde(default)]
     status: u16,
     #[serde(default)]
@@ -297,10 +299,16 @@ impl Fetch for FixtureFetch {
         self.requests.lock().unwrap().push(req.clone());
         let method = req.method.as_str();
         let authorized = header_values(req, "authorization").next().is_some();
+        let sent = String::from_utf8_lossy(req.body.as_deref().unwrap_or_default());
         let fixture = self
             .fixtures
             .iter()
             .filter(|f| f.authorized.is_none_or(|a| a == authorized))
+            .filter(|f| {
+                f.body_contains
+                    .as_deref()
+                    .is_none_or(|text| sent.contains(text))
+            })
             .find(|f| f.method == method && f.url == req.url)
             .ok_or_else(|| FetchError::Transport(format!("no fixture for {method} {}", req.url)))?;
         match fixture.error.as_deref() {

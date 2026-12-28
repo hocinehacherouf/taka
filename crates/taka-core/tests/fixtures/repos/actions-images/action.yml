@@ -1,0 +1,4 @@
+name: docker
+runs:
+  using: docker
+  image: docker://alpine:3.19

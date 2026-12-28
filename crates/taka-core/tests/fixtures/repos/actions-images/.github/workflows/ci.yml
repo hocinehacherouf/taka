@@ -1,0 +1,16 @@
+on: push
+jobs:
+  short:
+    runs-on: ubuntu-latest
+    container: node:20
+    services:
+      db:
+        image: postgres:16.2
+  long:
+    runs-on: ubuntu-latest
+    container:
+      image: ghcr.io/astral-sh/uv:0.4.0
+  variable:
+    runs-on: ubuntu-latest
+    container: ${{ matrix.image }}
+    services: ${{ fromJSON(needs.setup.outputs.services) }}

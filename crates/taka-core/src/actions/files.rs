@@ -74,38 +74,106 @@ fn comment_version(uses: &str, line_text: &str) -> Option<String> {
         .then(|| word.to_string())
 }
 
-/// Every string under a `uses` key, at any depth.
+/// The `uses` and images of a workflow or an action.
 pub fn extract_workflow(path: &Path, content: &str) -> Result<Vec<Dependency>, String> {
     let lines: Vec<&str> = content.lines().collect();
-    let mut found: Vec<Dependency> = yaml_documents::<Node>(content)?
-        .into_iter()
-        .flat_map(Node::into_uses)
-        .filter_map(|(uses, line)| {
-            let text = (line as usize).checked_sub(1).and_then(|n| lines.get(n));
-            let location = Location {
-                path: path.to_path_buf(),
-                line,
-            };
-            action_dependency(&uses, text.copied().unwrap_or(""), Some(location))
+    let at = |line| {
+        Some(Location {
+            path: path.to_path_buf(),
+            line,
         })
-        .collect();
+    };
+    let mut found = Vec::new();
+    for document in yaml_documents::<Node>(content)? {
+        let mut uses = Vec::new();
+        document.uses(&mut uses);
+        found.extend(uses.into_iter().filter_map(|(uses, line)| {
+            let text = (line as usize).checked_sub(1).and_then(|n| lines.get(n));
+            action_dependency(uses, text.copied().unwrap_or(""), at(line))
+        }));
+        found.extend(
+            job_images(&document)
+                .into_iter()
+                .map(|(image, line)| image_dependency(image, at(line))),
+        );
+        // Any other value of an action's `runs.image` is a file of the repository.
+        let runs = document.get("runs").and_then(|(runs, _)| runs.get("image"));
+        if let Some((Node::Text(image), line)) = runs
+            && let Some(image) = image.strip_prefix("docker://")
+        {
+            found.push(image_dependency(image, at(line)));
+        }
+    }
     found.sort_by(|a, b| a.location.cmp(&b.location));
     // Steps that share an anchor are one place in the file.
     found.dedup();
     Ok(found)
 }
 
-/// A YAML value reduced to what is looked for: its text, or the `uses` below it.
+/// The `container` and `services` of every job.
+fn job_images(document: &Node) -> Vec<(&str, u32)> {
+    let mut images = Vec::new();
+    let jobs = document.get("jobs").map(|(jobs, _)| jobs.entries());
+    for (_, job, _) in jobs.unwrap_or_default() {
+        images.extend(job.get("container").and_then(image_of));
+        match job.get("services") {
+            // An expression that gives all the services: not knowing them is reported.
+            Some((Node::Text(all), line)) => images.push((all.as_str(), line)),
+            Some((services, _)) => {
+                let each = services.entries().iter();
+                images.extend(each.filter_map(|(_, service, line)| image_of((service, *line))));
+            }
+            None => {}
+        }
+    }
+    images
+}
+
+/// A container or a service: the image itself, or a mapping with `image`.
+fn image_of((node, line): (&Node, u32)) -> Option<(&str, u32)> {
+    match node {
+        Node::Text(image) => Some((image, line)),
+        _ => match node.get("image")? {
+            (Node::Text(image), line) => Some((image, line)),
+            _ => None,
+        },
+    }
+}
+
+/// A YAML value reduced to what is looked at: texts, and where each entry is written.
 enum Node {
     Text(String),
-    Other(Vec<(String, u32)>),
+    Seq(Vec<Node>),
+    Map(Vec<(String, Node, u32)>),
+    Other,
 }
 
 impl Node {
-    fn into_uses(self) -> Vec<(String, u32)> {
+    fn entries(&self) -> &[(String, Node, u32)] {
         match self {
-            Node::Text(_) => Vec::new(),
-            Node::Other(uses) => uses,
+            Node::Map(entries) => entries,
+            _ => &[],
+        }
+    }
+
+    fn get(&self, key: &str) -> Option<(&Node, u32)> {
+        let found = self.entries().iter().find(|(k, ..)| k == key);
+        found.map(|(_, value, line)| (value, *line))
+    }
+
+    /// Every string under a `uses` key, at any depth.
+    fn uses<'a>(&'a self, found: &mut Vec<(&'a str, u32)>) {
+        match self {
+            Node::Seq(items) => items.iter().for_each(|item| item.uses(found)),
+            Node::Map(entries) => {
+                for (key, value, line) in entries {
+                    match value {
+                        Node::Text(text) if key == "uses" => found.push((text, *line)),
+                        _ => value.uses(found),
+                    }
+                }
+            }
+            Node::Text(_) | Node::Other => {}
         }
     }
 }
@@ -130,27 +198,27 @@ impl<'de> Visitor<'de> for NodeVisitor {
     }
 
     fn visit_bool<E>(self, _: bool) -> Result<Node, E> {
-        Ok(Node::Other(Vec::new()))
+        Ok(Node::Other)
     }
 
     fn visit_i64<E>(self, _: i64) -> Result<Node, E> {
-        Ok(Node::Other(Vec::new()))
+        Ok(Node::Other)
     }
 
     fn visit_u64<E>(self, _: u64) -> Result<Node, E> {
-        Ok(Node::Other(Vec::new()))
+        Ok(Node::Other)
     }
 
     fn visit_f64<E>(self, _: f64) -> Result<Node, E> {
-        Ok(Node::Other(Vec::new()))
+        Ok(Node::Other)
     }
 
     fn visit_unit<E>(self) -> Result<Node, E> {
-        Ok(Node::Other(Vec::new()))
+        Ok(Node::Other)
     }
 
     fn visit_bytes<E>(self, _: &[u8]) -> Result<Node, E> {
-        Ok(Node::Other(Vec::new()))
+        Ok(Node::Other)
     }
 
     fn visit_some<D: Deserializer<'de>>(self, deserializer: D) -> Result<Node, D::Error> {
@@ -162,29 +230,27 @@ impl<'de> Visitor<'de> for NodeVisitor {
     }
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Node, A::Error> {
-        let mut uses = Vec::new();
-        while let Some(item) = seq.next_element::<Node>()? {
-            uses.extend(item.into_uses());
+        let mut items = Vec::new();
+        while let Some(item) = seq.next_element()? {
+            items.push(item);
         }
-        Ok(Node::Other(uses))
+        Ok(Node::Seq(items))
     }
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Node, A::Error> {
-        let mut uses = Vec::new();
+        let mut entries = Vec::new();
         while let Some(key) = map.next_key::<Node>()? {
-            if matches!(&key, Node::Text(k) if k == "uses") {
-                let value = map.next_value::<Spanned<Node>>()?;
-                // Where the text is written, which for an alias is the anchor.
-                let line = u32::try_from(value.defined.line()).unwrap_or(u32::MAX);
-                match value.value {
-                    Node::Text(text) => uses.push((text, line)),
-                    Node::Other(below) => uses.extend(below),
-                }
-            } else {
-                uses.extend(map.next_value::<Node>()?.into_uses());
-            }
+            let value = map.next_value::<Spanned<Node>>()?;
+            // Where the text is written, which for an alias is the anchor.
+            let line = u32::try_from(value.defined.line()).unwrap_or(u32::MAX);
+            // A key that is not text names nothing looked for, but its value is still read.
+            let key = match key {
+                Node::Text(key) => key,
+                _ => String::new(),
+            };
+            entries.push((key, value.value, line));
         }
-        Ok(Node::Other(uses))
+        Ok(Node::Map(entries))
     }
 }
 
@@ -226,6 +292,91 @@ mod tests {
         assert_eq!(deps[0].reference.pin_source, Some(PinSource::Inline));
         assert_eq!(deps[1].reference.pin, None);
         assert!(deps[5].reference.unresolved);
+    }
+
+    #[test]
+    fn images_of_containers_services_and_action_metadata() {
+        macro_rules! fixture {
+            ($path:literal) => {
+                (
+                    $path,
+                    include_str!(concat!("../../tests/fixtures/repos/actions-images/", $path)),
+                )
+            };
+        }
+        let rows: Vec<_> = [
+            fixture!(".github/workflows/ci.yml"),
+            fixture!("action.yml"),
+            fixture!("composite/action.yaml"),
+            fixture!("local/action.yml"),
+        ]
+        .into_iter()
+        .flat_map(|(path, text)| extract_workflow(Path::new(path), text).unwrap())
+        .map(|d| {
+            let at = d.location.unwrap();
+            let path = at.path.display().to_string();
+            let unresolved = d.reference.unresolved;
+            (
+                path,
+                at.line,
+                d.ecosystem,
+                d.name,
+                d.reference.version,
+                unresolved,
+            )
+        })
+        .collect();
+        let (actions, docker) = (EcosystemId::GithubActions, EcosystemId::Docker);
+        let ci = ".github/workflows/ci.yml";
+        let want = [
+            (ci, 5, docker, "docker.io/library/node", Some("20"), false),
+            (
+                ci,
+                8,
+                docker,
+                "docker.io/library/postgres",
+                Some("16.2"),
+                false,
+            ),
+            (ci, 12, docker, "ghcr.io/astral-sh/uv", Some("0.4.0"), false),
+            (ci, 15, docker, "${{ matrix.image }}", None, true),
+            (
+                ci,
+                16,
+                docker,
+                "${{ fromJSON(needs.setup.outputs.services) }}",
+                None,
+                true,
+            ),
+            (
+                "action.yml",
+                4,
+                docker,
+                "docker.io/library/alpine",
+                Some("3.19"),
+                false,
+            ),
+            (
+                "composite/action.yaml",
+                5,
+                actions,
+                "actions/checkout",
+                Some("v4"),
+                false,
+            ),
+        ]
+        .map(|(path, line, ecosystem, name, version, unresolved)| {
+            let version = version.map(str::to_string);
+            (
+                path.to_string(),
+                line,
+                ecosystem,
+                name.to_string(),
+                version,
+                unresolved,
+            )
+        });
+        assert_eq!(rows, want);
     }
 
     #[test]

@@ -10,6 +10,19 @@ taka config validate [PATH]   # "ok", or <file>:<line>: <message>
 taka config show [PATH]       # the merged configuration, with the origin of each rule
 ```
 
+## What is read
+
+| File | Docker images | Actions |
+| --- | --- | --- |
+| `Dockerfile`, `Dockerfile.*`, `*.Dockerfile` | `FROM`, `COPY --from=` | |
+| `compose.yaml`, `compose.yml`, `docker-compose*.yaml` or `.yml` | `services.<name>.image` | |
+| `.github/workflows/*.yml` or `.yaml` | `jobs.<id>.container` (or its `image`), `jobs.<id>.services.<name>.image`, `uses: docker://…` | `uses`, including reusable workflows |
+| `action.yml` or `action.yaml`, at any depth | `runs.image: docker://…`, `uses: docker://…` | `runs.steps[].uses` |
+| `.github/workflows/actions.lock` | | locked commits and transitive actions |
+
+Local `./` references and a `runs.image` that names a file are skipped. An image or
+reference written with a variable or `${{ … }}` is reported as unresolved.
+
 ## Keys
 
 ```yaml

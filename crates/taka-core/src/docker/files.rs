@@ -17,10 +17,29 @@ fn dependency(raw: &str, path: &Path, line: u32) -> Dependency {
     image_dependency(raw, Some(location))
 }
 
+/// The terminator a word such as `<<EOF` or `<<-"EOF"` announces. A stray quote,
+/// as in `echo "use <<EOF"`, means the marker is only text.
+fn heredoc_end(word: &str) -> Option<&str> {
+    let end = word.strip_prefix("<<")?;
+    let end = end.strip_prefix('-').unwrap_or(end);
+    let end = ['"', '\'']
+        .iter()
+        .find_map(|&q| end.strip_prefix(q)?.strip_suffix(q))
+        .unwrap_or(end);
+    let name = end.starts_with(|c: char| c.is_ascii_alphabetic())
+        && end.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    name.then_some(end)
+}
+
 /// The instructions with their first line, continuations joined, comments and
 /// heredoc bodies left out.
 fn instructions(content: &str) -> Vec<(u32, String)> {
     let lines: Vec<&str> = content.trim_start_matches('\u{feff}').lines().collect();
+    // Where each line's text occurs, so that looking for a terminator stays cheap.
+    let mut ends: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    for (n, line) in lines.iter().enumerate() {
+        ends.entry(line.trim()).or_default().push(n);
+    }
     let mut all = Vec::new();
     let mut text = String::new();
     let mut first = 0;
@@ -39,16 +58,19 @@ fn instructions(content: &str) -> Vec<(u32, String)> {
             continue;
         }
         text.push_str(line);
-        for word in text.split_whitespace() {
-            let Some(end) = word.strip_prefix("<<") else {
-                continue;
-            };
-            let end = end.trim_start_matches('-').trim_matches(['"', '\'']);
+        let mut words = text.split_whitespace();
+        let heredocs = words.next().is_some_and(|keyword| {
+            ["run", "copy", "add"]
+                .iter()
+                .any(|k| keyword.eq_ignore_ascii_case(k))
+        });
+        for word in words.filter(|_| heredocs) {
             // Without its terminator this is not a heredoc, and nothing is skipped.
-            if end.starts_with(|c: char| c.is_ascii_alphabetic())
-                && let Some(n) = lines[i..].iter().position(|l| l.trim() == end)
+            if let Some(end) = heredoc_end(word)
+                && let Some(found) = ends.get(end)
+                && let Some(&n) = found.get(found.partition_point(|&n| n < i))
             {
-                i += n + 1;
+                i = n + 1;
             }
         }
         all.push((first, std::mem::take(&mut text)));
@@ -180,13 +202,15 @@ mod tests {
     #[test]
     fn dockerfile_syntax() {
         let text = "from \\\n  # comment\n  nginx:1 as Web\nFROM web\nCOPY --from=0 a b\n\
-                    RUN <<EOF\nFROM users\nEOF\ncopy --link --from=redis:7 a b\n";
+                    RUN <<EOF\nFROM users\nEOF\ncopy --link --from=redis:7 a b\n\
+                    RUN echo \"<<EOF\"\nFROM alpine:3\n";
         let deps = extract_dockerfile(Path::new("Dockerfile"), text);
         assert_eq!(
             rows(&deps),
             [
                 ("docker.io/library/nginx", Some("1"), 1, false),
                 ("docker.io/library/redis", Some("7"), 9, false),
+                ("docker.io/library/alpine", Some("3"), 11, false),
             ]
         );
     }

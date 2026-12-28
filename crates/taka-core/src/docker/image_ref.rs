@@ -40,8 +40,14 @@ pub fn parse_image(s: &str) -> Option<ImageRef> {
         Some((host, rest)) if host == "localhost" || host.contains(['.', ':']) => (host, rest),
         _ => (DOCKER_HUB, name),
     };
-    let part = |p: &str| made_of(p, "._-") && p != "." && p != "..";
-    if !made_of(registry, ".:-[]") || !repository.split('/').all(part) {
+    // Docker Hub's other names.
+    let registry = match registry {
+        "index.docker.io" | "registry-1.docker.io" => DOCKER_HUB,
+        other => other,
+    };
+    let dots = |p: &str| p == "." || p == "..";
+    let part = |p: &str| made_of(p, "._-") && !dots(p);
+    if dots(registry) || !made_of(registry, ".:-[]") || !repository.split('/').all(part) {
         return None;
     }
     let repository = if registry == DOCKER_HUB && !repository.contains('/') {
@@ -140,6 +146,22 @@ mod tests {
                 Some("sha256:abc"),
             ),
         ];
+        let cases = cases.into_iter().chain([
+            (
+                "index.docker.io/nginx",
+                "docker.io",
+                "library/nginx",
+                Some("latest"),
+                None,
+            ),
+            (
+                "registry-1.docker.io/bitnami/redis:7",
+                "docker.io",
+                "bitnami/redis",
+                Some("7"),
+                None,
+            ),
+        ]);
         for (text, registry, repository, tag, digest) in cases {
             let want = ImageRef {
                 registry: registry.into(),
@@ -164,6 +186,7 @@ mod tests {
             "nginx@md5:abc",
             "nginx@sha256:",
             "user@ghcr.io/x",
+            "../x",
         ] {
             assert_eq!(parse_image(text), None, "{text}");
         }

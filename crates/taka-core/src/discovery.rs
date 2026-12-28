@@ -25,8 +25,7 @@ pub struct Discovered {
     pub errors: Vec<FileError>,
 }
 
-/// Symlinks are never followed. The repository's own `.gitignore` files apply,
-/// nothing from outside `root` does.
+/// Symlinks are never followed. Only `ignore.paths` and `.git` exclude files.
 pub fn discover(root: &Path, config: &Config, ecosystems: &[&dyn Ecosystem]) -> Discovered {
     let mut found = Discovered::default();
     let ignored = ignore_set(&config.ignore_paths, &mut found.errors);
@@ -35,13 +34,9 @@ pub fn discover(root: &Path, config: &Config, ecosystems: &[&dyn Ecosystem]) -> 
         .filter(|e| config.enabled.get(&e.id()) != Some(&false))
         .collect();
     let walk = WalkBuilder::new(root)
-        .hidden(false)
+        // No ignore file applies: one could hide a file that git tracks.
+        .standard_filters(false)
         .follow_links(false)
-        .parents(false)
-        .ignore(false)
-        .git_global(false)
-        .git_exclude(false)
-        .require_git(false)
         .filter_entry(|entry| entry.file_name() != ".git")
         .build();
     for entry in walk {
@@ -188,6 +183,14 @@ mod tests {
         assert_eq!(found.errors[0].path, Path::new("a["));
         assert!(found.errors[0].message.contains("a["));
         assert!(!found.dependencies.is_empty());
+    }
+
+    #[test]
+    fn gitignored_dockerfile_is_still_found() {
+        // The fixture's `.gitignore` lists `vendor/`.
+        let root = fixture("docker-basic");
+        let found = run(&root, &config::load(&root, None).unwrap());
+        assert!(paths(&found).contains(&"vendor/Dockerfile".to_string()));
     }
 
     #[test]

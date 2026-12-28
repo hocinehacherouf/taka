@@ -24,7 +24,7 @@ const MAX_PAGES: usize = 10;
 const PATH_SEGMENT: &AsciiSet = &NON_ALPHANUMERIC.remove(b'.').remove(b'-').remove(b'_');
 
 /// The API URL comes from the scanned repository: refused when it names no host, or a user.
-fn base<'a>(net: &Net<'a>) -> Result<&'a str, SourceError> {
+pub(crate) fn base<'a>(net: &Net<'a>) -> Result<&'a str, SourceError> {
     let api = net.github_api_url.trim_end_matches('/');
     let usable = api.parse::<Uri>().is_ok_and(|url| {
         url.authority()
@@ -35,7 +35,7 @@ fn base<'a>(net: &Net<'a>) -> Result<&'a str, SourceError> {
         .ok_or_else(|| SourceError::Unexpected("not a usable GitHub API URL".into()))
 }
 
-fn get(url: &str, ttl: Duration, net: &Net) -> Result<Response, SourceError> {
+pub(crate) fn get(url: &str, ttl: Duration, net: &Net) -> Result<Response, SourceError> {
     let host = host_of(net.github_api_url);
     let token = net.github_token();
     let mut headers = auth_for(url, &host, token);

@@ -6,9 +6,10 @@ use jiff::Timestamp;
 
 use super::image_ref::ImageRef;
 use super::registry::{HOUR, MANIFEST_TYPES, MONTH, Session, Tokens, checked_digest};
+use crate::actions::github;
 use crate::advisories::eol_cycle;
 use crate::ecosystem::Net;
-use crate::fetch::{SourceError, auth_for, get_json, host_of};
+use crate::fetch::{SourceError, get_json, host_of, parse_json};
 use crate::model::{DateOrigin, Dated, Fact, NO_RELEASE_DATE, Signal};
 use crate::version::TagVersion;
 
@@ -59,24 +60,18 @@ fn hub_date(image: &ImageRef, tag: &str, net: &Net) -> Result<Option<Timestamp>,
 }
 
 /// The GitHub Packages API: the only way to a server-side date on `ghcr.io`.
-fn ghcr_date(
-    image: &ImageRef,
-    tag: &str,
-    net: &Net,
-    token: &str,
-) -> Result<Option<Timestamp>, SourceError> {
+fn ghcr_date(image: &ImageRef, tag: &str, net: &Net) -> Result<Option<Timestamp>, SourceError> {
     let Some((owner, name)) = image.repository.split_once('/') else {
         return Ok(None);
     };
     let name = name.replace('/', "%2F");
-    let api = net.github_api_url;
+    let api = github::base(net)?;
     let page = |kind: &str, number: usize| {
         let url = format!(
             "{api}/{kind}/{owner}/packages/container/{name}/versions\
              ?per_page={PER_PAGE}&page={number}"
         );
-        let headers = auth_for(&url, &host_of(api), Some(token));
-        get_json(net.fetch, &url, headers, HOUR)
+        parse_json(&host_of(api), &github::get(&url, HOUR, net)?.body)
     };
     let mut kind = "orgs";
     for number in 1..=MAX_PAGES {
@@ -101,39 +96,32 @@ fn ghcr_date(
     Ok(None)
 }
 
-/// The registry's own date when it has one, else the publisher's.
+/// The registry's own date, or the publisher's when the registry has none. A registry that
+/// fails to answer gives an unknown date: the publisher can write any.
 pub fn tag_date(image: &ImageRef, tag: &str, net: &Net, tokens: &Tokens) -> Signal<Dated> {
     let registry = match image.registry.as_str() {
-        "docker.io" => Some(hub_date(image, tag, net)),
-        "ghcr.io" => net
-            .github_token()
-            .map(|token| ghcr_date(image, tag, net, token)),
-        _ => None,
+        "docker.io" => hub_date(image, tag, net),
+        "ghcr.io" if net.github_token().is_some() => ghcr_date(image, tag, net),
+        _ => Ok(None),
     };
-    let mut first_error = None;
-    let mut answered = false;
-    let mut take = |step: Result<Option<Timestamp>, SourceError>, origin| match step {
-        Ok(at) => {
-            answered = true;
-            at.map(|at| Signal::Value(Dated { at, origin }))
-        }
-        Err(error) => {
-            first_error.get_or_insert(error);
-            None
-        }
+    let none = match &registry {
+        Ok(at) => at.is_none(),
+        Err(SourceError::NotFound) => true,
+        // A token without `read:packages` is common.
+        Err(SourceError::AuthRequired) => image.registry == "ghcr.io",
+        Err(_) => false,
     };
-    if let Some(dated) = registry.and_then(|step| take(step, DateOrigin::Registry)) {
-        return dated;
-    }
-    if let Some(dated) = take(
-        config_created(image, tag, net, tokens),
-        DateOrigin::Publisher,
-    ) {
-        return dated;
-    }
-    match first_error {
-        Some(error) if !answered => Signal::Unknown(error.to_string()),
-        _ => Signal::Unknown(NO_RELEASE_DATE.into()),
+    let (step, origin) = match none {
+        true => (
+            config_created(image, tag, net, tokens),
+            DateOrigin::Publisher,
+        ),
+        false => (registry, DateOrigin::Registry),
+    };
+    match step {
+        Ok(Some(at)) => Signal::Value(Dated { at, origin }),
+        Ok(None) => Signal::Unknown(NO_RELEASE_DATE.into()),
+        Err(error) => Signal::Unknown(error.to_string()),
     }
 }
 

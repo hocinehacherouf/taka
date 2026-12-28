@@ -321,8 +321,9 @@ mod tests {
         assert_eq!(fetch.requests().len(), 20);
     }
 
+    /// The registry has a date and could not give it: the publisher's proves less.
     #[test]
-    fn date_is_the_first_error_when_every_step_fails() {
+    fn failed_registry_date_is_not_replaced_by_the_publishers() {
         let (fetch, env) = (fixtures(), Env::new());
         let date = tag_date(
             &image("broken"),

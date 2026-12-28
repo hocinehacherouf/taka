@@ -30,5 +30,6 @@
   {"method":"GET","url":"https://registry-example.com/token?service=registry%2Dexample%2Ecom&scope=repository%3Aapp%3Apull","status":200,"body_file":"token.json"},
   {"method":"GET","url":"https://endless.example/v2/app/tags/list?n=1000","status":200,"headers":{"link":"</v2/app/tags/list?n=1000>; rel=\"next\""},"body":"{\"tags\":[\"1\"]}"},
   {"method":"GET","url":"https://hub.docker.com/v2/namespaces/library/repositories/broken/tags/1","status":500},
-  {"method":"GET","url":"https://registry-1.docker.io/v2/library/broken/manifests/1","status":404}
+  {"method":"GET","url":"https://registry-1.docker.io/v2/library/broken/manifests/1","status":200,"body_file":"manifest.json"},
+  {"method":"GET","url":"https://registry-1.docker.io/v2/library/broken/blobs/sha256:83b2b6703a620bf2e001ab57f7adc414d891787b3c59859b1b62909e48dd2242","status":200,"body_file":"config.json"}
 ]

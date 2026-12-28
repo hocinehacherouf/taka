@@ -3,7 +3,7 @@
 use jiff::Timestamp;
 
 use super::image_ref::ImageRef;
-use super::registry::{HOUR, MANIFEST_TYPES, MONTH, Session, checked_digest};
+use super::registry::{HOUR, MANIFEST_TYPES, MONTH, Session, Tokens, checked_digest};
 use crate::ecosystem::Net;
 use crate::fetch::{SourceError, auth_for, get_json, host_of};
 use crate::model::{DateOrigin, Dated, Fact, Signal};
@@ -22,8 +22,9 @@ pub fn config_created(
     image: &ImageRef,
     tag: &str,
     net: &Net,
+    tokens: &Tokens,
 ) -> Result<Option<Timestamp>, SourceError> {
-    let mut session = Session::new(image, net);
+    let mut session = Session::new(image, net, tokens);
     let mut manifest = session.json(&format!("manifests/{tag}"), Some(MANIFEST_TYPES), HOUR)?;
     if let Some(entries) = manifest["manifests"].as_array() {
         let amd64 = |m: &&serde_json::Value| {
@@ -96,7 +97,7 @@ fn ghcr_date(
 }
 
 /// The registry's own date when it has one, else the publisher's.
-pub fn tag_date(image: &ImageRef, tag: &str, net: &Net) -> Signal<Dated> {
+pub fn tag_date(image: &ImageRef, tag: &str, net: &Net, tokens: &Tokens) -> Signal<Dated> {
     let registry = match image.registry.as_str() {
         "docker.io" => Some(hub_date(image, tag, net)),
         "ghcr.io" => net
@@ -119,7 +120,10 @@ pub fn tag_date(image: &ImageRef, tag: &str, net: &Net) -> Signal<Dated> {
     if let Some(dated) = registry.and_then(|step| take(step, DateOrigin::Registry)) {
         return dated;
     }
-    if let Some(dated) = take(config_created(image, tag, net), DateOrigin::Publisher) {
+    if let Some(dated) = take(
+        config_created(image, tag, net, tokens),
+        DateOrigin::Publisher,
+    ) {
         return dated;
     }
     match first_error {

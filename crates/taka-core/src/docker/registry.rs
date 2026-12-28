@@ -1,5 +1,7 @@
 //! The OCI distribution API: tags and digests. Only manifests and tag lists are asked for here.
 
+use std::collections::BTreeMap;
+use std::sync::Mutex;
 use std::time::Duration;
 
 use base64::Engine;
@@ -22,25 +24,34 @@ pub(super) const MANIFEST_TYPES: &str = "application/vnd.oci.image.index.v1+json
      application/vnd.docker.distribution.manifest.v2+json";
 const MAX_PAGES: usize = 20;
 
-/// One call chain on a repository: the token it obtains lives only as long as it does.
+/// Bearer tokens held for the run, never on disk, by registry host and repository. Not by
+/// what the challenge says: a hostile registry could name another's scope and get its token.
+#[derive(Default)]
+pub struct Tokens(Mutex<BTreeMap<(String, String), String>>);
+
+/// One call chain on a repository.
 pub(super) struct Session<'a> {
     net: &'a Net<'a>,
+    tokens: &'a Tokens,
     repository: &'a str,
     host: &'a str,
     token: Option<String>,
 }
 
 impl<'a> Session<'a> {
-    pub(super) fn new(image: &'a ImageRef, net: &'a Net<'a>) -> Self {
+    pub(super) fn new(image: &'a ImageRef, net: &'a Net<'a>, tokens: &'a Tokens) -> Self {
         let host = match image.registry.as_str() {
             "docker.io" => "registry-1.docker.io",
             other => other,
         };
+        let key = (host.to_string(), image.repository.clone());
+        let token = tokens.0.lock().unwrap().get(&key).cloned();
         Session {
             net,
+            tokens,
             repository: &image.repository,
             host,
-            token: None,
+            token,
         }
     }
 
@@ -88,12 +99,36 @@ impl<'a> Session<'a> {
         if response.status == 401
             && let Some(challenge) = header(&response, "www-authenticate")
         {
-            self.token = Some(self.token_for(challenge)?);
+            let token = self.token_for(challenge)?;
+            let key = (self.host.to_string(), self.repository.to_string());
+            self.tokens.0.lock().unwrap().insert(key, token.clone());
+            self.token = Some(token);
             response = self
                 .send_once(method, url, accept, ttl)
                 .map_err(|e| transport_error(self.host, e))?;
         }
         check_status(self.host, response)
+    }
+
+    /// `user:password` for this exact host, from a `TAKA_REGISTRY_AUTH_*` variable holding
+    /// `host=user:password`. The name's suffix means nothing: it cannot spell a host.
+    fn credentials(&self) -> Option<&'a str> {
+        let is_host = |host: &str| {
+            host.eq_ignore_ascii_case(self.host)
+                || (self.host == "registry-1.docker.io" && host.eq_ignore_ascii_case("docker.io"))
+        };
+        let mut variables = self
+            .net
+            .env
+            .iter()
+            .filter(|(name, _)| name.starts_with("TAKA_REGISTRY_AUTH_"));
+        variables.find_map(|(name, value)| match value.split_once('=') {
+            Some((host, credentials)) => is_host(host).then_some(credentials),
+            None => {
+                log::warn!("{name} ignored: expected host=user:password");
+                None
+            }
+        })
     }
 
     fn token_for(&self, challenge: &str) -> Result<String, SourceError> {
@@ -117,21 +152,11 @@ impl<'a> Session<'a> {
             }
         }
         // The registry names its realm, so its credentials go there and nowhere else.
-        let suffix: String = self
-            .host
-            .chars()
-            .map(|c| match c.is_ascii_alphanumeric() {
-                true => c.to_ascii_uppercase(),
-                false => '_',
-            })
-            .collect();
-        let credentials = self.net.env.get(&format!("TAKA_REGISTRY_AUTH_{suffix}"));
-        let headers = credentials
+        let headers = self
+            .credentials()
             .map(|c| {
-                (
-                    "Authorization".into(),
-                    format!("Basic {}", BASE64.encode(c)),
-                )
+                let value = format!("Basic {}", BASE64.encode(c));
+                ("Authorization".into(), value)
             })
             .into_iter()
             .collect();
@@ -164,8 +189,8 @@ pub(super) fn checked_digest(host: &str, digest: Option<&str>) -> Result<String,
         .ok_or_else(|| SourceError::Unexpected(format!("{host}: missing or invalid digest")))
 }
 
-pub fn list_tags(image: &ImageRef, net: &Net) -> Result<Vec<String>, SourceError> {
-    let mut session = Session::new(image, net);
+pub fn list_tags(image: &ImageRef, net: &Net, tokens: &Tokens) -> Result<Vec<String>, SourceError> {
+    let mut session = Session::new(image, net, tokens);
     let base = format!("https://{}", session.host);
     let first = session.url("tags/list?n=1000");
     let pages = json_pages(&base, first, MAX_PAGES, |url| {
@@ -178,8 +203,13 @@ pub fn list_tags(image: &ImageRef, net: &Net) -> Result<Vec<String>, SourceError
     Ok(names.map(String::from).collect())
 }
 
-pub fn digest_of(image: &ImageRef, tag: &str, net: &Net) -> Result<String, SourceError> {
-    let mut session = Session::new(image, net);
+pub fn digest_of(
+    image: &ImageRef,
+    tag: &str,
+    net: &Net,
+    tokens: &Tokens,
+) -> Result<String, SourceError> {
+    let mut session = Session::new(image, net, tokens);
     let url = session.url(&format!("manifests/{tag}"));
     let response = session.send(Method::Head, &url, Some(MANIFEST_TYPES), HOUR)?;
     checked_digest(session.host, header(&response, "docker-content-digest"))

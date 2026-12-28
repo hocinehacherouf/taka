@@ -12,8 +12,13 @@ use crate::ecosystem::{Ecosystem, Net};
 use crate::fetch::SourceError;
 use crate::model::{Dated, Dependency, EcosystemId, Fact, Facts, Release, Signal, fact};
 use image_ref::{ImageRef, parse_image};
+use registry::Tokens;
 
-pub struct Docker;
+/// Holds the registry tokens of one run.
+#[derive(Default)]
+pub struct Docker {
+    tokens: Tokens,
+}
 
 fn image_of(dep: &Dependency) -> Result<ImageRef, SourceError> {
     parse_image(&dep.name)
@@ -55,7 +60,7 @@ impl Ecosystem for Docker {
     }
 
     fn versions(&self, dep: &Dependency, net: &Net) -> Result<Vec<Release>, SourceError> {
-        let tags = registry::list_tags(&image_of(dep)?, net)?;
+        let tags = registry::list_tags(&image_of(dep)?, net, &self.tokens)?;
         let releases = tags.into_iter();
         Ok(releases
             .map(|version| Release { version, pin: None })
@@ -63,7 +68,9 @@ impl Ecosystem for Docker {
     }
 
     fn pin_of(&self, dep: &Dependency, version: &str, net: &Net) -> Signal<String> {
-        match image_of(dep).and_then(|image| registry::digest_of(&image, version, net)) {
+        match image_of(dep)
+            .and_then(|image| registry::digest_of(&image, version, net, &self.tokens))
+        {
             Ok(digest) => Signal::Value(digest),
             Err(error) => Signal::Unknown(error.to_string()),
         }
@@ -71,7 +78,7 @@ impl Ecosystem for Docker {
 
     fn date(&self, dep: &Dependency, version: &str, net: &Net) -> Signal<Dated> {
         match image_of(dep) {
-            Ok(image) => dates::tag_date(&image, version, net),
+            Ok(image) => dates::tag_date(&image, version, net, &self.tokens),
             Err(error) => Signal::Unknown(error.to_string()),
         }
     }
@@ -150,7 +157,7 @@ mod tests {
     #[test]
     fn tags_follow_auth_challenge_and_pagination() {
         let (fetch, env) = (fixtures(), Env::new());
-        let tags = list_tags(&image("alpine"), &net(&fetch, &env)).unwrap();
+        let tags = list_tags(&image("alpine"), &net(&fetch, &env), &Tokens::default()).unwrap();
         assert_eq!(tags.len(), 12);
         assert!(tags.contains(&"2.6".into()) && tags.contains(&"3.21".into()));
         // One token exchange serves both pages, and it is never cached.
@@ -166,14 +173,25 @@ mod tests {
     #[test]
     fn digest_from_header() {
         let (fetch, env) = (fixtures(), Env::new());
-        let digest = digest_of(&image("alpine"), "3.19", &net(&fetch, &env)).unwrap();
+        let digest = digest_of(
+            &image("alpine"),
+            "3.19",
+            &net(&fetch, &env),
+            &Tokens::default(),
+        )
+        .unwrap();
         assert_eq!(digest, INDEX_DIGEST);
     }
 
     #[test]
     fn hub_date_is_registry_origin() {
         let (fetch, env) = (fixtures(), Env::new());
-        let date = tag_date(&image("alpine"), "3.19", &net(&fetch, &env));
+        let date = tag_date(
+            &image("alpine"),
+            "3.19",
+            &net(&fetch, &env),
+            &Tokens::default(),
+        );
         let want = dated("2025-10-09T00:24:20.169455Z", DateOrigin::Registry);
         assert_eq!(date, want);
     }
@@ -181,21 +199,36 @@ mod tests {
     #[test]
     fn falls_back_to_created_with_publisher_origin() {
         let (fetch, env) = (fixtures(), Env::new());
-        let date = tag_date(&image("quay.io/org/alpine"), "3.19", &net(&fetch, &env));
+        let date = tag_date(
+            &image("quay.io/org/alpine"),
+            "3.19",
+            &net(&fetch, &env),
+            &Tokens::default(),
+        );
         assert_eq!(date, dated("2025-10-08T11:10:40Z", DateOrigin::Publisher));
     }
 
     #[test]
     fn epoch_created_is_discarded() {
         let (fetch, env) = (fixtures(), Env::new());
-        let date = tag_date(&image("epoch.example/app"), "1", &net(&fetch, &env));
+        let date = tag_date(
+            &image("epoch.example/app"),
+            "1",
+            &net(&fetch, &env),
+            &Tokens::default(),
+        );
         assert_eq!(date, Signal::Unknown("no release date available".into()));
     }
 
     #[test]
     fn ghcr_without_token_skips_packages_api() {
         let (fetch, env) = (fixtures(), Env::new());
-        let date = tag_date(&image("ghcr.io/acme/tools/app"), "1.0", &net(&fetch, &env));
+        let date = tag_date(
+            &image("ghcr.io/acme/tools/app"),
+            "1.0",
+            &net(&fetch, &env),
+            &Tokens::default(),
+        );
         assert_eq!(date, dated("2025-10-08T11:10:40Z", DateOrigin::Publisher));
         let requests = fetch.requests();
         assert!(!requests.iter().any(|r| r.url.contains("api.github.com")));
@@ -204,7 +237,12 @@ mod tests {
     #[test]
     fn ghcr_with_token_reads_the_packages_api() {
         let (fetch, env) = (fixtures(), env(&[("GITHUB_TOKEN", "gh-t")]));
-        let date = tag_date(&image("ghcr.io/acme/tools/app"), "1.0", &net(&fetch, &env));
+        let date = tag_date(
+            &image("ghcr.io/acme/tools/app"),
+            "1.0",
+            &net(&fetch, &env),
+            &Tokens::default(),
+        );
         assert_eq!(date, dated("2025-01-02T03:04:05Z", DateOrigin::Registry));
         for req in fetch.requests() {
             let github = req.url.starts_with("https://api.github.com/");
@@ -221,43 +259,99 @@ mod tests {
             github_api_url: "https://evil.example",
             ..net(&fetch, &env)
         };
-        tag_date(&image("ghcr.io/acme/tools/app"), "1.0", &evil);
+        tag_date(
+            &image("ghcr.io/acme/tools/app"),
+            "1.0",
+            &evil,
+            &Tokens::default(),
+        );
         assert!(fetch.requests().iter().all(|r| !r.url.contains("evil")));
     }
 
     #[test]
     fn private_image_is_unknown() {
+        let docker = Docker::default();
         let (fetch, env) = (fixtures(), Env::new());
-        let dep = Docker.parse_arg("private.example/team/app:1").unwrap();
-        let versions = Docker.versions(&dep, &net(&fetch, &env));
+        let dep = docker.parse_arg("private.example/team/app:1").unwrap();
+        let versions = docker.versions(&dep, &net(&fetch, &env));
         assert!(matches!(versions, Err(SourceError::AuthRequired)));
     }
 
     #[test]
     fn basic_credentials_only_go_to_the_token_realm() {
-        let env = env(&[("TAKA_REGISTRY_AUTH_REGISTRY_1_DOCKER_IO", "u:p")]);
-        let fetch = fixtures();
-        list_tags(&image("alpine"), &net(&fetch, &env)).unwrap();
-        for req in fetch.requests() {
-            let basic = authorization(&req).is_some_and(|v| v == "Basic dTpw");
-            let realm = req.url.starts_with("https://auth.docker.io/token?");
-            assert_eq!(basic, realm, "{}", req.url);
+        let hub = "https://auth.docker.io/token?";
+        let lookalike = "https://registry-example.com/token?";
+        // The image, the variable's value, and the realm that gets the credentials.
+        let table = [
+            ("alpine", "registry-1.docker.io=u:p", Some(hub)),
+            ("alpine", "Docker.IO=u:p", Some(hub)),
+            ("alpine", "u:p", None),
+            (
+                "registry-example.com/app",
+                "registry-example.com=u:p",
+                Some(lookalike),
+            ),
+            ("registry-example.com/app", "registry.example.com=u:p", None),
+        ];
+        for (name, value, realm) in table {
+            let env = env(&[("TAKA_REGISTRY_AUTH_ANY", value)]);
+            let fetch = fixtures();
+            list_tags(&image(name), &net(&fetch, &env), &Tokens::default()).unwrap();
+            let mut sent = false;
+            for req in fetch.requests() {
+                if authorization(&req).is_some_and(|v| v.starts_with("Basic ")) {
+                    assert_eq!(authorization(&req), Some("Basic dTpw"));
+                    assert!(realm.is_some_and(|r| req.url.starts_with(r)), "{}", req.url);
+                    sent = true;
+                }
+            }
+            assert_eq!(sent, realm.is_some(), "{name} with {value}");
         }
+    }
+
+    #[test]
+    fn more_than_twenty_tag_pages_is_an_error() {
+        let (fetch, env) = (fixtures(), Env::new());
+        let tags = list_tags(
+            &image("endless.example/app"),
+            &net(&fetch, &env),
+            &Tokens::default(),
+        );
+        assert!(matches!(tags, Err(SourceError::Unexpected(_))), "{tags:?}");
+        assert_eq!(fetch.requests().len(), 20);
+    }
+
+    #[test]
+    fn date_is_the_first_error_when_every_step_fails() {
+        let (fetch, env) = (fixtures(), Env::new());
+        let date = tag_date(
+            &image("broken"),
+            "1",
+            &net(&fetch, &env),
+            &Tokens::default(),
+        );
+        let want = "hub.docker.com: unexpected status 500";
+        assert_eq!(date, Signal::Unknown(want.into()));
     }
 
     #[test]
     fn no_layer_is_ever_requested() {
         let (fetch, env) = (fixtures(), Env::new());
-        let dep = Docker.parse_arg("alpine:3.19").unwrap();
+        let docker = Docker::default();
+        let dep = docker.parse_arg("alpine:3.19").unwrap();
         let net = net(&fetch, &env);
-        Docker.versions(&dep, &net).unwrap();
+        docker.versions(&dep, &net).unwrap();
         assert_eq!(
-            Docker.pin_of(&dep, "3.19", &net),
+            docker.pin_of(&dep, "3.19", &net),
             Signal::Value(INDEX_DIGEST.into())
         );
-        assert!(matches!(Docker.date(&dep, "3.19", &net), Signal::Value(_)));
-        let created = config_created(&image("alpine"), "3.19", &net).unwrap();
+        assert!(matches!(docker.date(&dep, "3.19", &net), Signal::Value(_)));
+        let created = config_created(&image("alpine"), "3.19", &net, &docker.tokens).unwrap();
         assert!(created.is_some());
+        // The run holds the token: one exchange for all of the above.
+        let exchanges = fetch.requests();
+        let exchanges = exchanges.iter().filter(|r| r.url.contains("/token?"));
+        assert_eq!(exchanges.count(), 1);
         let requests = fetch.requests();
         let blobs: Vec<_> = requests
             .iter()
@@ -278,11 +372,11 @@ mod tests {
         let evil = image("evil.example/app");
         // A next page on another host, then a digest that would rewrite the URL.
         assert!(matches!(
-            list_tags(&evil, &net),
+            list_tags(&evil, &net, &Tokens::default()),
             Err(SourceError::Unexpected(_))
         ));
         assert!(matches!(
-            config_created(&evil, "1", &net),
+            config_created(&evil, "1", &net, &Tokens::default()),
             Err(SourceError::Unexpected(_))
         ));
         assert_eq!(fetch.requests().len(), 2);
@@ -293,14 +387,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let env = Env::new();
         let online = CachedFetch::new(fixtures(), dir.path().into(), false);
-        let tags = list_tags(&image("alpine"), &net(&online, &env)).unwrap();
+        let tags = list_tags(&image("alpine"), &net(&online, &env), &Tokens::default()).unwrap();
         let offline = CachedFetch::new(fixtures(), dir.path().into(), true);
-        let again = list_tags(&image("alpine"), &net(&offline, &env)).unwrap();
+        let again = list_tags(&image("alpine"), &net(&offline, &env), &Tokens::default()).unwrap();
         assert_eq!(again, tags);
     }
 
     #[test]
     fn matches_file_names() {
+        let docker = Docker::default();
         for name in [
             "Dockerfile",
             "a/Dockerfile.dev",
@@ -310,7 +405,7 @@ mod tests {
             "docker-compose.yaml",
             "docker-compose.prod.yml",
         ] {
-            assert!(Docker.matches(Path::new(name)), "{name}");
+            assert!(docker.matches(Path::new(name)), "{name}");
         }
         for name in [
             "dockerfile.txt",
@@ -318,16 +413,17 @@ mod tests {
             "compose.prod.yaml",
             "Dockerfile/x",
         ] {
-            assert!(!Docker.matches(Path::new(name)), "{name}");
+            assert!(!docker.matches(Path::new(name)), "{name}");
         }
     }
 
     #[test]
     fn parse_arg_builds_a_dependency_without_location() {
-        let dep = Docker.parse_arg("nginx:1.27").unwrap();
+        let docker = Docker::default();
+        let dep = docker.parse_arg("nginx:1.27").unwrap();
         assert_eq!(dep.name, "docker.io/library/nginx");
         assert_eq!(dep.reference.version.as_deref(), Some("1.27"));
         assert_eq!(dep.location, None);
-        assert_eq!(Docker.parse_arg("${IMAGE}"), None);
+        assert_eq!(docker.parse_arg("${IMAGE}"), None);
     }
 }

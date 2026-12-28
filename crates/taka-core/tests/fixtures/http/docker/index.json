@@ -24,5 +24,11 @@
   {"method":"GET","url":"https://private.example/v2/team/app/tags/list?n=1000","status":401,"headers":{"www-authenticate":"Bearer realm=\"https://private.example/token\",service=\"private.example\",scope=\"repository:team/app:pull\""}},
   {"method":"GET","url":"https://private.example/token?service=private%2Eexample&scope=repository%3Ateam%2Fapp%3Apull","status":401},
   {"method":"GET","url":"https://evil.example/v2/app/tags/list?n=1000","status":200,"headers":{"link":"<https://other.example/next>; rel=\"next\""},"body":"{\"tags\":[\"1\"]}"},
-  {"method":"GET","url":"https://evil.example/v2/app/manifests/1","status":200,"body":"{\"config\":{\"digest\":\"sha256:../../x\"}}"}
+  {"method":"GET","url":"https://evil.example/v2/app/manifests/1","status":200,"body":"{\"config\":{\"digest\":\"sha256:../../x\"}}"},
+  {"method":"GET","url":"https://registry-example.com/v2/app/tags/list?n=1000","authorized":false,"status":401,"headers":{"www-authenticate":"Bearer realm=\"https://registry-example.com/token\",service=\"registry-example.com\",scope=\"repository:app:pull\""}},
+  {"method":"GET","url":"https://registry-example.com/v2/app/tags/list?n=1000","authorized":true,"status":200,"body":"{\"tags\":[\"1\"]}"},
+  {"method":"GET","url":"https://registry-example.com/token?service=registry%2Dexample%2Ecom&scope=repository%3Aapp%3Apull","status":200,"body_file":"token.json"},
+  {"method":"GET","url":"https://endless.example/v2/app/tags/list?n=1000","status":200,"headers":{"link":"</v2/app/tags/list?n=1000>; rel=\"next\""},"body":"{\"tags\":[\"1\"]}"},
+  {"method":"GET","url":"https://hub.docker.com/v2/namespaces/library/repositories/broken/tags/1","status":500},
+  {"method":"GET","url":"https://registry-1.docker.io/v2/library/broken/manifests/1","status":404}
 ]

@@ -940,6 +940,7 @@ dependencies = [
  "globset",
  "ignore",
  "jiff",
+ "log",
  "percent-encoding",
  "schemars",
  "serde",

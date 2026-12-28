@@ -162,7 +162,7 @@ mod tests {
     }
 
     fn run(root: &Path, config: &Config) -> Discovered {
-        discover(root, config, &[&Docker])
+        discover(root, config, &[&Docker::default()])
     }
 
     fn paths(found: &Discovered) -> Vec<String> {

@@ -501,8 +501,28 @@ mod tests {
             verdict(&dep(), &young_fix),
             (Action::Allow, "exploited-fix".into())
         );
+        for malicious in [Fact::Unknown("no answer".into()), Fact::NotAssessed] {
+            let mut unchecked = young_fix.clone();
+            unchecked.insert(fact::MALICIOUS, malicious);
+            assert_eq!(
+                verdict(&dep(), &unchecked),
+                (Action::Review, "exploited-fix-unclean".into())
+            );
+        }
+        // Still vulnerable, though not newly so.
+        let mut vulnerable = young_fix.clone();
+        vulnerable.insert(fact::VULNERABILITIES, Fact::Count(1));
+        assert_eq!(
+            verdict(&dep(), &vulnerable),
+            (Action::Review, "exploited-fix-unclean".into())
+        );
         young_fix.insert(fact::INTRODUCES_VULNERABILITY, Fact::Bool(true));
         young_fix.insert(fact::VULNERABILITIES, Fact::Count(1));
+        assert_eq!(
+            verdict(&dep(), &young_fix),
+            (Action::Review, "exploited-fix-unclean".into())
+        );
+        young_fix.insert(fact::FIXES_EXPLOITED, Fact::Bool(false));
         assert_eq!(
             verdict(&dep(), &young_fix),
             (Action::Review, "introduces-vulnerability".into())

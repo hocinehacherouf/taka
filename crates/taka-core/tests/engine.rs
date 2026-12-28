@@ -116,6 +116,14 @@ fn exploited_fix_is_allowed_despite_age() {
     assert_eq!(ruling(&proposal.verdict), (Action::Allow, "exploited-fix"));
     assert_eq!(proposal.fixes, ["GHSA-mrrh-fwg8-r2c3"]);
     assert!(matches!(proposal.pin, Signal::Value(_)));
+
+    // Without the KEV catalogue the run fails, and says so once.
+    let kev = "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json";
+    let fetch = mixed_with(&[json!({"method": "GET", "url": kev, "error": "timeout"})]);
+    let report = run(&fixtures("repos/mixed"), &fetch, Mode::Plan);
+    let scopes: Vec<_> = report.errors.iter().map(|e| e.scope.as_str()).collect();
+    assert_eq!(scopes, ["CISA KEV"]);
+    assert!(failed(&report));
 }
 
 #[test]
@@ -177,6 +185,31 @@ fn run_survives_source_failure() {
     };
     assert_eq!(actions(&report).len(), 3);
     assert_eq!(actions(&report), actions(&mixed(Mode::Plan)));
+}
+
+#[test]
+fn failed_digest_and_date_lookups_are_errors() {
+    let repo = tempfile::tempdir().unwrap();
+    let from = format!("FROM nginx:1.28@sha256:{}\n", "a".repeat(64));
+    fs::write(repo.path().join("Dockerfile"), from).unwrap();
+    let digest = "https://registry-1.docker.io/v2/library/nginx/manifests/1.28";
+    let date = "https://hub.docker.com/v2/namespaces/library/repositories/nginx/tags/1.28";
+    let fetch = mixed_with(&[
+        json!({"method": "HEAD", "url": digest, "error": "timeout"}),
+        json!({"method": "GET", "url": date, "error": "timeout"}),
+    ]);
+    let report = run(repo.path(), &fetch, Mode::Plan);
+    let errors: Vec<_> = report
+        .errors
+        .iter()
+        .map(|e| (e.scope.as_str(), e.message.as_str()))
+        .collect();
+    let want = [
+        (NGINX, "hub.docker.com unreachable: timed out"),
+        (NGINX, "registry-1.docker.io unreachable: timed out"),
+    ];
+    assert_eq!(errors, want);
+    assert!(failed(&report));
 }
 
 #[test]
@@ -246,4 +279,20 @@ fn digest_is_a_candidate_and_transitive_is_left_alone() {
     assert!(action.dependency.transitive);
     assert_eq!(action.newest.as_deref(), Some("v5"));
     assert!(action.proposal.is_none() && action.held_back.is_none());
+
+    // With docker disabled, the image a workflow names is left out too.
+    fs::write(
+        repo.path().join(".taka.yaml"),
+        "ecosystems: { docker: { enabled: false } }\n",
+    )
+    .unwrap();
+    let steps = "jobs: { a: { steps: [{ uses: 'docker://nginx:1.28' }] } }\n";
+    fs::write(workflows.join("ci.yml"), steps).unwrap();
+    let report = run(repo.path(), &mixed_with(&[]), Mode::Plan);
+    let names: Vec<_> = report
+        .dependencies
+        .iter()
+        .map(|d| d.dependency.name.as_str())
+        .collect();
+    assert_eq!(names, ["actions/setup-node"]);
 }

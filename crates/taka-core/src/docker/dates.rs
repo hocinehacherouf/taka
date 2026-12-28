@@ -9,7 +9,7 @@ use super::registry::{HOUR, MANIFEST_TYPES, MONTH, Session, Tokens, checked_dige
 use crate::advisories::eol_cycle;
 use crate::ecosystem::Net;
 use crate::fetch::{SourceError, auth_for, get_json, host_of};
-use crate::model::{DateOrigin, Dated, Fact, Signal};
+use crate::model::{DateOrigin, Dated, Fact, NO_RELEASE_DATE, Signal};
 use crate::version::TagVersion;
 
 /// No image is older than Docker itself; reproducible builds often say 1970.
@@ -133,7 +133,7 @@ pub fn tag_date(image: &ImageRef, tag: &str, net: &Net, tokens: &Tokens) -> Sign
     }
     match first_error {
         Some(error) if !answered => Signal::Unknown(error.to_string()),
-        _ => Signal::Unknown("no release date available".into()),
+        _ => Signal::Unknown(NO_RELEASE_DATE.into()),
     }
 }
 

@@ -32,7 +32,7 @@ pub fn discover(root: &Path, config: &Config, ecosystems: &[&dyn Ecosystem]) -> 
     let ignored = ignore_set(&config.ignore_paths, &mut found.errors);
     let enabled: Vec<_> = ecosystems
         .iter()
-        .filter(|e| config.enabled.get(&e.id()) != Some(&false))
+        .filter(|e| config.is_enabled(e.id()))
         .collect();
     let walk = WalkBuilder::new(root)
         // No ignore file applies: one could hide a file that git tracks.

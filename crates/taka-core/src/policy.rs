@@ -551,6 +551,14 @@ mod tests {
             verdict(&dep(), &young_fix),
             (Action::Review, "introduces-vulnerability".into())
         );
+        young_fix.insert(
+            fact::INTRODUCES_VULNERABILITY,
+            Fact::Unknown("no answer".into()),
+        );
+        assert_eq!(
+            verdict(&dep(), &young_fix),
+            (Action::Review, "introduces-vulnerability-unknown".into())
+        );
         let image = Dependency {
             ecosystem: EcosystemId::Docker,
             ..dep()

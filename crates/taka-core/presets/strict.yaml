@@ -6,6 +6,7 @@ rules:
   - { name: exploited-fix, when: { fixes.exploited: "true", vulnerabilities: none, malicious: "false" }, action: review }
   - { name: exploited-fix-unclean, when: { fixes.exploited: "true" }, action: review }
   - { name: introduces-vulnerability, when: { introduces_vulnerability: "true" }, action: review }
+  - { name: introduces-vulnerability-unknown, when: { introduces_vulnerability: unknown }, action: review }
   - { name: age-unknown, when: { age: unknown }, action: review }
   - { name: publisher-date, when: { age.origin: publisher }, action: review }
   - { name: cooldown, when: { age: "< 14d" }, action: wait }

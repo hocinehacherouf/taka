@@ -11,7 +11,7 @@ use crate::advisories::{self, Advisory};
 use crate::ecosystem::{Ecosystem, Net};
 use crate::fetch::SourceError;
 use crate::model::{
-    DateOrigin, Dated, Dependency, EcosystemId, Fact, Facts, Release, Signal, fact,
+    DateOrigin, Dated, Dependency, EcosystemId, Fact, Facts, NO_RELEASE_DATE, Release, Signal, fact,
 };
 use crate::version::TagVersion;
 
@@ -69,6 +69,8 @@ impl Ecosystem for GithubActions {
         });
         match dated {
             Ok(dated) => Signal::Value(dated),
+            // Neither a release nor a tag: a branch.
+            Err(SourceError::NotFound) => Signal::Unknown(NO_RELEASE_DATE.into()),
             Err(error) => Signal::Unknown(error.to_string()),
         }
     }

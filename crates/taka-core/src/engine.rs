@@ -8,12 +8,14 @@ use jiff::SignedDuration;
 use jiff::tz::TimeZone;
 
 use crate::actions::github::exact_version_for;
-use crate::advisories::Advisory;
+use crate::advisories::{Advisory, kev};
 use crate::config::Config;
 use crate::discovery::discover;
 use crate::ecosystem::{Ecosystem, Net};
 use crate::fetch::OFFLINE_MISS;
-use crate::model::{Dated, Dependency, EcosystemId, Fact, Facts, PinSource, Release, Signal, fact};
+use crate::model::{
+    Dated, Dependency, EcosystemId, Fact, Facts, NO_RELEASE_DATE, PinSource, Release, Signal, fact,
+};
 use crate::policy::{Action, Scope, Verdict, evaluate, wait_days};
 use crate::report::{DependencyReport, Proposal, Report, ReportError, SCHEMA_VERSION, Summary};
 use crate::version::{TagVersion, UpdateType, candidates, update_type};
@@ -31,7 +33,8 @@ const DAYS_PER_YEAR: f64 = 365.25;
 const UNMATCHED: &str = "version cannot be matched against advisories";
 const NO_KEV: &str = "exploited-vulnerability list unavailable";
 
-/// Panics when a dependency belongs to an ecosystem that is not in `ecosystems`.
+/// Leaves out the dependencies of an ecosystem that is disabled or not in `ecosystems`: a
+/// workflow can name an image.
 pub fn run(
     root: &Path,
     config: &Config,
@@ -48,10 +51,14 @@ pub fn run(
             message: e.message,
         })
         .collect();
-    let assessed = in_parallel(&found.dependencies, |dep| {
-        let ecosystem = ecosystems.iter().find(|e| e.id() == dep.ecosystem);
-        let ecosystem = *ecosystem.expect("an ecosystem for every dependency");
-        assess(dep, config, ecosystem, net, mode)
+    let covered: Vec<_> = found
+        .dependencies
+        .iter()
+        .filter(|dep| config.is_enabled(dep.ecosystem))
+        .filter_map(|dep| Some((dep, *ecosystems.iter().find(|e| e.id() == dep.ecosystem)?)))
+        .collect();
+    let assessed = in_parallel(&covered, |(dep, ecosystem)| {
+        assess(dep, config, *ecosystem, net, mode)
     });
     for one in &assessed {
         for message in &one.errors {
@@ -64,6 +71,14 @@ pub fn run(
                 errors.push(error);
             }
         }
+    }
+    if assessed.iter().any(|a| a.kev_missing) {
+        // Asked again for the reason, which an advisory does not carry.
+        let reason = kev(net).err().map(|error| error.to_string());
+        errors.push(ReportError {
+            scope: "CISA KEV".into(),
+            message: reason.unwrap_or(NO_KEV.into()),
+        });
     }
     Report {
         schema_version: SCHEMA_VERSION,
@@ -79,7 +94,7 @@ pub fn run(
     }
 }
 
-/// The report on one named dependency,, for `taka check`: comes with that command.
+/// The report on one named dependency, for `taka check`: comes with that command.
 pub fn check(_: Dependency, _: &Config, _: &dyn Ecosystem, _: &Net) -> Report {
     unimplemented!()
 }
@@ -119,6 +134,18 @@ struct Assessed {
     libyears: Option<f64>,
     /// What the sources failed to answer.
     errors: BTreeSet<String>,
+    /// Whether an advisory came without knowing if it is exploited.
+    kev_missing: bool,
+}
+
+/// `signal`, its reason added to `errors` when a source failed to answer.
+fn noted<T>(signal: Signal<T>, errors: &mut BTreeSet<String>) -> Signal<T> {
+    if let Signal::Unknown(reason) = &signal
+        && reason != NO_RELEASE_DATE
+    {
+        errors.insert(reason.clone());
+    }
+    signal
 }
 
 fn assess(
@@ -140,28 +167,23 @@ fn assess(
     let pin = reference.pin.as_deref();
     let exact = exact_version(dep, reference.version.as_deref(), pin, &versions);
     let mut facts = ecosystem.current_facts(dep, &versions, net);
-    let advisories = ecosystem.advisories(dep, &versions, net);
+    let advisories = noted(ecosystem.advisories(dep, &versions, net), &mut errors);
     errors.extend(listing_error.clone());
     errors.extend(facts.values().filter_map(|f| match f {
         Fact::Unknown(reason) => Some(reason.clone()),
         _ => None,
     }));
-    if let Signal::Unknown(reason) = &advisories {
-        errors.insert(reason.clone());
-    }
+    let kev_missing =
+        matches!(&advisories, Signal::Value(all) if all.iter().any(|a| a.exploited.is_none()));
 
-    let gap = match (&exact, &listing_error) {
-        (Some(_), _) => None,
-        (None, Some(error)) => Some(error.as_str()),
-        (None, None) => pin.is_none().then_some(UNMATCHED),
-    };
+    let gap = listing_error.as_deref().unwrap_or(UNMATCHED);
     let affecting = affecting(&advisories, exact.as_deref(), pin, gap);
     facts.extend(advisory_facts(&affecting));
 
     let current = reference.version.clone().or_else(|| exact.clone());
     let undated = || Signal::Unknown(listing_error.clone().unwrap_or("version not known".into()));
     let release_date = match &current {
-        Some(version) => ecosystem.date(dep, version, net),
+        Some(version) => noted(ecosystem.date(dep, version, net), &mut errors),
         None => undated(),
     };
     let newer = match &current {
@@ -171,7 +193,7 @@ fn assess(
     let (newest, newest_date) = match newer.first() {
         Some(release) => {
             let date = ecosystem.date(dep, &release.version, net);
-            (Some(release.version.clone()), date)
+            (Some(release.version.clone()), noted(date, &mut errors))
         }
         None if listing_error.is_none() => (current.clone(), release_date.clone()),
         // Not known to be the newest.
@@ -196,6 +218,7 @@ fn assess(
             versions: &versions,
             advisories: &advisories,
             affecting: &affecting,
+            errors: &mut errors,
         }
         .propose(&newer, &newest_date, &release_date),
         _ => (None, None),
@@ -220,6 +243,7 @@ fn assess(
         report,
         libyears,
         errors,
+        kev_missing,
     }
 }
 
@@ -245,6 +269,7 @@ fn unresolved(dep: &Dependency) -> Assessed {
         report,
         libyears: None,
         errors: BTreeSet::new(),
+        kev_missing: false,
     }
 }
 
@@ -263,13 +288,13 @@ fn exact_version(
 
 type Affecting<'a> = Signal<Vec<&'a Advisory>>;
 
-/// The advisories that affect a version. `gap` says why the version could not be fully
-/// matched: finding nothing then proves nothing.
+/// The advisories that affect a version. Without an exact version, finding nothing proves
+/// nothing: `gap` is then the reason.
 fn affecting<'a>(
     advisories: &'a Signal<Vec<Advisory>>,
     exact: Option<&str>,
     commit: Option<&str>,
-    gap: Option<&str>,
+    gap: &str,
 ) -> Affecting<'a> {
     let all = match advisories {
         Signal::Value(all) => all,
@@ -278,15 +303,16 @@ fn affecting<'a>(
         Signal::NotAssessed => return Signal::NotAssessed,
     };
     let found: Vec<_> = all.iter().filter(|a| a.affects(exact, commit)).collect();
-    match gap {
-        Some(reason) if found.is_empty() && !all.is_empty() => Signal::Unknown(reason.into()),
-        _ => Signal::Value(found),
+    if exact.is_none() && found.is_empty() && !all.is_empty() {
+        return Signal::Unknown(gap.into());
     }
+    Signal::Value(found)
 }
 
 /// The advisories in `a` that are not in `b`.
 fn only_in<'a>(a: &Affecting<'a>, b: &Affecting<'a>) -> Affecting<'a> {
     match (a, b) {
+        (Signal::Value(found), _) if found.is_empty() => a.clone(),
         (Signal::Value(a), Signal::Value(b)) => {
             Signal::Value(a.iter().filter(|x| !b.contains(x)).copied().collect())
         }
@@ -354,12 +380,13 @@ struct Judge<'a> {
     advisories: &'a Signal<Vec<Advisory>>,
     /// Those that affect the current reference.
     affecting: &'a Affecting<'a>,
+    errors: &'a mut BTreeSet<String>,
 }
 
 impl Judge<'_> {
     /// The proposal, and the newest candidate when that is another.
     fn propose(
-        &self,
+        &mut self,
         newer: &[&Release],
         newest_date: &Signal<Dated>,
         current_date: &Signal<Dated>,
@@ -368,7 +395,10 @@ impl Judge<'_> {
         for (index, release) in newer.iter().take(CANDIDATE_CAP).enumerate() {
             let date = match index {
                 0 => newest_date.clone(),
-                _ => self.ecosystem.date(self.dep, &release.version, self.net),
+                _ => {
+                    let date = (self.ecosystem).date(self.dep, &release.version, self.net);
+                    noted(date, self.errors)
+                }
             };
             let mut proposal = self.judge(release, self.update_type(&release.version), &date);
             let allowed = proposal.verdict.action == Action::Allow;
@@ -388,7 +418,7 @@ impl Judge<'_> {
     }
 
     /// The current version under its new digest, or pinned for the first time.
-    fn same_version(&self, date: &Signal<Dated>) -> Option<Proposal> {
+    fn same_version(&mut self, date: &Signal<Dated>) -> Option<Proposal> {
         let reference = &self.dep.reference;
         let kind = match &reference.pin {
             None if self.pinning() => UpdateType::Pin,
@@ -402,7 +432,12 @@ impl Judge<'_> {
             }
             _ => return None,
         };
-        let pin = self.ecosystem.pin_of(self.dep, self.current, self.net);
+        let listed = self.versions.iter().any(|r| r.version == self.current);
+        if self.dep.ecosystem == EcosystemId::GithubActions && !listed {
+            // A branch has no pin to propose. A listing that failed is already an error.
+            return None;
+        }
+        let pin = self.pin_of(self.current);
         let Signal::Value(now) = &pin else {
             return None;
         };
@@ -423,8 +458,7 @@ impl Judge<'_> {
     fn judge(&self, release: &Release, kind: UpdateType, date: &Signal<Dated>) -> Proposal {
         let (version, commit) = (release.version.as_str(), release.pin.as_deref());
         let exact = exact_version(self.dep, Some(version), commit, self.versions);
-        let gap = exact.is_none().then_some(UNMATCHED);
-        let affecting = affecting(self.advisories, exact.as_deref(), commit, gap);
+        let affecting = affecting(self.advisories, exact.as_deref(), commit, UNMATCHED);
         let introduced = only_in(&affecting, self.affecting);
         let fixed = only_in(self.affecting, &affecting);
         let mut facts = Facts::from([
@@ -466,13 +500,18 @@ impl Judge<'_> {
         self.config.pin.get(&self.dep.ecosystem) == Some(&true)
     }
 
-    fn pin(&self, release: &Release) -> Signal<String> {
+    fn pin_of(&mut self, version: &str) -> Signal<String> {
+        let pin = self.ecosystem.pin_of(self.dep, version, self.net);
+        noted(pin, self.errors)
+    }
+
+    fn pin(&mut self, release: &Release) -> Signal<String> {
         if !self.pinning() && self.dep.reference.pin_source != Some(PinSource::Inline) {
             return Signal::NotApplicable;
         }
         match &release.pin {
             Some(pin) => Signal::Value(pin.clone()),
-            None => (self.ecosystem).pin_of(self.dep, &release.version, self.net),
+            None => self.pin_of(&release.version),
         }
     }
 
@@ -551,58 +590,24 @@ mod tests {
         ]);
         let unknown = |reason: &str| Fact::Unknown(reason.into());
         let none = Signal::Value(Vec::new());
-        for (advisories, exact, commit, gap, count, exploited) in [
-            (
-                &all,
-                Some("1.0.0"),
-                None,
-                None,
-                Fact::Count(2),
-                Fact::Bool(true),
-            ),
-            (
-                &all,
-                Some("2.0.0"),
-                None,
-                None,
-                Fact::Count(1),
-                unknown(NO_KEV),
-            ),
-            (
-                &all,
-                Some("3.0.0"),
-                None,
-                None,
-                Fact::Count(1),
-                Fact::Bool(false),
-            ),
-            (
-                &all,
-                None,
-                None,
-                Some("gap"),
-                unknown("gap"),
-                unknown("gap"),
-            ),
-            // A match stands, whatever else could not be matched.
+        for (advisories, exact, commit, count, exploited) in [
+            (&all, Some("1.0.0"), None, Fact::Count(2), Fact::Bool(true)),
+            (&all, Some("2.0.0"), None, Fact::Count(1), unknown(NO_KEV)),
+            (&all, Some("3.0.0"), None, Fact::Count(1), Fact::Bool(false)),
+            (&all, None, None, unknown("gap"), unknown("gap")),
+            // Pinned to a commit that no version names.
+            (&all, None, Some("other"), unknown("gap"), unknown("gap")),
             (
                 &all,
                 None,
                 Some("commit-3.0.0"),
-                Some("gap"),
                 Fact::Count(1),
                 Fact::Bool(false),
             ),
-            (
-                &none,
-                None,
-                None,
-                Some("gap"),
-                Fact::Count(0),
-                Fact::Bool(false),
-            ),
+            (&none, None, None, Fact::Count(0), Fact::Bool(false)),
         ] {
-            let facts = Facts::from(advisory_facts(&affecting(advisories, exact, commit, gap)));
+            let found = affecting(advisories, exact, commit, "gap");
+            let facts = Facts::from(advisory_facts(&found));
             assert_eq!(facts[fact::VULNERABILITIES], count, "{exact:?} {commit:?}");
             assert_eq!(facts[fact::EXPLOITED], exploited, "{exact:?} {commit:?}");
         }

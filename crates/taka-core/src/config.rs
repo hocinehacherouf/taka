@@ -68,6 +68,12 @@ pub struct Config {
     pub sources: Vec<String>,
 }
 
+impl Config {
+    pub fn is_enabled(&self, id: EcosystemId) -> bool {
+        self.enabled.get(&id) != Some(&false)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConfigError {
     Io {

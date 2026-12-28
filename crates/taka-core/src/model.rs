@@ -67,6 +67,9 @@ pub enum DateOrigin {
     Publisher,
 }
 
+/// Why a date is unknown when every source answered and none has one.
+pub const NO_RELEASE_DATE: &str = "no release date available";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct Dated {
     pub at: jiff::Timestamp,

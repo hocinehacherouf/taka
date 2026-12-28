@@ -11,7 +11,9 @@ use sha2::{Digest, Sha256};
 use ureq::config::RedirectAuthHeaders;
 use ureq::http::Uri;
 
-const MAX_BODY: u64 = 32 * 1024 * 1024;
+/// For one answer, and for all the pages of a listing: parsed JSON takes many times more
+/// memory. The largest known answer, the CISA KEV catalogue, is about 2 MB.
+const MAX_BODY: u64 = 8 * 1024 * 1024;
 /// The longest a 404 is believed: what is missing may be published later.
 const MISSING_TTL: Duration = Duration::from_secs(3600);
 
@@ -66,7 +68,7 @@ impl fmt::Display for FetchError {
         match self {
             FetchError::Offline => f.write_str(OFFLINE_MISS),
             FetchError::NotHttps(url) => write!(f, "not an https URL: {url}"),
-            FetchError::TooLarge => f.write_str("response larger than 32 MiB"),
+            FetchError::TooLarge => f.write_str("response larger than 8 MiB"),
             FetchError::Timeout => f.write_str("timed out"),
             FetchError::Transport(cause) => f.write_str(cause),
         }
@@ -450,8 +452,16 @@ pub(crate) fn json_pages(
 ) -> Result<Vec<serde_json::Value>, SourceError> {
     let mut url = first;
     let mut pages = Vec::new();
+    let mut size = 0;
     for _ in 0..max {
         let response = send(&url)?;
+        size += response.body.len() as u64;
+        if size > MAX_BODY {
+            return Err(SourceError::Unexpected(format!(
+                "{}: tag list larger than 8 MiB",
+                host_of(base)
+            )));
+        }
         pages.push(parse_json(&host_of(base), &response.body)?);
         match next_page(base, &response)? {
             Some(next) => url = next,
@@ -649,6 +659,28 @@ mod tests {
         ] {
             assert!(!sent(url), "{url}");
         }
+    }
+
+    /// A hostile registry cannot make a run hold gigabytes of tags.
+    #[test]
+    fn pages_share_one_size_limit() {
+        let mut calls = 0;
+        let pages = json_pages(
+            "https://h.example",
+            "https://h.example/1".into(),
+            20,
+            |_| {
+                calls += 1;
+                Ok(Response {
+                    status: 200,
+                    headers: vec![("link".into(), "</next>; rel=\"next\"".into())],
+                    body: format!("\"{}\"", "a".repeat(3 << 20)).into_bytes(),
+                })
+            },
+        );
+        let error = pages.unwrap_err().to_string();
+        assert_eq!(error, "h.example: tag list larger than 8 MiB");
+        assert_eq!(calls, 3);
     }
 
     #[test]

@@ -501,9 +501,9 @@ mod tests {
         }
     }
 
-    /// What could not be checked on the version in use is never clean.
+    /// What could not be checked is never clean.
     #[test]
-    fn presets_review_an_unchecked_current_version() {
+    fn presets_review_an_unchecked_version() {
         let dep = Dependency {
             ecosystem: EcosystemId::GithubActions,
             name: "actions/checkout".into(),
@@ -518,13 +518,18 @@ mod tests {
             transitive: false,
         };
         for name in ["balanced", "strict"] {
-            for key in [fact::VULNERABILITIES, fact::EXPLOITED, fact::MOVED_TAG] {
+            for (scope, key) in [
+                (Scope::Current, fact::VULNERABILITIES),
+                (Scope::Current, fact::EXPLOITED),
+                (Scope::Current, fact::MOVED_TAG),
+                (Scope::Candidate, fact::EXPLOITED),
+            ] {
                 let facts = Facts::from([
                     (fact::PINNED, Fact::Bool(true)),
                     (key, Fact::Unknown("no answer".into())),
                 ]);
-                let verdict = evaluate(&preset(name).rules, Scope::Current, &dep, &facts);
-                assert_eq!(verdict.action, Action::Review, "{name} {key}");
+                let verdict = evaluate(&preset(name).rules, scope, &dep, &facts);
+                assert_eq!(verdict.action, Action::Review, "{name} {scope:?} {key}");
             }
         }
     }

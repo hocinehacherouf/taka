@@ -76,12 +76,20 @@ pub fn terminal(report: &Report) -> String {
 }
 
 /// The last line of `check`. Any error, an answer missing offline included, is never a
-/// go-ahead, whatever the rules say.
+/// go-ahead, whatever the rules say. A go-ahead names what it was given without.
 fn answer(report: &Report) -> String {
     let verdicts = report.dependencies.iter().map(|d| d.verdict());
     match verdicts.max_by_key(|v| v.action) {
         Some(v) if report.errors.is_empty() => match v.action {
-            Action::Allow => "OK to download".into(),
+            Action::Allow => {
+                let facts = report.dependencies.iter().flat_map(|d| &d.facts);
+                let gaps = facts.filter(|(_, f)| **f == Fact::NotAssessed);
+                let gaps: Vec<_> = gaps.map(|(key, _)| *key).collect();
+                match gaps.as_slice() {
+                    [] => "OK to download".into(),
+                    gaps => format!("OK to download (not assessed: {})", gaps.join(", ")),
+                }
+            }
             _ => format!("Do not download: {} ({})", v.rule, v.origin),
         },
         _ => "Do not download: the check is incomplete".into(),

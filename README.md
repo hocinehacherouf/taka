@@ -59,7 +59,9 @@ taka check github-actions actions/checkout@v4.2.2
 ```
 
 The configuration of the current directory applies (or `--config`). The last line is
-`OK to download` or `Do not download`, and the exit code, without `--exit-code`, is `0`
+`OK to download` or `Do not download: <reason>`. When something was not assessed, as for
+every Docker image, it says so: `OK to download (not assessed: exploited, malicious,
+vulnerabilities)`. The exit code, without `--exit-code`, does not tell the two apart: `0`
 when allowed, `3` for `wait`, `review` or `block`, and `1` for an error, a source that
 could not be reached, or an answer missing from the cache with `--offline`.
 

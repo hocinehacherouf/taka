@@ -115,7 +115,12 @@ taka check github-actions actions/checkout@v4.2.2
 current directory. It judges it twice: by the `on: current` rules, and, as `adoption`, by
 the `on: candidate` rules on its `age`, `vulnerabilities`, `malicious` and `exploited`; the facts about an
 update do not apply. `pinned` does not apply either, as there is no file to pin in. The
-stricter verdict decides.
+stricter verdict decides. An image given with both a tag and a digest has the age of the tag
+only when the tag points to that digest; otherwise its `age` is `unknown`.
+
+The last line is `Do not download: <reason>`, or `OK to download`. It becomes
+`OK to download (not assessed: <facts>)` when some facts are `not_assessed`; the exit code
+is `0` in both cases.
 
 In this stage it only knows malware that an advisory already lists. There are no such
 records for Docker images, whose contents are `not_assessed`, and few for Actions.
@@ -270,6 +275,9 @@ check is incomplete: `Do not download`, exit code `1`.
   age, archived repositories) are the main protection.
 - A date marked `publisher` can be set by the author of the release, so it is weak proof
   of age. `strict` sends such candidates to review.
+- The age of an action is the age of its release. A tag moved to a new commit afterwards
+  keeps that age, and the metadata does not show the move unless the action is pinned to a
+  commit. Pinning is the protection: taka reports the actions that are not pinned.
 - A tag suffix is never crossed: `1.27-alpine3.19` is not updated to `1.27-alpine3.20`
   nor to `1.28`.
 

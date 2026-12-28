@@ -107,8 +107,9 @@ fn check_exit_codes_and_last_line() {
         {"method":"GET","url":"https://endoflife.date/api/nginx.json","error":"timeout"}]"#,
     );
     let http = fixtures("http/mixed");
-    let other_digest = format!("nginx:1.27@sha256:{}", "f".repeat(64));
-    let cases: [(&[&str], &Path, i32, &str); 8] = [
+    let digest = |c: &str| format!("nginx:1.27@sha256:{}", c.repeat(64));
+    let (own_digest, other_digest) = (digest("c"), digest("f"));
+    let cases: [(&[&str], &Path, i32, &str); 9] = [
         (
             &["github-actions", "tj-actions/changed-files@v45.0.0"],
             &http,
@@ -132,6 +133,12 @@ fn check_exit_codes_and_last_line() {
             eol_down.path(),
             1,
             "Do not download: the check is incomplete",
+        ),
+        (
+            &["docker", &own_digest],
+            &http,
+            0,
+            "OK to download (not assessed: eol, exploited, malicious, vulnerabilities)",
         ),
         // Docker pulls the digest, whose age the tag beside it does not tell.
         (

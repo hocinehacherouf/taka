@@ -1,0 +1,2 @@
+rules:
+  - { name: typo, when: { agee: "< 7d" }, action: wait }

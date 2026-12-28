@@ -1,0 +1,4 @@
+extends: [./b.yaml]
+ecosystems: { docker: { enabled: false } }
+github: { api_url: "https://a.example" }
+ignore: { paths: ["a/**"] }

@@ -1,0 +1,1 @@
+extends: ["github.com/acme/policies@abc"]

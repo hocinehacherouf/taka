@@ -1,0 +1,209 @@
+{
+  "$defs": {
+    "Action": {
+      "description": "Ordered from the mildest to the strictest.",
+      "enum": [
+        "allow",
+        "wait",
+        "review",
+        "block"
+      ],
+      "type": "string"
+    },
+    "EcosystemConfig": {
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "default": true,
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "EcosystemId": {
+      "enum": [
+        "docker",
+        "github-actions"
+      ],
+      "type": "string"
+    },
+    "Github": {
+      "additionalProperties": false,
+      "properties": {
+        "api_url": {
+          "default": null,
+          "description": "Defaults to `https://api.github.com`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "Ignore": {
+      "additionalProperties": false,
+      "properties": {
+        "paths": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "Match": {
+      "additionalProperties": false,
+      "description": "Narrows the dependencies a rule applies to.",
+      "properties": {
+        "ecosystem": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EcosystemId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "name": {
+          "description": "Glob on the dependency name.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "update_type": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/UpdateType"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "Rule": {
+      "additionalProperties": false,
+      "properties": {
+        "action": {
+          "$ref": "#/$defs/Action"
+        },
+        "match": {
+          "$ref": "#/$defs/Match",
+          "default": {}
+        },
+        "name": {
+          "type": "string"
+        },
+        "on": {
+          "$ref": "#/$defs/Scope",
+          "default": "candidate"
+        },
+        "when": {
+          "additionalProperties": {
+            "$ref": "#/$defs/Scalar"
+          },
+          "default": {},
+          "description": "Fact key to condition. All of them must hold.",
+          "type": "object"
+        }
+      },
+      "required": [
+        "name",
+        "action"
+      ],
+      "type": "object"
+    },
+    "Scalar": {
+      "anyOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "string"
+        }
+      ],
+      "description": "YAML reads an unquoted `true` as a boolean."
+    },
+    "Scope": {
+      "description": "Which reference a rule judges.",
+      "enum": [
+        "current",
+        "candidate"
+      ],
+      "type": "string"
+    },
+    "UpdateType": {
+      "enum": [
+        "major",
+        "minor",
+        "patch",
+        "digest",
+        "pin"
+      ],
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "One configuration or preset file.",
+  "properties": {
+    "ecosystems": {
+      "additionalProperties": false,
+      "properties": {
+        "docker": {
+          "$ref": "#/$defs/EcosystemConfig"
+        },
+        "github-actions": {
+          "$ref": "#/$defs/EcosystemConfig"
+        }
+      },
+      "type": "object"
+    },
+    "extends": {
+      "default": null,
+      "description": "Preset names or paths starting with `./`. Defaults to `[balanced]` in the repository file.",
+      "items": {
+        "type": "string"
+      },
+      "type": [
+        "array",
+        "null"
+      ]
+    },
+    "github": {
+      "$ref": "#/$defs/Github"
+    },
+    "ignore": {
+      "$ref": "#/$defs/Ignore"
+    },
+    "pin": {
+      "additionalProperties": false,
+      "default": {},
+      "properties": {
+        "docker": {
+          "type": "boolean"
+        },
+        "github-actions": {
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "rules": {
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/Rule"
+      },
+      "type": "array"
+    }
+  },
+  "title": "ConfigFile",
+  "type": "object"
+}

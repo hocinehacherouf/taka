@@ -1,0 +1,294 @@
+# Configuration
+
+taka reads `.taka.yaml` at the root of the scanned directory, or the file given with
+`--config <FILE>`. Without either, the `balanced` preset applies. Unknown keys are
+errors. [config.schema.json](config.schema.json) is the JSON Schema of the file
+(`taka config schema`).
+
+```sh
+taka config validate [PATH]   # "ok", or <file>:<line>: <message>
+taka config show [PATH]       # the merged configuration, with the origin of each rule
+```
+
+## What is read
+
+| File | Docker images | Actions |
+| --- | --- | --- |
+| `Dockerfile`, `Dockerfile.*`, `*.Dockerfile` | `FROM`, `COPY --from=`, `RUN --mount=…,from=` | |
+| `compose.yaml`, `compose.*.yaml`, `docker-compose*.yaml`, or `.yml` | `services.<name>.image` | |
+| `.github/workflows/*.yml` or `.yaml` | `jobs.<id>.container` (or its `image`), `jobs.<id>.services.<name>.image`, `uses: docker://…` | `uses`, including reusable workflows |
+| `action.yml` or `action.yaml`, at any depth | `runs.image: docker://…`, `uses: docker://…` | `runs.steps[].uses` |
+| `.github/workflows/actions.lock` | | locked commits and transitive actions |
+
+Images in workflows and action metadata are read only when `github-actions` is enabled too.
+
+Local `./` references and a `runs.image` that names a file are skipped. An image or
+reference written with a variable or `${{ … }}` is reported as unresolved.
+
+## Keys
+
+```yaml
+# Presets to build on: `balanced`, `strict`, or a file starting with `./`.
+# A file without this key extends `balanced`; `[]` extends nothing.
+extends: [balanced, ./policies/ours.yaml]
+
+# Both ecosystems are enabled by default.
+ecosystems:
+  docker: { enabled: true }
+  github-actions: { enabled: false }
+
+# Whether `plan` proposes to pin what is not pinned (digest or commit).
+pin:
+  docker: false
+  github-actions: true
+
+# Files not to read, as globs relative to the scanned directory.
+ignore:
+  paths: ["vendor/**", "**/testdata/**"]
+
+# For GitHub Enterprise. Must start with https://. Read "Credentials" below.
+github:
+  api_url: https://github.example.com/api/v3
+
+# Your own rules, tried before those of the presets.
+rules:
+  - name: trust-our-actions      # unique within its file
+    on: candidate                # or `current`; defaults to `candidate`
+    match:                       # all optional
+      ecosystem: github-actions  # or `docker`
+      name: "my-org/*"           # glob on the dependency name
+      update_type: minor         # major, minor, patch, digest or pin
+    when: { age: ">= 1d", vulnerabilities: none }
+    action: allow                # allow, wait, review or block
+```
+
+### Ignored paths
+
+taka does **not** honour `.gitignore`: a file that git tracks must be found even when an
+ignore rule would hide it. So build and vendor folders are read unless `ignore.paths`
+names them. A pattern must match **files**: write `vendor/**`, not `vendor`. `*` stays
+within one directory, `**` crosses them.
+
+### Merging
+
+The file's own settings come first, then each preset of `extends` in order, each with
+its own presets before the next one.
+
+- Rules are appended in that order.
+- For `ecosystems`, `pin` and `github.api_url`, the first value set wins.
+- `ignore.paths` are added up.
+- A preset named twice is read once. A cycle is an error.
+
+A preset path is relative to the file that names it, must stay inside the scanned
+directory and may not go through a symlink. Files are limited to 1 MiB. Remote presets
+are not supported.
+
+## Rules
+
+Each dependency is judged twice by the same ordered list: the reference in use (rules
+with `on: current`), and, in `plan`, each newer version (`on: candidate`; see "Before you
+download" for `check`). **The first
+rule that matches wins.** A rule matches when its `match` and every condition of `when`
+hold. If none matches, the verdict is `review` (`no-rule-matched`). A reference taka
+cannot resolve, such as `${BASE}`, is `review` (`unresolved-reference`).
+
+| Action | Meaning |
+| --- | --- |
+| `allow` | Fine to use. |
+| `wait` | Not yet: eligible later. Not possible on `current`. |
+| `review` | A person must decide. |
+| `block` | Do not use. |
+
+A candidate is a newer tag of the same format: as many number parts and the same
+suffix. At most 20 are judged per dependency, newest first. With the presets, a candidate
+that is itself known to be exploited is `block`; one that keeps a known vulnerability of the
+version in use, not exploited, can be allowed, and the report shows how many it has.
+
+## Before you download
+
+```sh
+taka check docker nginx:1.27
+taka check github-actions actions/checkout@v4.2.2
+```
+
+`check` judges one named version before you download it, with the configuration of the
+current directory. It judges it twice: by the `on: current` rules, and, as `adoption`, by
+the `on: candidate` rules on its `age`, `vulnerabilities`, `malicious` and `exploited`; the facts about an
+update do not apply. `pinned` does not apply either, as there is no file to pin in. The
+stricter verdict decides. An image given with both a tag and a digest has the age of the tag
+only when the tag points to that digest; otherwise its `age` is `unknown`.
+
+The last line is `Do not download: <reason>`, or `OK to download`. It becomes
+`OK to download (not assessed: <facts>)` when some facts are `not_assessed`; the exit code
+is `0` in both cases.
+
+In this stage it only knows malware that an advisory already lists. There are no such
+records for Docker images, whose contents are `not_assessed`, and few for Actions.
+
+## Facts and conditions
+
+| Key | Scope | What it says | Values besides the states |
+| --- | --- | --- | --- |
+| `age` | candidate | days since release | `"< 7d"`, `"<= 7d"`, `"> 7d"`, `">= 7d"` |
+| `age.origin` | candidate | who says when it was released | `registry`, `publisher` |
+| `update_type` | candidate | size of the update | `major`, `minor`, `patch`, `digest`, `pin` |
+| `introduces_vulnerability` | candidate | has an advisory the current one has not | `true`, `false` |
+| `fixes.exploited` | candidate | fixes an exploited vulnerability | `true`, `false` |
+| `vulnerabilities` | both | advisories affecting it | `none`, `any` |
+| `malicious` | both | known as malicious | `true`, `false` |
+| `exploited` | both | a vulnerability of it is exploited | `true`, `false` |
+| `pinned` | current | pinned to a digest or commit | `true`, `false` |
+| `moved_tag` | current | the tag no longer points to the pinned commit | `true`, `false` |
+| `eol` | current | the release line reached its end of life | `true`, `false` |
+| `archived` | current | the repository is archived | `true`, `false` |
+
+### The four states
+
+A fact is in one of four states. Every key also accepts the last three as a condition,
+for example `when: { eol: unknown }`.
+
+| State | Meaning |
+| --- | --- |
+| a value | The question was answered. |
+| `unknown` | It could not be answered: a source failed, or has no data for this one. |
+| `not_assessed` | taka does not check this for that ecosystem yet. |
+| `not_applicable` | The question has no meaning here, or is not asked in this scope. |
+
+A value condition never matches the other three states: `unknown` and `not_assessed`
+are never read as clean. They do not stop an `allow` by themselves either, unless a rule
+says so; the report lists them next to each verdict.
+
+## Presets
+
+`balanced`, the default:
+
+```yaml
+# First match wins.
+pin: { github-actions: true, docker: false }
+rules:
+  - { name: malicious-candidate, when: { malicious: "true" }, action: block }
+  - { name: exploited-candidate, when: { exploited: "true" }, action: block }
+  - { name: vulnerabilities-unknown, when: { vulnerabilities: unknown }, action: review }
+  - { name: exploited-candidate-unknown, when: { exploited: unknown }, action: review }
+  - { name: exploited-fix, when: { fixes.exploited: "true", vulnerabilities: none, malicious: "false" }, action: allow }
+  - { name: exploited-fix-unclean, when: { fixes.exploited: "true" }, action: review }
+  - { name: introduces-vulnerability, when: { introduces_vulnerability: "true" }, action: review }
+  - { name: introduces-vulnerability-unknown, when: { introduces_vulnerability: unknown }, action: review }
+  - { name: age-unknown, when: { age: unknown }, action: review }
+  - { name: cooldown, when: { age: "< 7d" }, action: wait }
+  - { name: major-update, match: { update_type: major }, action: review }
+  - { name: default-candidate, action: allow }
+  - { name: malicious-current, on: current, when: { malicious: "true" }, action: block }
+  - { name: moved-tag, on: current, when: { moved_tag: "true" }, action: block }
+  - { name: exploited-current, on: current, when: { exploited: "true" }, action: block }
+  - { name: unknown-vulnerabilities, on: current, when: { vulnerabilities: unknown }, action: review }
+  - { name: unknown-exploitation, on: current, when: { exploited: unknown }, action: review }
+  - { name: unknown-moved-tag, on: current, when: { moved_tag: unknown }, action: review }
+  - { name: vulnerable-current, on: current, when: { vulnerabilities: any }, action: review }
+  - { name: end-of-life, on: current, when: { eol: "true" }, action: review }
+  - { name: archived, on: current, when: { archived: "true" }, action: review }
+  - { name: unpinned-action, on: current, match: { ecosystem: github-actions }, when: { pinned: "false" }, action: review }
+  - { name: default-current, on: current, action: allow }
+```
+
+`strict`:
+
+```yaml
+# First match wins.
+pin: { github-actions: true, docker: true }
+rules:
+  - { name: malicious-candidate, when: { malicious: "true" }, action: block }
+  - { name: exploited-candidate, when: { exploited: "true" }, action: block }
+  - { name: vulnerabilities-unknown, when: { vulnerabilities: unknown }, action: review }
+  - { name: exploited-candidate-unknown, when: { exploited: unknown }, action: review }
+  - { name: exploited-fix, when: { fixes.exploited: "true", vulnerabilities: none, malicious: "false" }, action: review }
+  - { name: exploited-fix-unclean, when: { fixes.exploited: "true" }, action: review }
+  - { name: introduces-vulnerability, when: { introduces_vulnerability: "true" }, action: review }
+  - { name: introduces-vulnerability-unknown, when: { introduces_vulnerability: unknown }, action: review }
+  - { name: age-unknown, when: { age: unknown }, action: review }
+  - { name: publisher-date, when: { age.origin: publisher }, action: review }
+  - { name: cooldown, when: { age: "< 14d" }, action: wait }
+  - { name: major-update, match: { update_type: major }, action: review }
+  - { name: default-candidate, action: allow }
+  - { name: malicious-current, on: current, when: { malicious: "true" }, action: block }
+  - { name: moved-tag, on: current, when: { moved_tag: "true" }, action: block }
+  - { name: exploited-current, on: current, when: { exploited: "true" }, action: block }
+  - { name: unknown-vulnerabilities, on: current, when: { vulnerabilities: unknown }, action: review }
+  - { name: unknown-exploitation, on: current, when: { exploited: unknown }, action: review }
+  - { name: unknown-moved-tag, on: current, when: { moved_tag: unknown }, action: review }
+  - { name: vulnerable-current, on: current, when: { vulnerabilities: any }, action: review }
+  - { name: end-of-life, on: current, when: { eol: "true" }, action: review }
+  - { name: archived, on: current, when: { archived: "true" }, action: review }
+  - { name: unpinned, on: current, when: { pinned: "false" }, action: review }
+  - { name: default-current, on: current, action: allow }
+```
+
+## Credentials
+
+The settings taka takes from the environment are these:
+
+- `GITHUB_TOKEN`: sent only to `api.github.com`. It is sent to the API of the
+  repository's `github.api_url` only when your own environment sets
+  `TAKA_GITHUB_API_URL` to that same URL: the scanned repository picks the URL, so it
+  must not pick who gets your token.
+- `TAKA_GITHUB_API_URL`: the API URL you trust with `GITHUB_TOKEN`. It does not change
+  the URL taka calls.
+- `TAKA_REGISTRY_AUTH_<anything>`: the value is `host=user:password`, and the
+  credentials are sent only for that registry host. The host is compared as a whole (no
+  wildcard, case ignored); `docker.io` also names `registry-1.docker.io`. The end of the
+  variable name means nothing.
+
+```sh
+export TAKA_REGISTRY_AUTH_WORK='registry.example.com=ci:secret'
+```
+
+Without `GITHUB_TOKEN`, GitHub allows few requests per hour.
+
+The libraries taka uses read a few variables too:
+
+- `ALL_PROXY`, `HTTPS_PROXY`, `HTTP_PROXY` and `NO_PROXY`, or their lower-case forms: the
+  proxy requests go through. The first of the first three that is set, in that order, is
+  used.
+- `NO_COLOR`, `CLICOLOR`, `CLICOLOR_FORCE`, `TERM` and `CI`: colours in the terminal report.
+- `HOME` and, on Linux, `XDG_CACHE_HOME`: where the cache is.
+
+## Cache and offline mode
+
+Answers are cached in the `taka` folder of the user cache directory
+(`~/Library/Caches/taka` on macOS, `~/.cache/taka` on Linux). `--offline` sends no
+request and serves cached answers **whatever their age**; what is not cached is
+`unknown`, which does not by itself make `scan` or `plan` fail. For `check` it means the
+check is incomplete: `Do not download`, exit code `1`.
+
+## Known limits
+
+- A GitHub Action pinned to a commit is matched to advisories through the version tags of
+  that commit. OSV returned nothing for the commit query that was tried, on the malicious
+  commit of GHSA-mrrh-fwg8-r2c3, so when the repository has advisories and no version tag points to
+  the pinned commit, its vulnerabilities are reported as unknown.
+- Docker image contents are not assessed: `vulnerabilities`, `malicious` and
+  `exploited` are `not_assessed` for images.
+- `eol` is known for common Docker Hub official images only, and only when the tag starts
+  with a release number. For a tag such as `latest` or `bookworm`, or a release line that
+  endoflife.date does not list, it is `not_assessed`; for other images, `not_applicable`.
+- Advisory coverage of GitHub Actions is thin. taka's own signals (pinning, moved tags,
+  age, archived repositories) are the main protection.
+- A date marked `publisher` can be set by the author of the release, so it is weak proof
+  of age. `strict` sends such candidates to review.
+- In a Dockerfile, a line starting with `FROM` inside a heredoc or a continued line is
+  reported as unresolved, because taka cannot tell it from an instruction. So is the use of a
+  build stage named after the first heredoc of the file.
+- The age of an action is the age of its release. A tag moved to a new commit afterwards
+  keeps that age, and the metadata does not show the move unless the action is pinned to a
+  commit. Pinning is the protection: taka reports the actions that are not pinned.
+- A tag suffix is never crossed: `1.27-alpine3.19` is not updated to `1.27-alpine3.20`
+  nor to `1.28`.
+
+## Data sources
+
+- [OSV](https://osv.dev), for advisories.
+- [GitHub Advisory Database](https://github.com/github/advisory-database), licensed
+  [CC-BY 4.0](https://creativecommons.org/licenses/by/4.0/), read through OSV.
+- [CISA Known Exploited Vulnerabilities](https://www.cisa.gov/known-exploited-vulnerabilities-catalog).
+- [FIRST EPSS](https://www.first.org/epss/), for exploitation probabilities.
+- [endoflife.date](https://endoflife.date), for end-of-life dates.

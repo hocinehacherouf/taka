@@ -1,0 +1,5 @@
+ecosystems: { docker: { enabled: true }, github-actions: { enabled: false } }
+github: { api_url: "https://b.example" }
+ignore: { paths: ["b/**"] }
+rules:
+  - { name: from-b, action: review }

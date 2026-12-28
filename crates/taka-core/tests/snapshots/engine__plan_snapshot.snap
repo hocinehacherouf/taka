@@ -1,0 +1,614 @@
+---
+source: crates/taka-core/tests/engine.rs
+expression: "mixed(Mode::Plan)"
+---
+{
+  "schema_version": 1,
+  "command": "plan",
+  "generated_at": "2026-12-28T00:00:00Z",
+  "summary": {
+    "dependencies": 5,
+    "unresolved": 1,
+    "findings": {
+      "allow": 2,
+      "review": 2,
+      "block": 1
+    },
+    "proposals": {
+      "allow": 3,
+      "wait": 1,
+      "review": 2
+    },
+    "not_assessed": [
+      "docker: eol",
+      "docker: exploited",
+      "docker: malicious",
+      "docker: vulnerabilities"
+    ],
+    "libyears": {
+      "docker": 0.98,
+      "github-actions": 4.55
+    },
+    "libyears_total": 5.53,
+    "undated": 1
+  },
+  "dependencies": [
+    {
+      "dependency": {
+        "ecosystem": "github-actions",
+        "name": "actions/checkout",
+        "reference": {
+          "version": "v4.2.2",
+          "pin": "11bd71901bbe5b1630ceea73d27597364c9af683",
+          "pin_source": "inline",
+          "unresolved": false
+        },
+        "location": {
+          "path": ".github/workflows/ci.yml",
+          "line": 6
+        },
+        "raw": "actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683",
+        "transitive": false
+      },
+      "exact_version": "v4.2.2",
+      "release_date": {
+        "state": "value",
+        "value": {
+          "at": "2024-10-23T14:46:00Z",
+          "origin": "registry"
+        }
+      },
+      "facts": {
+        "archived": {
+          "state": "value",
+          "value": false
+        },
+        "eol": {
+          "state": "not_applicable"
+        },
+        "exploited": {
+          "state": "value",
+          "value": false
+        },
+        "malicious": {
+          "state": "value",
+          "value": false
+        },
+        "moved_tag": {
+          "state": "value",
+          "value": false
+        },
+        "pinned": {
+          "state": "value",
+          "value": true
+        },
+        "vulnerabilities": {
+          "state": "value",
+          "value": 0
+        }
+      },
+      "finding": {
+        "action": "allow",
+        "rule": "default-current",
+        "origin": "balanced"
+      },
+      "adoption": null,
+      "advisories": [],
+      "newest": "v5.0.0",
+      "proposal": null,
+      "held_back": {
+        "version": "v5.0.0",
+        "pin": {
+          "state": "value",
+          "value": "08c6903cd8c0fde910a37f88322edcfb5dd907a8"
+        },
+        "update_type": "major",
+        "facts": {
+          "age": {
+            "state": "value",
+            "value": {
+              "days": 503,
+              "origin": "registry"
+            }
+          },
+          "exploited": {
+            "state": "value",
+            "value": false
+          },
+          "fixes.exploited": {
+            "state": "value",
+            "value": false
+          },
+          "introduces_vulnerability": {
+            "state": "value",
+            "value": false
+          },
+          "malicious": {
+            "state": "value",
+            "value": false
+          },
+          "update_type": {
+            "state": "value",
+            "value": "major"
+          },
+          "vulnerabilities": {
+            "state": "value",
+            "value": 0
+          }
+        },
+        "verdict": {
+          "action": "review",
+          "rule": "major-update",
+          "origin": "balanced"
+        },
+        "eligible_on": null,
+        "fixes": []
+      },
+      "candidates_capped": false
+    },
+    {
+      "dependency": {
+        "ecosystem": "github-actions",
+        "name": "tj-actions/changed-files",
+        "reference": {
+          "version": "v45.0.0",
+          "pin": null,
+          "pin_source": null,
+          "unresolved": false
+        },
+        "location": {
+          "path": ".github/workflows/ci.yml",
+          "line": 7
+        },
+        "raw": "tj-actions/changed-files@v45.0.0",
+        "transitive": false
+      },
+      "exact_version": "v45.0.0",
+      "release_date": {
+        "state": "value",
+        "value": {
+          "at": "2024-09-01T00:00:00Z",
+          "origin": "registry"
+        }
+      },
+      "facts": {
+        "archived": {
+          "state": "value",
+          "value": false
+        },
+        "eol": {
+          "state": "not_applicable"
+        },
+        "exploited": {
+          "state": "value",
+          "value": true
+        },
+        "malicious": {
+          "state": "value",
+          "value": false
+        },
+        "moved_tag": {
+          "state": "not_applicable"
+        },
+        "pinned": {
+          "state": "value",
+          "value": false
+        },
+        "vulnerabilities": {
+          "state": "value",
+          "value": 1
+        }
+      },
+      "finding": {
+        "action": "block",
+        "rule": "exploited-current",
+        "origin": "balanced"
+      },
+      "adoption": null,
+      "advisories": [
+        {
+          "id": "GHSA-mrrh-fwg8-r2c3",
+          "aliases": [
+            "CVE-2025-30066"
+          ],
+          "summary": "tj-actions changed-files through 45.0.7 allows remote attackers to discover secrets by reading actions logs.",
+          "exploited": true,
+          "epss": 0.77568,
+          "fixed_in": [
+            "46.0.1"
+          ]
+        }
+      ],
+      "newest": "v46.0.1",
+      "proposal": {
+        "version": "v46.0.1",
+        "pin": {
+          "state": "value",
+          "value": "2f7c5bfce28377bc069a65ba478de0a74aa0ca32"
+        },
+        "update_type": "major",
+        "facts": {
+          "age": {
+            "state": "value",
+            "value": {
+              "days": 2,
+              "origin": "registry"
+            }
+          },
+          "exploited": {
+            "state": "value",
+            "value": false
+          },
+          "fixes.exploited": {
+            "state": "value",
+            "value": true
+          },
+          "introduces_vulnerability": {
+            "state": "value",
+            "value": false
+          },
+          "malicious": {
+            "state": "value",
+            "value": false
+          },
+          "update_type": {
+            "state": "value",
+            "value": "major"
+          },
+          "vulnerabilities": {
+            "state": "value",
+            "value": 0
+          }
+        },
+        "verdict": {
+          "action": "allow",
+          "rule": "exploited-fix",
+          "origin": "balanced"
+        },
+        "eligible_on": null,
+        "fixes": [
+          "GHSA-mrrh-fwg8-r2c3"
+        ]
+      },
+      "held_back": null,
+      "candidates_capped": false
+    },
+    {
+      "dependency": {
+        "ecosystem": "github-actions",
+        "name": "actions/setup-node",
+        "reference": {
+          "version": "v4",
+          "pin": null,
+          "pin_source": null,
+          "unresolved": false
+        },
+        "location": {
+          "path": ".github/workflows/ci.yml",
+          "line": 8
+        },
+        "raw": "actions/setup-node@v4",
+        "transitive": false
+      },
+      "exact_version": "v4.4.0",
+      "release_date": {
+        "state": "value",
+        "value": {
+          "at": "2025-04-14T02:36:12Z",
+          "origin": "publisher"
+        }
+      },
+      "facts": {
+        "archived": {
+          "state": "value",
+          "value": false
+        },
+        "eol": {
+          "state": "not_applicable"
+        },
+        "exploited": {
+          "state": "value",
+          "value": false
+        },
+        "malicious": {
+          "state": "value",
+          "value": false
+        },
+        "moved_tag": {
+          "state": "not_applicable"
+        },
+        "pinned": {
+          "state": "value",
+          "value": false
+        },
+        "vulnerabilities": {
+          "state": "value",
+          "value": 0
+        }
+      },
+      "finding": {
+        "action": "review",
+        "rule": "unpinned-action",
+        "origin": "balanced"
+      },
+      "adoption": null,
+      "advisories": [],
+      "newest": "v5",
+      "proposal": {
+        "version": "v4",
+        "pin": {
+          "state": "value",
+          "value": "49933ea5288caeca8642d1e84afbd3f7d6820020"
+        },
+        "update_type": "pin",
+        "facts": {
+          "age": {
+            "state": "value",
+            "value": {
+              "days": 622,
+              "origin": "publisher"
+            }
+          },
+          "exploited": {
+            "state": "value",
+            "value": false
+          },
+          "fixes.exploited": {
+            "state": "value",
+            "value": false
+          },
+          "introduces_vulnerability": {
+            "state": "value",
+            "value": false
+          },
+          "malicious": {
+            "state": "value",
+            "value": false
+          },
+          "update_type": {
+            "state": "value",
+            "value": "pin"
+          },
+          "vulnerabilities": {
+            "state": "value",
+            "value": 0
+          }
+        },
+        "verdict": {
+          "action": "allow",
+          "rule": "default-candidate",
+          "origin": "balanced"
+        },
+        "eligible_on": null,
+        "fixes": []
+      },
+      "held_back": {
+        "version": "v5",
+        "pin": {
+          "state": "value",
+          "value": "a0853c24544627f65ddf259abe73b1d18a591444"
+        },
+        "update_type": "major",
+        "facts": {
+          "age": {
+            "state": "value",
+            "value": {
+              "days": 100,
+              "origin": "registry"
+            }
+          },
+          "exploited": {
+            "state": "value",
+            "value": false
+          },
+          "fixes.exploited": {
+            "state": "value",
+            "value": false
+          },
+          "introduces_vulnerability": {
+            "state": "value",
+            "value": false
+          },
+          "malicious": {
+            "state": "value",
+            "value": false
+          },
+          "update_type": {
+            "state": "value",
+            "value": "major"
+          },
+          "vulnerabilities": {
+            "state": "value",
+            "value": 0
+          }
+        },
+        "verdict": {
+          "action": "review",
+          "rule": "major-update",
+          "origin": "balanced"
+        },
+        "eligible_on": null,
+        "fixes": []
+      },
+      "candidates_capped": false
+    },
+    {
+      "dependency": {
+        "ecosystem": "docker",
+        "name": "docker.io/library/nginx",
+        "reference": {
+          "version": "1.26",
+          "pin": null,
+          "pin_source": null,
+          "unresolved": false
+        },
+        "location": {
+          "path": "Dockerfile",
+          "line": 1
+        },
+        "raw": "nginx:1.26",
+        "transitive": false
+      },
+      "exact_version": "1.26",
+      "release_date": {
+        "state": "value",
+        "value": {
+          "at": "2026-01-01T00:00:00Z",
+          "origin": "registry"
+        }
+      },
+      "facts": {
+        "archived": {
+          "state": "not_applicable"
+        },
+        "eol": {
+          "state": "not_assessed"
+        },
+        "exploited": {
+          "state": "not_assessed"
+        },
+        "malicious": {
+          "state": "not_assessed"
+        },
+        "moved_tag": {
+          "state": "not_applicable"
+        },
+        "pinned": {
+          "state": "value",
+          "value": false
+        },
+        "vulnerabilities": {
+          "state": "not_assessed"
+        }
+      },
+      "finding": {
+        "action": "allow",
+        "rule": "default-current",
+        "origin": "balanced"
+      },
+      "adoption": null,
+      "advisories": [],
+      "newest": "1.28",
+      "proposal": {
+        "version": "1.27",
+        "pin": {
+          "state": "not_applicable"
+        },
+        "update_type": "minor",
+        "facts": {
+          "age": {
+            "state": "value",
+            "value": {
+              "days": 40,
+              "origin": "registry"
+            }
+          },
+          "exploited": {
+            "state": "not_assessed"
+          },
+          "fixes.exploited": {
+            "state": "not_assessed"
+          },
+          "introduces_vulnerability": {
+            "state": "not_assessed"
+          },
+          "malicious": {
+            "state": "not_assessed"
+          },
+          "update_type": {
+            "state": "value",
+            "value": "minor"
+          },
+          "vulnerabilities": {
+            "state": "not_assessed"
+          }
+        },
+        "verdict": {
+          "action": "allow",
+          "rule": "default-candidate",
+          "origin": "balanced"
+        },
+        "eligible_on": null,
+        "fixes": []
+      },
+      "held_back": {
+        "version": "1.28",
+        "pin": {
+          "state": "not_applicable"
+        },
+        "update_type": "minor",
+        "facts": {
+          "age": {
+            "state": "value",
+            "value": {
+              "days": 2,
+              "origin": "registry"
+            }
+          },
+          "exploited": {
+            "state": "not_assessed"
+          },
+          "fixes.exploited": {
+            "state": "not_assessed"
+          },
+          "introduces_vulnerability": {
+            "state": "not_assessed"
+          },
+          "malicious": {
+            "state": "not_assessed"
+          },
+          "update_type": {
+            "state": "value",
+            "value": "minor"
+          },
+          "vulnerabilities": {
+            "state": "not_assessed"
+          }
+        },
+        "verdict": {
+          "action": "wait",
+          "rule": "cooldown",
+          "origin": "balanced"
+        },
+        "eligible_on": "2027-01-02",
+        "fixes": []
+      },
+      "candidates_capped": false
+    },
+    {
+      "dependency": {
+        "ecosystem": "docker",
+        "name": "${BASE}",
+        "reference": {
+          "version": null,
+          "pin": null,
+          "pin_source": null,
+          "unresolved": true
+        },
+        "location": {
+          "path": "Dockerfile",
+          "line": 2
+        },
+        "raw": "${BASE}",
+        "transitive": false
+      },
+      "exact_version": null,
+      "release_date": {
+        "state": "not_applicable"
+      },
+      "facts": {},
+      "finding": {
+        "action": "review",
+        "rule": "unresolved-reference",
+        "origin": "taka"
+      },
+      "adoption": null,
+      "advisories": [],
+      "newest": null,
+      "proposal": null,
+      "held_back": null,
+      "candidates_capped": false
+    }
+  ],
+  "errors": []
+}

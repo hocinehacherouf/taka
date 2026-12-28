@@ -1,0 +1,280 @@
+//! The binary, over the recorded answers of `taka-core`: no network, no real cache.
+// A release build has no test hooks: it would go to the network.
+#![cfg(debug_assertions)]
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Output;
+
+use serde_json::Value;
+
+fn fixtures(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../taka-core/tests/fixtures")
+        .join(name)
+}
+
+fn mixed() -> String {
+    fixtures("repos/mixed").display().to_string()
+}
+
+/// `taka` with an empty environment but the test hooks and a temporary home.
+// The ban on spawning is for the tool itself, not for its tests.
+#[allow(clippy::disallowed_methods)]
+fn taka(args: &[&str], http: &Path, env: &[(&str, &str)]) -> Output {
+    let home = tempfile::tempdir().unwrap();
+    std::process::Command::new(env!("CARGO_BIN_EXE_taka"))
+        .args(args)
+        .env_clear()
+        .env("HOME", home.path())
+        .env("XDG_CACHE_HOME", home.path())
+        .env("TAKA_TEST_FIXTURES", http)
+        .env("TAKA_TEST_NOW", "2026-12-28T00:00:00Z")
+        .envs(env.iter().copied())
+        .output()
+        .unwrap()
+}
+
+fn run(args: &[&str]) -> Output {
+    taka(args, &fixtures("http/mixed"), &[])
+}
+
+fn code(output: &Output) -> i32 {
+    output.status.code().expect("not killed")
+}
+
+fn text(bytes: &[u8]) -> &str {
+    std::str::from_utf8(bytes).expect("UTF-8")
+}
+
+/// A temporary directory holding one file.
+fn repo(name: &str, content: &str) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join(name), content).unwrap();
+    dir
+}
+
+fn path(dir: &tempfile::TempDir) -> &str {
+    dir.path().to_str().unwrap()
+}
+
+#[test]
+fn version_flag_prints_name_and_version() {
+    let output = run(&["--version"]);
+    assert_eq!(code(&output), 0);
+    assert_eq!(text(&output.stdout).trim(), "taka 0.1.0");
+}
+
+#[test]
+fn plan_json_is_valid_and_versioned() {
+    let output = run(&["plan", &mixed(), "--format", "json"]);
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["schema_version"], 1);
+    assert_eq!(report["command"], "plan");
+    assert_eq!(code(&output), 0);
+}
+
+#[test]
+fn exit_codes() {
+    let allowed = repo("Dockerfile", "FROM nginx:1.26\n");
+    let timeout = repo(
+        "index.json",
+        r#"[{"method":"GET","url":"https://registry-1.docker.io/v2/library/nginx/tags/list?n=1000","error":"timeout"}]"#,
+    );
+    let mixed = mixed();
+    let http = fixtures("http/mixed");
+    let cases: [(&[&str], &Path, i32); 5] = [
+        (&["plan", &mixed, "--exit-code"], &http, 3),
+        (&["plan", path(&allowed), "--exit-code"], &http, 2),
+        (&["scan", &mixed], &http, 0),
+        (&["scan", path(&allowed)], timeout.path(), 1),
+        // A mistyped flag must not read as "updates available".
+        (&["plan", "--exit-cod"], &http, 1),
+    ];
+    for (args, http, want) in cases {
+        let output = taka(args, http, &[]);
+        assert_eq!(code(&output), want, "{args:?}: {}", text(&output.stderr));
+    }
+}
+
+#[test]
+fn check_exit_codes_and_last_line() {
+    // The end-of-life source fails, and no rule reads that gap: still not a go-ahead.
+    let eol_down = repo(
+        "index.json",
+        r#"[
+        {"method":"GET","url":"https://registry-1.docker.io/v2/library/nginx/tags/list?n=1000","status":200,"body":"{\"tags\":[\"1.27\"]}"},
+        {"method":"GET","url":"https://hub.docker.com/v2/namespaces/library/repositories/nginx/tags/1.27","status":200,"body":"{\"tag_last_pushed\":\"2026-11-18T00:00:00Z\"}"},
+        {"method":"GET","url":"https://endoflife.date/api/nginx.json","error":"timeout"}]"#,
+    );
+    let http = fixtures("http/mixed");
+    let digest = |c: &str| format!("nginx:1.27@sha256:{}", c.repeat(64));
+    let (own_digest, other_digest) = (digest("c"), digest("f"));
+    let cases: [(&[&str], &Path, i32, &str); 9] = [
+        (
+            &["github-actions", "tj-actions/changed-files@v45.0.0"],
+            &http,
+            3,
+            "Do not download: exploited-current (balanced)",
+        ),
+        (
+            &["github-actions", "tj-actions/changed-files@v46.0.1"],
+            &http,
+            3,
+            "Do not download: cooldown (balanced)",
+        ),
+        (
+            &["github-actions", "actions/checkout@v4.2.2"],
+            &http,
+            0,
+            "OK to download",
+        ),
+        (
+            &["docker", "nginx:1.27"],
+            eol_down.path(),
+            1,
+            "Do not download: the check is incomplete",
+        ),
+        (
+            &["docker", &own_digest],
+            &http,
+            0,
+            "OK to download (not assessed: eol, exploited, malicious, vulnerabilities)",
+        ),
+        // Docker pulls the digest, whose age the tag beside it does not tell.
+        (
+            &["docker", &other_digest],
+            &http,
+            3,
+            "Do not download: age-unknown (balanced)",
+        ),
+        (&["docker", "${X}"], &http, 1, ""),
+        // Offline with nothing cached: a missing answer fails no `scan`, but is no go-ahead.
+        (
+            &["docker", "nginx:1.27", "--offline"],
+            &http,
+            1,
+            "Do not download: the check is incomplete",
+        ),
+        // An image named as an action is not an action.
+        (&["github-actions", "docker://nginx:1.27"], &http, 1, ""),
+    ];
+    for (args, http, want, last) in cases {
+        let output = taka(&[&["check"], args].concat(), http, &[]);
+        let (stdout, stderr) = (text(&output.stdout), text(&output.stderr));
+        assert_eq!(code(&output), want, "{args:?}: {stdout}{stderr}");
+        assert_eq!(stdout.lines().last().unwrap_or_default(), last, "{stdout}");
+        if last.is_empty() {
+            assert!(stderr.contains("expected"), "{stderr}");
+        }
+    }
+}
+
+#[test]
+fn terminal_report_shows_rule_and_origin() {
+    let output = run(&["plan", &mixed()]);
+    let stdout = text(&output.stdout);
+    assert!(stdout.contains("exploited-current (balanced)"), "{stdout}");
+    assert!(stdout.contains("Not assessed"), "{stdout}");
+    assert!(!stdout.contains('\u{1b}'), "{stdout}");
+}
+
+/// A version that is still exploited is never proposed, be it newer or the current one.
+#[test]
+fn plan_never_proposes_an_exploited_version() {
+    let http = fixtures("http");
+    let index = fs::read_to_string(http.join("mixed/index.json")).unwrap();
+    let index = index.replace("\"../", &format!("\"{}/", http.display()));
+    let held_back = "  held back  v45.0.1 (patch, known vulnerabilities: 1)  \
+                     BLOCK  exploited-candidate (balanced)";
+    // In place of the fix: another affected version, then no newer version at all.
+    for (instead, want) in [("v45.0.1", Some(held_back)), ("none", None)] {
+        let answers = repo("index.json", &index.replace("v46.0.1", instead));
+        let output = taka(&["plan", &mixed()], answers.path(), &[]);
+        let stdout = text(&output.stdout);
+        let (_, action) = stdout.split_once("tj-actions/changed-files  ").unwrap();
+        let action = action.split("\n\n").next().unwrap();
+        let shown = |label| action.lines().find(|l| l.starts_with(label));
+        assert_eq!(shown("  proposal"), None, "{action}");
+        assert_eq!(shown("  held back"), want, "{action}");
+    }
+}
+
+#[test]
+fn config_validate_reports_file_and_line() {
+    let dir = repo(".taka.yaml", "nope: 1\n");
+    let output = run(&["config", "validate", path(&dir)]);
+    assert_eq!(code(&output), 1);
+    let stderr = text(&output.stderr);
+    assert!(stderr.starts_with(".taka.yaml:1:"), "{stderr}");
+}
+
+#[test]
+fn config_show_names_origins() {
+    let output = run(&["config", "show", &mixed()]);
+    assert!(text(&output.stdout).contains("# from: balanced"));
+    // What is shown is a configuration that loads as it is.
+    let dir = repo(".taka.yaml", text(&output.stdout));
+    let again = run(&["config", "validate", path(&dir)]);
+    assert_eq!(code(&again), 0, "{}", text(&again.stderr));
+}
+
+#[test]
+fn committed_schema_is_current() {
+    let output = run(&["config", "schema"]);
+    let committed = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/config.schema.json");
+    assert_eq!(text(&output.stdout), fs::read_to_string(committed).unwrap());
+}
+
+#[test]
+fn log_file_has_no_token() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("log");
+    let output = taka(
+        &["plan", &mixed(), "-vv", "--log-file", log.to_str().unwrap()],
+        &fixtures("http/mixed"),
+        &[("GITHUB_TOKEN", "s3cr3t-token")],
+    );
+    let logged = fs::read_to_string(&log).unwrap();
+    assert!(logged.contains("https://api.github.com/"), "{logged}");
+    for text in [&logged, text(&output.stdout), text(&output.stderr)] {
+        assert!(!text.contains("s3cr3t-token"), "{text}");
+    }
+}
+
+/// Every file under `dir`, with its content.
+fn files(dir: &Path, found: &mut BTreeMap<PathBuf, Vec<u8>>) {
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            files(&path, found);
+        } else {
+            found.insert(path.clone(), fs::read(path).unwrap());
+        }
+    }
+}
+
+fn copy(from: &Path, to: &Path) {
+    let mut found = BTreeMap::new();
+    files(from, &mut found);
+    for (path, content) in found {
+        let target = to.join(path.strip_prefix(from).unwrap());
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        fs::write(target, content).unwrap();
+    }
+}
+
+#[test]
+fn plan_changes_no_file() {
+    let dir = tempfile::tempdir().unwrap();
+    copy(&fixtures("repos/mixed"), dir.path());
+    let snapshot = || {
+        let mut found = BTreeMap::new();
+        files(dir.path(), &mut found);
+        found
+    };
+    let before = snapshot();
+    assert_eq!(code(&run(&["plan", path(&dir)])), 0);
+    assert_eq!(snapshot(), before);
+}

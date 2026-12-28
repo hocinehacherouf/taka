@@ -1,0 +1,14 @@
+[licenses]
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "Zlib",
+    "CC0-1.0",
+    # webpki-roots (TLS roots via ureq): permissive data license.
+    "CDLA-Permissive-2.0",
+]
+# Used unmodified through dirs: the copyleft covers the crate's own files only.
+exceptions = [{ crate = "option-ext", allow = ["MPL-2.0"] }]

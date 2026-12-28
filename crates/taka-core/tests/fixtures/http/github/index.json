@@ -1,0 +1,13 @@
+[
+  {"method":"GET","url":"https://api.github.com/repos/actions/checkout/tags?per_page=100","status":200,"headers":{"link":"<https://api.github.com/repos/actions/checkout/tags?per_page=100&page=9>; rel=\"last\", <https://api.github.com/repos/actions/checkout/tags?per_page=100&page=2>; rel=\"next\""},"body_file":"tags-1.json"},
+  {"method":"GET","url":"https://api.github.com/repos/actions/checkout/tags?per_page=100&page=2","status":200,"body_file":"tags-2.json"},
+  {"method":"GET","url":"https://ghe.example/api/v3/repos/actions/checkout/tags?per_page=100","status":200,"headers":{"link":"<https://ghe.example/api/v3/repos/actions/checkout/tags?per_page=100&page=9>; rel=\"last\", <https://ghe.example/api/v3/repos/actions/checkout/tags?per_page=100&page=2>; rel=\"next\""},"body_file":"tags-1.json"},
+  {"method":"GET","url":"https://ghe.example/api/v3/repos/actions/checkout/tags?per_page=100&page=2","status":200,"body_file":"tags-2.json"},
+  {"method":"GET","url":"https://evil.example/repos/actions/checkout/tags?per_page=100","status":200,"headers":{"link":"<https://evil.example/repos/actions/checkout/tags?per_page=100&page=9>; rel=\"last\", <https://evil.example/repos/actions/checkout/tags?per_page=100&page=2>; rel=\"next\""},"body_file":"tags-1.json"},
+  {"method":"GET","url":"https://evil.example/repos/actions/checkout/tags?per_page=100&page=2","status":200,"body_file":"tags-2.json"},
+  {"method":"GET","url":"https://api.github.com/repos/actions/checkout/releases/tags/v5.0.0","status":200,"body_file":"release.json"},
+  {"method":"GET","url":"https://api.github.com/repos/actions/checkout/releases/tags/v4.2.1","status":404},
+  {"method":"GET","url":"https://api.github.com/repos/actions/checkout/commits/eef61447b9ff4aafe5dcd4e0bbf5d482be7e7871","status":200,"body_file":"commit.json"},
+  {"method":"GET","url":"https://api.github.com/repos/actions/checkout","status":200,"body_file":"repo.json"},
+  {"method":"GET","url":"https://api.github.com/repos/acme/limited/tags?per_page=100","status":403,"headers":{"x-ratelimit-remaining":"0"}}
+]

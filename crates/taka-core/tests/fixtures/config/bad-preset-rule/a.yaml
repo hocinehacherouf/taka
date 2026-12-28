@@ -1,0 +1,2 @@
+rules:
+  - { name: typo, match: { name: "a[" }, action: wait }

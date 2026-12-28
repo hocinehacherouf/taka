@@ -106,7 +106,10 @@ pub fn tags(repo: &str, net: &Net) -> Result<Vec<Release>, SourceError> {
 pub fn release_date(repo: &str, tag: &str, net: &Net) -> Result<Option<Timestamp>, SourceError> {
     let tag = utf8_percent_encode(tag, PATH_SEGMENT);
     match record(&format!("{repo}/releases/tags/{tag}"), MONTH, net) {
-        Ok(release) => Ok(date_in(&release["published_at"])),
+        Ok(release) if release["published_at"].is_null() => Ok(None),
+        Ok(release) => date_in(&release["published_at"])
+            .map(Some)
+            .ok_or_else(|| unexpected("release date")),
         Err(SourceError::NotFound) => Ok(None),
         Err(error) => Err(error),
     }
@@ -143,8 +146,9 @@ pub fn exact_version_for(
                 .as_deref()
                 .is_some_and(|p| p.eq_ignore_ascii_case(commit))
         })
-        .filter_map(|r| Some((exact(&r.version)?.parts, &r.version)))
-        .max()
+        .filter_map(|r| Some((exact(&r.version)?, &r.version)))
+        // A plain release before any suffixed tag, then the highest.
+        .max_by_key(|(v, name)| (v.suffix.is_empty(), v.parts.clone(), *name))
         .map(|(_, version)| version.clone())
 }
 
@@ -219,7 +223,12 @@ mod tests {
     #[test]
     fn exact_version_for_table() {
         let (fetch, env) = (fixtures(), Env::new());
-        let tags = tags("actions/checkout", &net(&fetch, &env, API)).unwrap();
+        let mut tags = tags("actions/checkout", &net(&fetch, &env, API)).unwrap();
+        // A pre-release on the same commit never hides the release.
+        tags.push(Release {
+            version: "v4.2.2-rc1".into(),
+            pin: Some(PINNED.into()),
+        });
         for (version, pin, want) in [
             (Some("v4.2.2"), None, Some("v4.2.2")),
             (Some("v4"), None, Some("v4.2.2")),
@@ -247,10 +256,10 @@ mod tests {
             assert_eq!(facts[fact::PINNED], Fact::Bool(pin.is_some()));
             assert_eq!(facts[fact::ARCHIVED], Fact::Bool(false));
         }
-        // A branch is never reported as pinned.
+        // A branch the lock file gives a commit is pinned: the runner executes that commit.
         let branch = pinned_at(Some("main"), Some(PINNED));
         let facts = GithubActions.current_facts(&branch, &[], &net);
-        assert_eq!(facts[fact::PINNED], Fact::Bool(false));
+        assert_eq!(facts[fact::PINNED], Fact::Bool(true));
     }
 
     #[test]

@@ -12,6 +12,8 @@ use ureq::config::RedirectAuthHeaders;
 use ureq::http::Uri;
 
 const MAX_BODY: u64 = 32 * 1024 * 1024;
+/// The longest a 404 is believed: what is missing may be published later.
+const MISSING_TTL: Duration = Duration::from_secs(3600);
 
 pub const OFFLINE_MISS: &str = "offline and not in cache";
 
@@ -219,10 +221,14 @@ impl<F: Fetch> Fetch for CachedFetch<F> {
         let entry = std::fs::read(&path)
             .ok()
             .and_then(|bytes| serde_json::from_slice::<Entry>(&bytes).ok());
-        if let Some(entry) = entry
-            && entry.stored_at.elapsed().is_ok_and(|age| age < req.ttl)
-        {
-            return Ok(entry.response);
+        if let Some(entry) = entry {
+            let ttl = match entry.response.status {
+                404 => req.ttl.min(MISSING_TTL),
+                _ => req.ttl,
+            };
+            if entry.stored_at.elapsed().is_ok_and(|age| age < ttl) {
+                return Ok(entry.response);
+            }
         }
         if self.offline {
             return Err(FetchError::Offline);
@@ -512,6 +518,18 @@ mod tests {
         assert_eq!(fetch.send(&req).unwrap().body, b"{}");
         assert_eq!(calls(&fetch), 1);
         req.ttl = Duration::ZERO;
+        fetch.send(&req).unwrap();
+        assert_eq!(calls(&fetch), 2);
+
+        // What is missing may appear later: a 404 lasts an hour at most.
+        let fetch = cached(&[404], &dir, false);
+        let mut req = get("https://example.com/missing");
+        req.ttl = Duration::from_secs(30 * 24 * 3600);
+        fetch.send(&req).unwrap();
+        let path = fetch.path(&req);
+        let mut entry: Entry = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        entry.stored_at -= Duration::from_secs(2 * 3600);
+        std::fs::write(&path, serde_json::to_vec(&entry).unwrap()).unwrap();
         fetch.send(&req).unwrap();
         assert_eq!(calls(&fetch), 2);
     }

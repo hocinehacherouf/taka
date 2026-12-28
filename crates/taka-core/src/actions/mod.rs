@@ -13,7 +13,6 @@ use crate::model::{
     DateOrigin, Dated, Dependency, EcosystemId, Fact, Facts, Release, Signal, fact,
 };
 use crate::version::TagVersion;
-use files::is_commit;
 
 /// The one lock file of a repository, relative to its root.
 pub const LOCK_PATH: &str = ".github/workflows/actions.lock";
@@ -74,16 +73,12 @@ impl Ecosystem for GithubActions {
     }
 
     fn current_facts(&self, dep: &Dependency, versions: &[Release], net: &Net) -> Facts {
-        let version = dep.reference.version.as_deref();
-        let pin = dep.reference.pin.as_deref();
-        // A branch such as `main` is not reported as pinned.
-        let branch = version.is_some_and(|v| TagVersion::parse(v).is_none() && !is_commit(v));
         let archived = match repo_of(dep).and_then(|repo| github::archived(repo, net)) {
             Ok(archived) => Fact::Bool(archived),
             Err(error) => Fact::Unknown(error.to_string()),
         };
         Facts::from([
-            (fact::PINNED, Fact::Bool(pin.is_some() && !branch)),
+            (fact::PINNED, Fact::Bool(dep.reference.pin.is_some())),
             (fact::MOVED_TAG, moved_tag(dep, versions, net)),
             (fact::ARCHIVED, archived),
             (fact::EOL, Fact::NotApplicable),

@@ -1,0 +1,198 @@
+//! The data every part of taka exchanges.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize, Serializer};
+
+use crate::version::UpdateType;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum EcosystemId {
+    Docker,
+    GithubActions,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub struct Location {
+    /// Relative to the scanned root.
+    pub path: PathBuf,
+    /// 1-based.
+    pub line: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PinSource {
+    Inline,
+    Lockfile,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Reference {
+    pub version: Option<String>,
+    pub pin: Option<String>,
+    pub pin_source: Option<PinSource>,
+    pub unresolved: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Dependency {
+    pub ecosystem: EcosystemId,
+    pub name: String,
+    pub reference: Reference,
+    pub location: Option<Location>,
+    pub raw: String,
+    pub transitive: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DateOrigin {
+    Registry,
+    Publisher,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Dated {
+    pub at: jiff::Timestamp,
+    pub origin: DateOrigin,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Release {
+    pub version: String,
+    pub pin: Option<String>,
+}
+
+/// An answer from a source. `Unknown` and `NotAssessed` never mean clean.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Signal<T> {
+    Value(T),
+    NotApplicable,
+    Unknown(String),
+    NotAssessed,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+enum SignalWire<'a, T> {
+    Value { value: &'a T },
+    NotApplicable,
+    Unknown { reason: &'a str },
+    NotAssessed,
+}
+
+impl<T: Serialize> Serialize for Signal<T> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Signal::Value(value) => SignalWire::Value { value },
+            Signal::NotApplicable => SignalWire::NotApplicable,
+            Signal::Unknown(reason) => SignalWire::Unknown { reason },
+            Signal::NotAssessed => SignalWire::NotAssessed,
+        }
+        .serialize(serializer)
+    }
+}
+
+/// A signal reduced to what a policy rule can test.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Fact {
+    Bool(bool),
+    Age { days: u32, origin: DateOrigin },
+    Count(usize),
+    Kind(UpdateType),
+    Unknown(String),
+    NotApplicable,
+    NotAssessed,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum FactValue {
+    Bool(bool),
+    Age { days: u32, origin: DateOrigin },
+    Count(usize),
+    Kind(UpdateType),
+}
+
+/// Same wire shape as [`Signal`].
+impl Serialize for Fact {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match *self {
+            Fact::Bool(b) => Signal::Value(FactValue::Bool(b)),
+            Fact::Age { days, origin } => Signal::Value(FactValue::Age { days, origin }),
+            Fact::Count(n) => Signal::Value(FactValue::Count(n)),
+            Fact::Kind(kind) => Signal::Value(FactValue::Kind(kind)),
+            Fact::Unknown(ref reason) => Signal::Unknown(reason.clone()),
+            Fact::NotApplicable => Signal::NotApplicable,
+            Fact::NotAssessed => Signal::NotAssessed,
+        }
+        .serialize(serializer)
+    }
+}
+
+pub type Facts = BTreeMap<&'static str, Fact>;
+
+/// The only fact keys that exist.
+pub mod fact {
+    pub const AGE: &str = "age";
+    pub const VULNERABILITIES: &str = "vulnerabilities";
+    pub const INTRODUCES_VULNERABILITY: &str = "introduces_vulnerability";
+    pub const FIXES_EXPLOITED: &str = "fixes.exploited";
+    pub const MALICIOUS: &str = "malicious";
+    pub const UPDATE_TYPE: &str = "update_type";
+    pub const PINNED: &str = "pinned";
+    pub const MOVED_TAG: &str = "moved_tag";
+    pub const EXPLOITED: &str = "exploited";
+    pub const EOL: &str = "eol";
+    pub const ARCHIVED: &str = "archived";
+    pub const ALL: &[&str] = &[
+        AGE,
+        VULNERABILITIES,
+        INTRODUCES_VULNERABILITY,
+        FIXES_EXPLOITED,
+        MALICIOUS,
+        UPDATE_TYPE,
+        PINNED,
+        MOVED_TAG,
+        EXPLOITED,
+        EOL,
+        ARCHIVED,
+    ];
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn fact_serialisation() {
+        let to = |f: Fact| serde_json::to_value(f).unwrap();
+        assert_eq!(
+            to(Fact::Unknown("x".into())),
+            json!({"state":"unknown","reason":"x"})
+        );
+        assert_eq!(
+            to(Fact::Age {
+                days: 2,
+                origin: DateOrigin::Registry
+            }),
+            json!({"state":"value","value":{"days":2,"origin":"registry"}})
+        );
+        assert_eq!(to(Fact::NotApplicable), json!({"state":"not_applicable"}));
+        assert_eq!(to(Fact::NotAssessed), json!({"state":"not_assessed"}));
+    }
+
+    #[test]
+    fn configuration_names() {
+        let names =
+            serde_json::to_value([EcosystemId::Docker, EcosystemId::GithubActions]).unwrap();
+        assert_eq!(names, json!(["docker", "github-actions"]));
+        let kind: UpdateType = serde_json::from_value(json!("minor")).unwrap();
+        assert_eq!(kind, UpdateType::Minor);
+    }
+}

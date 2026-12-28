@@ -215,6 +215,14 @@ mod tests {
                 req.url
             );
         }
+        // A repository that points the API elsewhere gets no token.
+        let fetch = fixtures();
+        let evil = Net {
+            github_api_url: "https://evil.example",
+            ..net(&fetch, &env)
+        };
+        tag_date(&image("ghcr.io/acme/tools/app"), "1.0", &evil);
+        assert!(fetch.requests().iter().all(|r| !r.url.contains("evil")));
     }
 
     #[test]

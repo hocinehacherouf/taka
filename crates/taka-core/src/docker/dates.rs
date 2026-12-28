@@ -100,8 +100,7 @@ pub fn tag_date(image: &ImageRef, tag: &str, net: &Net) -> Signal<Dated> {
     let registry = match image.registry.as_str() {
         "docker.io" => Some(hub_date(image, tag, net)),
         "ghcr.io" => net
-            .env
-            .get("GITHUB_TOKEN")
+            .github_token()
             .map(|token| ghcr_date(image, tag, net, token)),
         _ => None,
     };

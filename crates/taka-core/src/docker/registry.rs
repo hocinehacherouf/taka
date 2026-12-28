@@ -9,8 +9,8 @@ use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use super::image_ref::{ImageRef, made_of, valid_tag};
 use crate::ecosystem::Net;
 use crate::fetch::{
-    FetchError, Method, Request, Response, SourceError, auth_for, check_status, get_json, host_of,
-    parse_json, transport_error,
+    FetchError, Method, Request, Response, SourceError, auth_for, check_status, get_json, header,
+    host_of, json_pages, parse_json, transport_error,
 };
 
 pub(super) const HOUR: Duration = Duration::from_secs(3600);
@@ -151,33 +151,6 @@ impl<'a> Session<'a> {
         let response = self.send(Method::Get, &self.url(path), accept, ttl)?;
         parse_json(self.host, &response.body)
     }
-
-    /// The URL of the next page, refused when it leaves the registry.
-    fn next_page(&self, response: &Response) -> Result<Option<String>, SourceError> {
-        let Some(link) = header(response, "link").filter(|l| l.contains("rel=\"next\"")) else {
-            return Ok(None);
-        };
-        let target = link
-            .split_once('<')
-            .and_then(|(_, rest)| rest.split_once('>'));
-        let base = format!("https://{}", self.host);
-        match target {
-            Some((path, _)) if path.starts_with('/') => Ok(Some(format!("{base}{path}"))),
-            Some((url, _)) if url.starts_with(&format!("{base}/")) => Ok(Some(url.into())),
-            _ => Err(SourceError::Unexpected(format!(
-                "{}: unusable next page link",
-                self.host
-            ))),
-        }
-    }
-}
-
-fn header<'a>(response: &'a Response, name: &str) -> Option<&'a str> {
-    let found = response
-        .headers
-        .iter()
-        .find(|(n, _)| n.eq_ignore_ascii_case(name));
-    found.map(|(_, value)| value.as_str())
 }
 
 /// A digest the registry sent, checked before it goes into a URL or a report.
@@ -193,24 +166,16 @@ pub(super) fn checked_digest(host: &str, digest: Option<&str>) -> Result<String,
 
 pub fn list_tags(image: &ImageRef, net: &Net) -> Result<Vec<String>, SourceError> {
     let mut session = Session::new(image, net);
-    let host = session.host;
-    let mut url = session.url("tags/list?n=1000");
-    let mut tags = Vec::new();
-    for _ in 0..MAX_PAGES {
-        let response = session.send(Method::Get, &url, None, HOUR)?;
-        let page = parse_json(host, &response.body)?;
-        let names = page["tags"].as_array().into_iter().flatten();
-        let names = names.filter_map(|t| t.as_str()).filter(|t| valid_tag(t));
-        tags.extend(names.map(String::from));
-        match session.next_page(&response)? {
-            Some(next) => url = next,
-            None => return Ok(tags),
-        }
-    }
-    // A cut list could hide the newest version: no answer rather than a wrong one.
-    Err(SourceError::Unexpected(format!(
-        "{host}: more than {MAX_PAGES} pages of tags"
-    )))
+    let base = format!("https://{}", session.host);
+    let first = session.url("tags/list?n=1000");
+    let pages = json_pages(&base, first, MAX_PAGES, |url| {
+        session.send(Method::Get, url, None, HOUR)
+    })?;
+    let names = pages
+        .iter()
+        .flat_map(|page| page["tags"].as_array().into_iter().flatten());
+    let names = names.filter_map(|t| t.as_str()).filter(|t| valid_tag(t));
+    Ok(names.map(String::from).collect())
 }
 
 pub fn digest_of(image: &ImageRef, tag: &str, net: &Net) -> Result<String, SourceError> {

@@ -388,6 +388,58 @@ pub(crate) fn parse_json(host: &str, body: &[u8]) -> Result<serde_json::Value, S
         .map_err(|e| SourceError::Unexpected(format!("{host}: invalid JSON: {e}")))
 }
 
+pub(crate) fn header<'a>(response: &'a Response, name: &str) -> Option<&'a str> {
+    let found = response
+        .headers
+        .iter()
+        .find(|(n, _)| n.eq_ignore_ascii_case(name));
+    found.map(|(_, value)| value.as_str())
+}
+
+/// The URL of the next page, refused when it leaves `base`.
+fn next_page(base: &str, response: &Response) -> Result<Option<String>, SourceError> {
+    let Some(link) = header(response, "link") else {
+        return Ok(None);
+    };
+    // GitHub lists `prev`, `next`, `last` and `first` in one header.
+    let Some(next) = link.split(", <").find(|l| l.contains("rel=\"next\"")) else {
+        return Ok(None);
+    };
+    let target = next.trim_start_matches('<').split_once('>');
+    match target {
+        Some((path, _)) if path.starts_with('/') => Ok(Some(format!("{base}{path}"))),
+        Some((url, _)) if url.starts_with(&format!("{base}/")) => Ok(Some(url.into())),
+        _ => Err(SourceError::Unexpected(format!(
+            "{}: unusable next page link",
+            host_of(base)
+        ))),
+    }
+}
+
+/// Every page of a tag listing, following `Link` headers that stay under `base`.
+pub(crate) fn json_pages(
+    base: &str,
+    first: String,
+    max: usize,
+    mut send: impl FnMut(&str) -> Result<Response, SourceError>,
+) -> Result<Vec<serde_json::Value>, SourceError> {
+    let mut url = first;
+    let mut pages = Vec::new();
+    for _ in 0..max {
+        let response = send(&url)?;
+        pages.push(parse_json(&host_of(base), &response.body)?);
+        match next_page(base, &response)? {
+            Some(next) => url = next,
+            None => return Ok(pages),
+        }
+    }
+    // A cut list could hide the newest version: no answer rather than a wrong one.
+    Err(SourceError::Unexpected(format!(
+        "{}: more than {max} pages of tags",
+        host_of(base)
+    )))
+}
+
 /// The response itself when it succeeded.
 pub(crate) fn check_status(host: &str, res: Response) -> Result<Response, SourceError> {
     match res.status {

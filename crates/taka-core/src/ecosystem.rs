@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use crate::advisories::Advisory;
-use crate::fetch::{Fetch, SourceError};
+use crate::fetch::{Fetch, SourceError, host_of};
 use crate::model::{Dated, Dependency, EcosystemId, Facts, Release, Signal};
 
 /// Environment variables, passed in so tests never read the process environment.
@@ -16,6 +16,20 @@ pub struct Net<'a> {
     pub github_api_url: &'a str,
     pub now: jiff::Timestamp,
     pub env: &'a Env,
+}
+
+impl Net<'_> {
+    /// `GITHUB_TOKEN`, only for GitHub's own API or a URL the user named in
+    /// `TAKA_GITHUB_API_URL`: the scanned repository's configuration picks the API URL.
+    pub fn github_token(&self) -> Option<&str> {
+        let trusted = host_of(self.github_api_url).eq_ignore_ascii_case("api.github.com")
+            || self
+                .env
+                .get("TAKA_GITHUB_API_URL")
+                .is_some_and(|url| url == self.github_api_url);
+        let token = self.env.get("GITHUB_TOKEN").map(String::as_str);
+        token.filter(|t| trusted && !t.is_empty())
+    }
 }
 
 pub trait Ecosystem: Sync {

@@ -127,7 +127,7 @@ pub fn check(dep: Dependency, config: &Config, ecosystem: &dyn Ecosystem, net: &
         report.finding = evaluate(&config.rules, Scope::Current, &dep, &report.facts);
         // The facts about an update are left out: nothing is being updated.
         let mut facts = Facts::from([(fact::AGE, age(&report.release_date, net.now))]);
-        for key in [fact::VULNERABILITIES, fact::MALICIOUS] {
+        for key in [fact::VULNERABILITIES, fact::MALICIOUS, fact::EXPLOITED] {
             facts.extend(report.facts.get(key).map(|f| (key, f.clone())));
         }
         report.adoption = Some(evaluate(&config.rules, Scope::Candidate, &dep, &facts));
@@ -451,6 +451,13 @@ impl Judge<'_> {
         }
         match self.same_version(current_date) {
             Some(extra) if extra.verdict.action == Action::Allow => (Some(extra), held_back),
+            // Pinning a version that must not be used is no way forward.
+            Some(extra)
+                if extra.update_type == UpdateType::Pin
+                    && extra.verdict.action == Action::Block =>
+            {
+                (None, held_back)
+            }
             extra => (None, held_back.or(extra)),
         }
     }
@@ -512,7 +519,6 @@ impl Judge<'_> {
             ),
         ]);
         facts.extend(advisory_facts(&affecting));
-        facts.remove(fact::EXPLOITED);
         let verdict = evaluate(&self.config.rules, Scope::Candidate, self.dep, &facts);
         Proposal {
             version: version.into(),

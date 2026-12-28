@@ -199,7 +199,10 @@ fn dependency(out: &mut String, one: &DependencyReport, now: jiff::Timestamp) {
 }
 
 fn proposal(out: &mut String, label: &str, shown: &Proposal) {
-    let kind = shown.update_type.name();
+    let mut kind = shown.update_type.name().to_string();
+    if let Some(Fact::Count(known @ 1..)) = shown.facts.get(fact::VULNERABILITIES) {
+        kind += &format!(", known vulnerabilities: {known}");
+    }
     let label = format!("  {label}  {} ({kind})", shown.version);
     verdict_line(out, &label, &shown.verdict);
     let mut details = Vec::new();

@@ -98,7 +98,9 @@ cannot resolve, such as `${BASE}`, is `review` (`unresolved-reference`).
 | `block` | Do not use. |
 
 A candidate is a newer tag of the same format: as many number parts and the same
-suffix. At most 20 are judged per dependency, newest first.
+suffix. At most 20 are judged per dependency, newest first. With the presets, a candidate
+that is itself known to be exploited is `block`; one that keeps a known vulnerability of the
+version in use, not exploited, can be allowed, and the report shows how many it has.
 
 ## Before you download
 
@@ -109,7 +111,7 @@ taka check github-actions actions/checkout@v4.2.2
 
 `check` judges one named version before you download it, with the configuration of the
 current directory. It judges it twice: by the `on: current` rules, and, as `adoption`, by
-the `on: candidate` rules on its `age`, `vulnerabilities` and `malicious`; the facts about an
+the `on: candidate` rules on its `age`, `vulnerabilities`, `malicious` and `exploited`; the facts about an
 update do not apply. `pinned` does not apply either, as there is no file to pin in. The
 stricter verdict decides.
 
@@ -127,7 +129,7 @@ records for Docker images, whose contents are `not_assessed`, and few for Action
 | `fixes.exploited` | candidate | fixes an exploited vulnerability | `true`, `false` |
 | `vulnerabilities` | both | advisories affecting it | `none`, `any` |
 | `malicious` | both | known as malicious | `true`, `false` |
-| `exploited` | current | a vulnerability of it is exploited | `true`, `false` |
+| `exploited` | both | a vulnerability of it is exploited | `true`, `false` |
 | `pinned` | current | pinned to a digest or commit | `true`, `false` |
 | `moved_tag` | current | the tag no longer points to the pinned commit | `true`, `false` |
 | `eol` | current | the release line reached its end of life | `true`, `false` |
@@ -158,7 +160,9 @@ says so; the report lists them next to each verdict.
 pin: { github-actions: true, docker: false }
 rules:
   - { name: malicious-candidate, when: { malicious: "true" }, action: block }
+  - { name: exploited-candidate, when: { exploited: "true" }, action: block }
   - { name: vulnerabilities-unknown, when: { vulnerabilities: unknown }, action: review }
+  - { name: exploited-candidate-unknown, when: { exploited: unknown }, action: review }
   - { name: exploited-fix, when: { fixes.exploited: "true", vulnerabilities: none, malicious: "false" }, action: allow }
   - { name: exploited-fix-unclean, when: { fixes.exploited: "true" }, action: review }
   - { name: introduces-vulnerability, when: { introduces_vulnerability: "true" }, action: review }
@@ -187,7 +191,9 @@ rules:
 pin: { github-actions: true, docker: true }
 rules:
   - { name: malicious-candidate, when: { malicious: "true" }, action: block }
+  - { name: exploited-candidate, when: { exploited: "true" }, action: block }
   - { name: vulnerabilities-unknown, when: { vulnerabilities: unknown }, action: review }
+  - { name: exploited-candidate-unknown, when: { exploited: unknown }, action: review }
   - { name: exploited-fix, when: { fixes.exploited: "true", vulnerabilities: none, malicious: "false" }, action: review }
   - { name: exploited-fix-unclean, when: { fixes.exploited: "true" }, action: review }
   - { name: introduces-vulnerability, when: { introduces_vulnerability: "true" }, action: review }

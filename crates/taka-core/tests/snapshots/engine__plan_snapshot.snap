@@ -111,6 +111,10 @@ expression: "mixed(Mode::Plan)"
               "origin": "registry"
             }
           },
+          "exploited": {
+            "state": "value",
+            "value": false
+          },
           "fixes.exploited": {
             "state": "value",
             "value": false
@@ -231,6 +235,10 @@ expression: "mixed(Mode::Plan)"
               "origin": "registry"
             }
           },
+          "exploited": {
+            "state": "value",
+            "value": false
+          },
           "fixes.exploited": {
             "state": "value",
             "value": true
@@ -341,6 +349,10 @@ expression: "mixed(Mode::Plan)"
               "origin": "publisher"
             }
           },
+          "exploited": {
+            "state": "value",
+            "value": false
+          },
           "fixes.exploited": {
             "state": "value",
             "value": false
@@ -384,6 +396,10 @@ expression: "mixed(Mode::Plan)"
               "days": 100,
               "origin": "registry"
             }
+          },
+          "exploited": {
+            "state": "value",
+            "value": false
           },
           "fixes.exploited": {
             "state": "value",
@@ -487,6 +503,9 @@ expression: "mixed(Mode::Plan)"
               "origin": "registry"
             }
           },
+          "exploited": {
+            "state": "not_assessed"
+          },
           "fixes.exploited": {
             "state": "not_assessed"
           },
@@ -525,6 +544,9 @@ expression: "mixed(Mode::Plan)"
               "days": 2,
               "origin": "registry"
             }
+          },
+          "exploited": {
+            "state": "not_assessed"
           },
           "fixes.exploited": {
             "state": "not_assessed"

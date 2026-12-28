@@ -171,6 +171,27 @@ fn terminal_report_shows_rule_and_origin() {
     assert!(!stdout.contains('\u{1b}'), "{stdout}");
 }
 
+/// A version that is still exploited is never proposed, be it newer or the current one.
+#[test]
+fn plan_never_proposes_an_exploited_version() {
+    let http = fixtures("http");
+    let index = fs::read_to_string(http.join("mixed/index.json")).unwrap();
+    let index = index.replace("\"../", &format!("\"{}/", http.display()));
+    let held_back = "  held back  v45.0.1 (patch, known vulnerabilities: 1)  \
+                     BLOCK  exploited-candidate (balanced)";
+    // In place of the fix: another affected version, then no newer version at all.
+    for (instead, want) in [("v45.0.1", Some(held_back)), ("none", None)] {
+        let answers = repo("index.json", &index.replace("v46.0.1", instead));
+        let output = taka(&["plan", &mixed()], answers.path(), &[]);
+        let stdout = text(&output.stdout);
+        let (_, action) = stdout.split_once("tj-actions/changed-files  ").unwrap();
+        let action = action.split("\n\n").next().unwrap();
+        let shown = |label| action.lines().find(|l| l.starts_with(label));
+        assert_eq!(shown("  proposal"), None, "{action}");
+        assert_eq!(shown("  held back"), want, "{action}");
+    }
+}
+
 #[test]
 fn config_validate_reports_file_and_line() {
     let dir = repo(".taka.yaml", "nope: 1\n");

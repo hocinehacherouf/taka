@@ -214,7 +214,7 @@ fn assess(
 
     let gap = listing_error.as_deref().unwrap_or(UNMATCHED);
     let affecting = affecting(&advisories, exact.as_deref(), pin, gap);
-    facts.extend(advisory_facts(&affecting));
+    facts.extend(advisory_facts(&advisories, &affecting));
 
     let current = reference.version.clone().or_else(|| exact.clone());
     let undated = || Signal::Unknown(listing_error.clone().unwrap_or("version not known".into()));
@@ -324,6 +324,11 @@ fn exact_version(
 
 type Affecting<'a> = Signal<Vec<&'a Advisory>>;
 
+/// Such an advisory cannot be compared with a version.
+fn names_no_version(advisory: &Advisory) -> bool {
+    advisory.ranges.is_empty() && advisory.versions.is_empty()
+}
+
 /// The advisories that affect a version. Without an exact version, or with an advisory that
 /// names no version, finding nothing proves nothing: `gap` is then the reason.
 fn affecting<'a>(
@@ -339,8 +344,7 @@ fn affecting<'a>(
         Signal::NotAssessed => return Signal::NotAssessed,
     };
     let found: Vec<_> = all.iter().filter(|a| a.affects(exact, commit)).collect();
-    let unmatched =
-        |a: &Advisory| exact.is_none() || (a.ranges.is_empty() && a.versions.is_empty());
+    let unmatched = |a: &Advisory| exact.is_none() || names_no_version(a);
     if found.is_empty() && all.iter().any(unmatched) {
         return Signal::Unknown(gap.into());
     }
@@ -379,7 +383,14 @@ fn any_exploited(advisories: &[&Advisory]) -> Fact {
 }
 
 /// vulnerabilities, malicious and exploited.
-fn advisory_facts(affecting: &Affecting) -> [(&'static str, Fact); 3] {
+fn advisory_facts(all: &Signal<Vec<Advisory>>, affecting: &Affecting) -> [(&'static str, Fact); 3] {
+    // An advisory that could not be compared may be the one that would say yes.
+    let open = matches!((all, affecting), (Signal::Value(all), Signal::Value(found))
+        if all.iter().any(|a| names_no_version(a) && !found.contains(&a)));
+    let sure = |fact| match fact {
+        Fact::Bool(false) if open => Fact::Unknown(UNMATCHED.into()),
+        fact => fact,
+    };
     [
         (
             fact::VULNERABILITIES,
@@ -387,13 +398,13 @@ fn advisory_facts(affecting: &Affecting) -> [(&'static str, Fact); 3] {
         ),
         (
             fact::MALICIOUS,
-            fact_of(affecting, |found| {
+            sure(fact_of(affecting, |found| {
                 Fact::Bool(found.iter().any(|a| a.malicious()))
-            }),
+            })),
         ),
         (
             fact::EXPLOITED,
-            fact_of(affecting, |found| any_exploited(found)),
+            sure(fact_of(affecting, |found| any_exploited(found))),
         ),
     ]
 }
@@ -518,7 +529,7 @@ impl Judge<'_> {
                 fact_of(&fixed, |found| any_exploited(found)),
             ),
         ]);
-        facts.extend(advisory_facts(&affecting));
+        facts.extend(advisory_facts(self.advisories, &affecting));
         let verdict = evaluate(&self.config.rules, Scope::Candidate, self.dep, &facts);
         Proposal {
             version: version.into(),
@@ -639,7 +650,26 @@ mod tests {
             versions: Vec::new(),
             ..advisory("1.0.0", Some(true))
         }]);
+        // One that matches does not answer for one that cannot be compared.
+        let mixed = |exploited| {
+            Signal::Value(vec![
+                advisory("1.0.0", exploited),
+                Advisory {
+                    versions: Vec::new(),
+                    ..advisory("2.0.0", Some(true))
+                },
+            ])
+        };
+        let (kept, open) = (mixed(Some(true)), mixed(Some(false)));
         for (advisories, exact, commit, count, exploited) in [
+            (&kept, Some("1.0.0"), None, Fact::Count(1), Fact::Bool(true)),
+            (
+                &open,
+                Some("1.0.0"),
+                None,
+                Fact::Count(1),
+                unknown(UNMATCHED),
+            ),
             (&all, Some("1.0.0"), None, Fact::Count(2), Fact::Bool(true)),
             (&all, Some("2.0.0"), None, Fact::Count(1), unknown(NO_KEV)),
             (&all, Some("3.0.0"), None, Fact::Count(1), Fact::Bool(false)),
@@ -663,7 +693,7 @@ mod tests {
             ),
         ] {
             let found = affecting(advisories, exact, commit, "gap");
-            let facts = Facts::from(advisory_facts(&found));
+            let facts = Facts::from(advisory_facts(advisories, &found));
             assert_eq!(facts[fact::VULNERABILITIES], count, "{exact:?} {commit:?}");
             assert_eq!(facts[fact::EXPLOITED], exploited, "{exact:?} {commit:?}");
         }

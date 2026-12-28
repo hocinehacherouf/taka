@@ -312,8 +312,8 @@ fn exact_version(
 
 type Affecting<'a> = Signal<Vec<&'a Advisory>>;
 
-/// The advisories that affect a version. Without an exact version, finding nothing proves
-/// nothing: `gap` is then the reason.
+/// The advisories that affect a version. Without an exact version, or with an advisory that
+/// names no version, finding nothing proves nothing: `gap` is then the reason.
 fn affecting<'a>(
     advisories: &'a Signal<Vec<Advisory>>,
     exact: Option<&str>,
@@ -327,7 +327,9 @@ fn affecting<'a>(
         Signal::NotAssessed => return Signal::NotAssessed,
     };
     let found: Vec<_> = all.iter().filter(|a| a.affects(exact, commit)).collect();
-    if exact.is_none() && found.is_empty() && !all.is_empty() {
+    let unmatched =
+        |a: &Advisory| exact.is_none() || (a.ranges.is_empty() && a.versions.is_empty());
+    if found.is_empty() && all.iter().any(unmatched) {
         return Signal::Unknown(gap.into());
     }
     Signal::Value(found)
@@ -614,6 +616,11 @@ mod tests {
         ]);
         let unknown = |reason: &str| Fact::Unknown(reason.into());
         let none = Signal::Value(Vec::new());
+        // Only commits: no version can be compared with it.
+        let commits = Signal::Value(vec![Advisory {
+            versions: Vec::new(),
+            ..advisory("1.0.0", Some(true))
+        }]);
         for (advisories, exact, commit, count, exploited) in [
             (&all, Some("1.0.0"), None, Fact::Count(2), Fact::Bool(true)),
             (&all, Some("2.0.0"), None, Fact::Count(1), unknown(NO_KEV)),
@@ -629,6 +636,13 @@ mod tests {
                 Fact::Bool(false),
             ),
             (&none, None, None, Fact::Count(0), Fact::Bool(false)),
+            (
+                &commits,
+                Some("1.0.0"),
+                None,
+                unknown("gap"),
+                unknown("gap"),
+            ),
         ] {
             let found = affecting(advisories, exact, commit, "gap");
             let facts = Facts::from(advisory_facts(&found));

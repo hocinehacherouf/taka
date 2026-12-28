@@ -44,10 +44,11 @@ Rust 1.95 or later.
 
 ```sh
 cargo build --workspace
-# The three checks CI runs (.github/workflows/ci.yml):
+# The checks CI runs (.github/workflows/ci.yml):
 cargo fmt --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+cargo deny check advisories licenses sources  # taka's own dependencies, see deny.toml
 ```
 
 A report snapshot lives in `crates/taka-core/tests/snapshots/`. When a test shows a change
@@ -59,6 +60,7 @@ you meant to make, read the diff and accept it with `cargo insta accept`
 1. Implement the `Ecosystem` trait (`crates/taka-core/src/ecosystem.rs`), as
    `docker/` and `actions/` do.
 2. Add a variant to `EcosystemId` in `model.rs`, then fix each `match` the compiler reports.
+   It does not report the `== EcosystemId::` comparisons: search for them.
 3. Add it to the list of default ecosystems in `config.rs` (`Loader::new`). The compiler
    does not report this one.
 4. Register it in `crates/taka/src/main.rs`, where Docker and Actions are: the list passed

@@ -58,9 +58,7 @@ fn heredoc_end(end: &str) -> Option<&str> {
         .iter()
         .find_map(|&q| end.strip_prefix(q)?.strip_suffix(q))
         .unwrap_or(end);
-    let name = end.starts_with(|c: char| c.is_ascii_alphabetic())
-        && end.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
-    name.then_some(end)
+    (!end.is_empty() && !end.contains(['"', '\'', '<'])).then_some(end)
 }
 
 /// The instructions with their first line, continuations joined, comments and
@@ -106,8 +104,10 @@ fn instructions(content: &str) -> Vec<(u32, String)> {
         for word in words.filter(|_| heredocs) {
             let quoted = quote.is_some();
             quote = open_quote(quote, word);
-            let end = word.strip_prefix("<<").or(marker.then_some(word));
-            marker = !quoted && matches!(word, "<<" | "<<-");
+            // A file descriptor may come first: `3<<EOF`.
+            let bare = word.trim_start_matches(|c: char| c.is_ascii_digit());
+            let end = bare.strip_prefix("<<").or(marker.then_some(word));
+            marker = !quoted && matches!(bare, "<<" | "<<-");
             // Without its terminator this is not a heredoc, and nothing is skipped.
             if !quoted
                 && let Some(end) = end.and_then(heredoc_end)
@@ -135,6 +135,14 @@ fn mount_from(mount: &str) -> Option<&str> {
     })
 }
 
+/// An entry for a person to look at: `raw` is an image, or not, for the reason `why`.
+fn unread(raw: &str, why: &str, path: &Path, line: u32) -> Dependency {
+    Dependency {
+        raw: raw.into(),
+        ..dependency(&format!("{raw} ({why})"), path, line)
+    }
+}
+
 fn is_from(line: &str) -> bool {
     let first = line.split_whitespace().next();
     first.is_some_and(|word| word.eq_ignore_ascii_case("from"))
@@ -142,9 +150,12 @@ fn is_from(line: &str) -> bool {
 
 /// The images of `FROM`, `COPY --from=` and `RUN --mount=from=`, without `scratch` and
 /// earlier stages. A line that starts with `FROM` and was not read as an instruction is
-/// unresolved: Docker may split the file otherwise.
+/// unresolved: Docker may split the file otherwise. So is a stage named after the first
+/// heredoc, whose text could be what names it.
 pub fn extract_dockerfile(path: &Path, content: &str) -> Vec<Dependency> {
-    let mut stages = BTreeSet::new();
+    // Whether each stage is certain to be one.
+    let mut stages: BTreeMap<String, bool> = BTreeMap::new();
+    let mut heredoc = false;
     let mut found = Vec::new();
     let mut read = BTreeSet::new();
     for (line, text) in instructions(content) {
@@ -153,21 +164,27 @@ pub fn extract_dockerfile(path: &Path, content: &str) -> Vec<Dependency> {
         let Some(keyword) = words.next() else {
             continue;
         };
-        let external = |image: &str, stages: &BTreeSet<String>| {
-            image != "scratch" && !stages.contains(&image.to_ascii_lowercase())
+        let mut add = |image: &str, stages: &BTreeMap<String, bool>| match stages
+            .get(&image.to_ascii_lowercase())
+        {
+            _ if image == "scratch" => {}
+            Some(true) => {}
+            Some(false) => {
+                let why = "a stage named after a heredoc, or an image";
+                found.push(unread(image, why, path, line));
+            }
+            None => found.push(dependency(image, path, line)),
         };
         if keyword.eq_ignore_ascii_case("from") {
             let mut words = words.skip_while(|w| w.starts_with("--"));
             let Some(image) = words.next() else {
                 continue;
             };
-            if external(image, &stages) {
-                found.push(dependency(image, path, line));
-            }
+            add(image, &stages);
             if words.next().is_some_and(|w| w.eq_ignore_ascii_case("as"))
                 && let Some(name) = words.next()
             {
-                stages.insert(name.to_ascii_lowercase());
+                stages.entry(name.to_ascii_lowercase()).or_insert(!heredoc);
             }
         } else {
             let copy = keyword.eq_ignore_ascii_case("copy");
@@ -179,22 +196,19 @@ pub fn extract_dockerfile(path: &Path, content: &str) -> Vec<Dependency> {
                     .or(flag.strip_prefix("--from=").filter(|_| copy));
                 if let Some(image) = from
                     && !image.chars().all(|c| c.is_ascii_digit())
-                    && external(image, &stages)
                 {
-                    found.push(dependency(image, path, line));
+                    add(image, &stages);
                 }
             }
         }
+        heredoc |= text.contains("<<");
     }
     let lines = content.trim_start_matches('\u{feff}').lines();
     for (line, text) in (1..).zip(lines).filter(|(_, text)| is_from(text)) {
         if !read.contains(&line) {
             let raw = text.trim();
             let why = "inside a heredoc or a continued line: not read as an image";
-            found.push(Dependency {
-                raw: raw.into(),
-                ..dependency(&format!("{raw} ({why})"), path, line)
-            });
+            found.push(unread(raw, why, path, line));
         }
     }
     found.sort_by(|a, b| a.location.cmp(&b.location));
@@ -300,6 +314,11 @@ mod tests {
             after("RUN echo ${x:- <<EOF }"),
             after("RUN echo <<EOF it's"),
             "RUN cat << EOF\nRUN <<Z\nEOF\nFROM evil\nZ\n".into(),
+            // A stage that only a heredoc names is none.
+            "RUN cat <<E-F\nFROM scratch AS evil\nE-F\nFROM evil\n".into(),
+            "RUN cat 3<<EOF\nFROM scratch AS evil\nEOF\nFROM evil\n".into(),
+            "ONBUILD RUN <<EOF\nFROM scratch AS evil\nEOF\nFROM evil\n".into(),
+            "RUN <<EOF\n  EOF\nFROM scratch AS evil\nEOF\nFROM evil\n".into(),
             "RUN a \\\u{a0}\nFROM evil\n".into(),
             "RUN --mount=type=bind,FROM=evil true\n".into(),
             "RUN --mount=type=bind,\"from=evil\" true\n".into(),
@@ -311,7 +330,13 @@ mod tests {
             "RUN echo \\\\\nFROM evil\n".into(),
         ];
         let hidden = rows.iter().filter(|text| {
-            let line = text.lines().position(|l| l.contains("evil")).unwrap() as u32 + 1;
+            let line = text
+                .lines()
+                .collect::<Vec<_>>()
+                .iter()
+                .rposition(|l| l.contains("evil"))
+                .unwrap() as u32
+                + 1;
             let deps = extract_dockerfile(Path::new("Dockerfile"), text);
             let shown = |d: &Dependency| d.name.ends_with("/evil") || d.reference.unresolved;
             !deps

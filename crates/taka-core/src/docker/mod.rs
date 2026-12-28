@@ -31,7 +31,7 @@ fn file_name(path: &Path) -> &str {
 
 fn is_compose(name: &str) -> bool {
     let yaml = name.ends_with(".yaml") || name.ends_with(".yml");
-    matches!(name, "compose.yaml" | "compose.yml") || (yaml && name.starts_with("docker-compose"))
+    yaml && (name.starts_with("compose.") || name.starts_with("docker-compose"))
 }
 
 impl Ecosystem for Docker {
@@ -403,6 +403,7 @@ mod tests {
             "web.Dockerfile",
             "compose.yaml",
             "compose.yml",
+            "compose.override.yaml",
             "docker-compose.yaml",
             "docker-compose.prod.yml",
         ] {
@@ -411,7 +412,7 @@ mod tests {
         for name in [
             "dockerfile.txt",
             "my-compose.yaml",
-            "compose.prod.yaml",
+            "compose.json",
             "Dockerfile/x",
         ] {
             assert!(!docker.matches(Path::new(name)), "{name}");

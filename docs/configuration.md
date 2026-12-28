@@ -14,11 +14,13 @@ taka config show [PATH]       # the merged configuration, with the origin of eac
 
 | File | Docker images | Actions |
 | --- | --- | --- |
-| `Dockerfile`, `Dockerfile.*`, `*.Dockerfile` | `FROM`, `COPY --from=` | |
-| `compose.yaml`, `compose.yml`, `docker-compose*.yaml` or `.yml` | `services.<name>.image` | |
+| `Dockerfile`, `Dockerfile.*`, `*.Dockerfile` | `FROM`, `COPY --from=`, `RUN --mount=…,from=` | |
+| `compose.yaml`, `compose.*.yaml`, `docker-compose*.yaml`, or `.yml` | `services.<name>.image` | |
 | `.github/workflows/*.yml` or `.yaml` | `jobs.<id>.container` (or its `image`), `jobs.<id>.services.<name>.image`, `uses: docker://…` | `uses`, including reusable workflows |
 | `action.yml` or `action.yaml`, at any depth | `runs.image: docker://…`, `uses: docker://…` | `runs.steps[].uses` |
 | `.github/workflows/actions.lock` | | locked commits and transitive actions |
+
+Images in workflows and action metadata are read only when `github-actions` is enabled too.
 
 Local `./` references and a `runs.image` that names a file are skipped. An image or
 reference written with a variable or `${{ … }}` is reported as unresolved.

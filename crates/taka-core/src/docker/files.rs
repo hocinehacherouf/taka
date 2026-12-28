@@ -18,6 +18,38 @@ fn dependency(raw: &str, path: &Path, line: u32) -> Dependency {
     image_dependency(raw, Some(location))
 }
 
+/// The character that continues a line: `\`, unless a parser directive says otherwise.
+/// Directives are the lines that open the file; any other line ends them.
+fn escape(lines: &[&str]) -> char {
+    let directives = lines.iter().map_while(|line| {
+        let (key, value) = line.trim().strip_prefix('#')?.split_once('=')?;
+        let key = key.trim().to_ascii_lowercase();
+        matches!(key.as_str(), "syntax" | "check" | "escape")
+            .then_some((key, value.trim()))
+            .filter(|(_, value)| !value.is_empty())
+    });
+    match directives.into_iter().find(|(key, _)| key == "escape") {
+        Some((_, "`")) => '`',
+        _ => '\\',
+    }
+}
+
+/// The quote still open after `word`, given the one open before it.
+fn open_quote(mut open: Option<char>, word: &str) -> Option<char> {
+    let mut chars = word.chars();
+    while let Some(c) = chars.next() {
+        match (open, c) {
+            (None | Some('"'), '\\') => {
+                chars.next();
+            }
+            (None, '"' | '\'') => open = Some(c),
+            (Some(quote), _) if quote == c => open = None,
+            _ => {}
+        }
+    }
+    open
+}
+
 /// The terminator a word such as `<<EOF` or `<<-"EOF"` announces. A stray quote,
 /// as in `echo "use <<EOF"`, means the marker is only text.
 fn heredoc_end(word: &str) -> Option<&str> {
@@ -41,6 +73,7 @@ fn instructions(content: &str) -> Vec<(u32, String)> {
     for (n, line) in lines.iter().enumerate() {
         ends.entry(line.trim()).or_default().push(n);
     }
+    let escape = escape(&lines);
     let mut all = Vec::new();
     let mut text = String::new();
     let mut first = 0;
@@ -54,7 +87,9 @@ fn instructions(content: &str) -> Vec<(u32, String)> {
         if text.is_empty() {
             first = u32::try_from(i).unwrap_or(u32::MAX);
         }
-        if let Some(start) = line.strip_suffix('\\') {
+        // Doubled, it stands for itself.
+        let continued = line.strip_suffix(escape).filter(|l| !l.ends_with(escape));
+        if let Some(start) = continued {
             text.push_str(start);
             continue;
         }
@@ -65,9 +100,13 @@ fn instructions(content: &str) -> Vec<(u32, String)> {
                 .iter()
                 .any(|k| keyword.eq_ignore_ascii_case(k))
         });
+        let mut quote = None;
         for word in words.filter(|_| heredocs) {
+            let quoted = quote.is_some();
+            quote = open_quote(quote, word);
             // Without its terminator this is not a heredoc, and nothing is skipped.
-            if let Some(end) = heredoc_end(word)
+            if !quoted
+                && let Some(end) = heredoc_end(word)
                 && let Some(found) = ends.get(end)
                 && let Some(&n) = found.get(found.partition_point(|&n| n < i))
             {
@@ -82,7 +121,8 @@ fn instructions(content: &str) -> Vec<(u32, String)> {
     all
 }
 
-/// The images of `FROM` and `COPY --from=`, without `scratch` and earlier stages.
+/// The images of `FROM`, `COPY --from=` and `RUN --mount=from=`, without `scratch` and
+/// earlier stages.
 pub fn extract_dockerfile(path: &Path, content: &str) -> Vec<Dependency> {
     let mut stages = BTreeSet::new();
     let mut found = Vec::new();
@@ -107,15 +147,20 @@ pub fn extract_dockerfile(path: &Path, content: &str) -> Vec<Dependency> {
             {
                 stages.insert(name.to_ascii_lowercase());
             }
-        } else if keyword.eq_ignore_ascii_case("copy") {
-            let from = words
-                .take_while(|w| w.starts_with("--"))
-                .find_map(|w| w.strip_prefix("--from="));
-            if let Some(image) = from
-                && !image.chars().all(|c| c.is_ascii_digit())
-                && external(image, &stages)
-            {
-                found.push(dependency(image, path, line));
+        } else {
+            let copy = keyword.eq_ignore_ascii_case("copy");
+            let run = keyword.eq_ignore_ascii_case("run");
+            for flag in words.take_while(|w| w.starts_with("--")) {
+                let mount = flag.strip_prefix("--mount=").filter(|_| run);
+                let from = mount
+                    .and_then(|m| m.split(',').find_map(|part| part.strip_prefix("from=")))
+                    .or(flag.strip_prefix("--from=").filter(|_| copy));
+                if let Some(image) = from
+                    && !image.chars().all(|c| c.is_ascii_digit())
+                    && external(image, &stages)
+                {
+                    found.push(dependency(image, path, line));
+                }
             }
         }
     }
@@ -203,6 +248,23 @@ mod tests {
                 ("docker.io/library/alpine", Some("3"), 11, false),
             ]
         );
+    }
+
+    /// What could be written to hide the image that comes next.
+    #[test]
+    fn no_image_is_hidden() {
+        let hidden = |text: &str| {
+            let deps = extract_dockerfile(Path::new("Dockerfile"), text);
+            let found = deps.iter().any(|d| d.name == "docker.io/library/evil");
+            assert!(found, "{text}");
+        };
+        hidden("RUN echo \"x <<EOF y\"\nFROM evil\nRUN a \\\nEOF\n");
+        hidden("# syntax=x\n# Escape = `\nWORKDIR C:\\\nFROM evil\n");
+        // Not a directive: it follows a plain comment.
+        hidden("# about\n# escape=`\nRUN a `\nFROM evil\n");
+        // An escaped backslash continues nothing.
+        hidden("RUN echo \\\\\nFROM evil\n");
+        hidden("RUN --mount=type=cache,target=/c --mount=type=bind,from=evil,target=/x ls\n");
     }
 
     #[test]

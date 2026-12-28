@@ -74,6 +74,10 @@ program (no `npm`, `cargo`, `docker` or `git`). It does not download a
 dependency's content (no image layer, no action source): it reads registry metadata
 only.
 
+## Contributing
+
+The rules for contributors, people and AI agents alike, are in [AGENTS.md](AGENTS.md).
+
 ## Licence
 
 [Apache-2.0](LICENSE).

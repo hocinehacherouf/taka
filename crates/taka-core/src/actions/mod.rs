@@ -107,13 +107,18 @@ fn repository_advisories(dep: &Dependency, net: &Net) -> Result<Vec<Advisory>, S
     for name in BTreeSet::from([written, &canonical]) {
         let advisories = advisories::osv_for_action(name, dep.reference.pin.as_deref(), net)?;
         for advisory in advisories {
-            // Both spellings may answer a record: keep the answer that has its ranges.
+            // Both spellings may answer a record, each with its own affected entries.
             let kept = found
                 .entry(advisory.id.clone())
-                .or_insert_with(|| advisory.clone());
-            if kept.ranges.is_empty() && kept.versions.is_empty() {
-                *kept = advisory;
-            }
+                .or_insert_with(|| Advisory {
+                    ranges: Vec::new(),
+                    versions: Vec::new(),
+                    commits: Vec::new(),
+                    ..advisory.clone()
+                });
+            kept.ranges.extend(advisory.ranges);
+            kept.versions.extend(advisory.versions);
+            kept.commits.extend(advisory.commits);
         }
     }
     Ok(found.into_values().collect())
@@ -127,19 +132,20 @@ fn mark_exploitation(found: &mut [Advisory], net: &Net) {
         .filter(|alias| alias.starts_with("CVE-"))
         .cloned()
         .collect();
-    if cves.is_empty() {
+    if found.is_empty() {
         return;
     }
-    let exploited = advisories::kev(net).unwrap_or_else(|error| {
-        log::warn!("known exploited vulnerabilities not checked: {error}");
-        BTreeSet::new()
-    });
+    let exploited = advisories::kev(net)
+        .inspect_err(|error| log::warn!("known exploited vulnerabilities not checked: {error}"))
+        .ok();
     let scores = advisories::epss(&cves, net).unwrap_or_else(|error| {
         log::warn!("exploitation probabilities not read: {error}");
         BTreeMap::new()
     });
     for advisory in found {
-        advisory.exploited = advisory.aliases.iter().any(|a| exploited.contains(a));
+        advisory.exploited = exploited
+            .as_ref()
+            .map(|kev| advisory.aliases.iter().any(|a| kev.contains(a)));
         let scored = advisory.aliases.iter().filter_map(|a| scores.get(a));
         advisory.epss = scored.copied().reduce(f64::max);
     }

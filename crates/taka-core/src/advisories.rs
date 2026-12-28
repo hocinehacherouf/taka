@@ -37,7 +37,8 @@ pub struct Advisory {
     pub versions: Vec<String>,
     /// Commits known to be affected.
     pub commits: Vec<String>,
-    pub exploited: bool,
+    /// `None` when the CISA KEV catalogue could not be read.
+    pub exploited: Option<bool>,
     pub epss: Option<f64>,
 }
 
@@ -374,7 +375,7 @@ mod tests {
         let Signal::Value(found) = assess("TJ-Actions/Changed-Files@v45", &fetch) else {
             panic!("no advisories");
         };
-        assert!(found[0].exploited);
+        assert_eq!(found[0].exploited, Some(true));
         assert_eq!(found[0].epss, Some(0.77568));
         let names: Vec<_> = fetch
             .requests()
@@ -386,6 +387,38 @@ mod tests {
             names.contains(&json!("tj-actions/changed-files")),
             "{names:?}"
         );
+
+        // Without the KEV catalogue, exploitation is unknown, never "no".
+        let text = std::fs::read(fixture_dir().join("index.json")).unwrap();
+        let mut index: Vec<Value> = serde_json::from_slice(&text).unwrap();
+        for entry in &mut index {
+            if entry["url"] == KEV_URL {
+                *entry = json!({"method": "GET", "url": KEV_URL, "error": "timeout"});
+            } else if let Some(file) = entry["body_file"].as_str() {
+                entry["body_file"] = json!(fixture_dir().join(file));
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("index.json"), json!(index).to_string()).unwrap();
+        let fetch = FixtureFetch::new(dir.path());
+        let Signal::Value(found) = assess("TJ-Actions/Changed-Files@v45", &fetch) else {
+            panic!("no advisories");
+        };
+        assert_eq!(found[0].exploited, None);
+    }
+
+    #[test]
+    fn endless_pagination_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = r#"[{"method": "POST", "url": "https://api.osv.dev/v1/query", "status": 200,
+            "body": "{\"next_page_token\": \"more\"}"}]"#;
+        std::fs::write(dir.path().join("index.json"), index).unwrap();
+        let (fetch, env) = (FixtureFetch::new(dir.path()), Env::new());
+        let got = osv_for_action("a/b", None, &net(&fetch, &env));
+        assert!(matches!(got, Err(SourceError::Unexpected(_))), "{got:?}");
+        let second = fetch.requests()[1].body.clone().unwrap();
+        let second: Value = serde_json::from_slice(&second).unwrap();
+        assert_eq!(second["page_token"], "more");
     }
 
     #[test]

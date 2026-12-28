@@ -247,6 +247,8 @@ impl<F: Fetch> Fetch for CachedFetch<F> {
 struct Fixture {
     method: String,
     url: String,
+    /// Matches only requests with (or without) an `Authorization` header.
+    authorized: Option<bool>,
     #[serde(default)]
     status: u16,
     #[serde(default)]
@@ -287,9 +289,11 @@ impl Fetch for FixtureFetch {
     fn send(&self, req: &Request) -> Result<Response, FetchError> {
         self.requests.lock().unwrap().push(req.clone());
         let method = req.method.as_str();
+        let authorized = header_values(req, "authorization").next().is_some();
         let fixture = self
             .fixtures
             .iter()
+            .filter(|f| f.authorized.is_none_or(|a| a == authorized))
             .find(|f| f.method == method && f.url == req.url)
             .ok_or_else(|| FetchError::Transport(format!("no fixture for {method} {}", req.url)))?;
         match fixture.error.as_deref() {
@@ -334,7 +338,7 @@ impl fmt::Display for SourceError {
 
 impl std::error::Error for SourceError {}
 
-fn host_of(url: &str) -> String {
+pub(crate) fn host_of(url: &str) -> String {
     let host = url
         .parse::<Uri>()
         .ok()
@@ -368,13 +372,26 @@ pub fn get_json(
         ttl,
     };
     let host = host_of(url);
-    let res = fetch.send(&req).map_err(|e| match e {
+    let res = fetch.send(&req).map_err(|e| transport_error(&host, e))?;
+    parse_json(&host, &check_status(&host, res)?.body)
+}
+
+pub(crate) fn transport_error(host: &str, error: FetchError) -> SourceError {
+    match error {
         FetchError::Offline => SourceError::Unreachable(OFFLINE_MISS.into()),
         other => SourceError::Unreachable(format!("{host} unreachable: {other}")),
-    })?;
+    }
+}
+
+pub(crate) fn parse_json(host: &str, body: &[u8]) -> Result<serde_json::Value, SourceError> {
+    serde_json::from_slice(body)
+        .map_err(|e| SourceError::Unexpected(format!("{host}: invalid JSON: {e}")))
+}
+
+/// The response itself when it succeeded.
+pub(crate) fn check_status(host: &str, res: Response) -> Result<Response, SourceError> {
     match res.status {
-        200..=299 => serde_json::from_slice(&res.body)
-            .map_err(|e| SourceError::Unexpected(format!("{host}: invalid JSON: {e}"))),
+        200..=299 => Ok(res),
         401 | 403 => Err(SourceError::AuthRequired),
         404 => Err(SourceError::NotFound),
         429 => Err(SourceError::Throttled(format!(

@@ -936,9 +936,11 @@ dependencies = [
 name = "taka-core"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "globset",
  "ignore",
  "jiff",
+ "percent-encoding",
  "schemars",
  "serde",
  "serde-saphyr",

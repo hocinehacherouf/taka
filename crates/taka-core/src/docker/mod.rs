@@ -1,16 +1,24 @@
 //! Container images in Dockerfiles and Compose files.
 
+pub mod dates;
 pub mod files;
 pub mod image_ref;
+pub mod registry;
 
 use std::path::Path;
 
 use crate::advisories::Advisory;
 use crate::ecosystem::{Ecosystem, Net};
 use crate::fetch::SourceError;
-use crate::model::{Dated, Dependency, EcosystemId, Facts, Release, Signal};
+use crate::model::{Dated, Dependency, EcosystemId, Fact, Facts, Release, Signal, fact};
+use image_ref::{ImageRef, parse_image};
 
 pub struct Docker;
+
+fn image_of(dep: &Dependency) -> Result<ImageRef, SourceError> {
+    parse_image(&dep.name)
+        .ok_or_else(|| SourceError::Unexpected(format!("not an image reference: {}", dep.name)))
+}
 
 fn file_name(path: &Path) -> &str {
     path.file_name().and_then(|n| n.to_str()).unwrap_or("")
@@ -46,24 +54,46 @@ impl Ecosystem for Docker {
         Some(image_ref::image_dependency(arg, None)).filter(|d| !d.reference.unresolved)
     }
 
-    fn versions(&self, _: &Dependency, _: &Net) -> Result<Vec<Release>, SourceError> {
-        unimplemented!("Task 8")
+    fn versions(&self, dep: &Dependency, net: &Net) -> Result<Vec<Release>, SourceError> {
+        let tags = registry::list_tags(&image_of(dep)?, net)?;
+        let releases = tags.into_iter();
+        Ok(releases
+            .map(|version| Release { version, pin: None })
+            .collect())
     }
 
-    fn pin_of(&self, _: &Dependency, _: &str, _: &Net) -> Signal<String> {
-        unimplemented!("Task 8")
+    fn pin_of(&self, dep: &Dependency, version: &str, net: &Net) -> Signal<String> {
+        match image_of(dep).and_then(|image| registry::digest_of(&image, version, net)) {
+            Ok(digest) => Signal::Value(digest),
+            Err(error) => Signal::Unknown(error.to_string()),
+        }
     }
 
-    fn date(&self, _: &Dependency, _: &str, _: &Net) -> Signal<Dated> {
-        unimplemented!("Task 8")
+    fn date(&self, dep: &Dependency, version: &str, net: &Net) -> Signal<Dated> {
+        match image_of(dep) {
+            Ok(image) => dates::tag_date(&image, version, net),
+            Err(error) => Signal::Unknown(error.to_string()),
+        }
     }
 
-    fn current_facts(&self, _: &Dependency, _: &[Release], _: &Net) -> Facts {
-        unimplemented!("Task 8")
+    fn current_facts(&self, dep: &Dependency, _: &[Release], net: &Net) -> Facts {
+        let eol = match image_of(dep) {
+            Ok(image) => {
+                let tag = dep.reference.version.as_deref().unwrap_or_default();
+                dates::eol(&image, tag, net)
+            }
+            Err(error) => Fact::Unknown(error.to_string()),
+        };
+        Facts::from([
+            (fact::PINNED, Fact::Bool(dep.reference.pin.is_some())),
+            (fact::MOVED_TAG, Fact::NotApplicable),
+            (fact::ARCHIVED, Fact::NotApplicable),
+            (fact::EOL, eol),
+        ])
     }
 
     fn advisories(&self, _: &Dependency, _: &[Release], _: &Net) -> Signal<Vec<Advisory>> {
-        unimplemented!("Task 8")
+        Signal::NotAssessed
     }
 }
 
@@ -71,7 +101,195 @@ impl Ecosystem for Docker {
 mod tests {
     use std::path::Path;
 
+    use super::dates::{config_created, tag_date};
+    use super::registry::{digest_of, list_tags};
     use super::*;
+    use crate::ecosystem::Env;
+    use crate::fetch::{CachedFetch, Fetch, FixtureFetch, Request};
+    use crate::model::DateOrigin;
+
+    const INDEX_DIGEST: &str =
+        "sha256:6baf43584bcb78f2e5847d1de515f23499913ac9f12bdf834811a3145eb11ca1";
+    const CONFIG_DIGEST: &str =
+        "sha256:83b2b6703a620bf2e001ab57f7adc414d891787b3c59859b1b62909e48dd2242";
+
+    fn fixtures() -> FixtureFetch {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/http/docker");
+        FixtureFetch::new(&dir)
+    }
+
+    fn net<'a>(fetch: &'a dyn Fetch, env: &'a Env) -> Net<'a> {
+        Net {
+            fetch,
+            github_api_url: "https://api.github.com",
+            now: "2026-12-28T00:00:00Z".parse().unwrap(),
+            env,
+        }
+    }
+
+    fn env(pairs: &[(&str, &str)]) -> Env {
+        pairs.iter().map(|&(k, v)| (k.into(), v.into())).collect()
+    }
+
+    fn image(text: &str) -> ImageRef {
+        parse_image(text).unwrap()
+    }
+
+    fn authorization(req: &Request) -> Option<&str> {
+        let header = req.headers.iter().find(|(n, _)| n == "Authorization");
+        header.map(|(_, v)| v.as_str())
+    }
+
+    fn dated(at: &str, origin: DateOrigin) -> Signal<Dated> {
+        Signal::Value(Dated {
+            at: at.parse().unwrap(),
+            origin,
+        })
+    }
+
+    #[test]
+    fn tags_follow_auth_challenge_and_pagination() {
+        let (fetch, env) = (fixtures(), Env::new());
+        let tags = list_tags(&image("alpine"), &net(&fetch, &env)).unwrap();
+        assert_eq!(tags.len(), 12);
+        assert!(tags.contains(&"2.6".into()) && tags.contains(&"3.21".into()));
+        // One token exchange serves both pages, and it is never cached.
+        let requests = fetch.requests();
+        let exchanges: Vec<_> = requests
+            .iter()
+            .filter(|r| r.url.contains("/token?"))
+            .collect();
+        assert_eq!(exchanges.len(), 1);
+        assert!(exchanges[0].ttl.is_zero());
+    }
+
+    #[test]
+    fn digest_from_header() {
+        let (fetch, env) = (fixtures(), Env::new());
+        let digest = digest_of(&image("alpine"), "3.19", &net(&fetch, &env)).unwrap();
+        assert_eq!(digest, INDEX_DIGEST);
+    }
+
+    #[test]
+    fn hub_date_is_registry_origin() {
+        let (fetch, env) = (fixtures(), Env::new());
+        let date = tag_date(&image("alpine"), "3.19", &net(&fetch, &env));
+        let want = dated("2025-10-09T00:24:20.169455Z", DateOrigin::Registry);
+        assert_eq!(date, want);
+    }
+
+    #[test]
+    fn falls_back_to_created_with_publisher_origin() {
+        let (fetch, env) = (fixtures(), Env::new());
+        let date = tag_date(&image("quay.io/org/alpine"), "3.19", &net(&fetch, &env));
+        assert_eq!(date, dated("2025-10-08T11:10:40Z", DateOrigin::Publisher));
+    }
+
+    #[test]
+    fn epoch_created_is_discarded() {
+        let (fetch, env) = (fixtures(), Env::new());
+        let date = tag_date(&image("epoch.example/app"), "1", &net(&fetch, &env));
+        assert_eq!(date, Signal::Unknown("no release date available".into()));
+    }
+
+    #[test]
+    fn ghcr_without_token_skips_packages_api() {
+        let (fetch, env) = (fixtures(), Env::new());
+        let date = tag_date(&image("ghcr.io/acme/tools/app"), "1.0", &net(&fetch, &env));
+        assert_eq!(date, dated("2025-10-08T11:10:40Z", DateOrigin::Publisher));
+        let requests = fetch.requests();
+        assert!(!requests.iter().any(|r| r.url.contains("api.github.com")));
+    }
+
+    #[test]
+    fn ghcr_with_token_reads_the_packages_api() {
+        let (fetch, env) = (fixtures(), env(&[("GITHUB_TOKEN", "gh-t")]));
+        let date = tag_date(&image("ghcr.io/acme/tools/app"), "1.0", &net(&fetch, &env));
+        assert_eq!(date, dated("2025-01-02T03:04:05Z", DateOrigin::Registry));
+        for req in fetch.requests() {
+            let github = req.url.starts_with("https://api.github.com/");
+            assert_eq!(
+                authorization(&req) == Some("Bearer gh-t"),
+                github,
+                "{}",
+                req.url
+            );
+        }
+    }
+
+    #[test]
+    fn private_image_is_unknown() {
+        let (fetch, env) = (fixtures(), Env::new());
+        let dep = Docker.parse_arg("private.example/team/app:1").unwrap();
+        let versions = Docker.versions(&dep, &net(&fetch, &env));
+        assert!(matches!(versions, Err(SourceError::AuthRequired)));
+    }
+
+    #[test]
+    fn basic_credentials_only_go_to_the_token_realm() {
+        let env = env(&[("TAKA_REGISTRY_AUTH_REGISTRY_1_DOCKER_IO", "u:p")]);
+        let fetch = fixtures();
+        list_tags(&image("alpine"), &net(&fetch, &env)).unwrap();
+        for req in fetch.requests() {
+            let basic = authorization(&req).is_some_and(|v| v == "Basic dTpw");
+            let realm = req.url.starts_with("https://auth.docker.io/token?");
+            assert_eq!(basic, realm, "{}", req.url);
+        }
+    }
+
+    #[test]
+    fn no_layer_is_ever_requested() {
+        let (fetch, env) = (fixtures(), Env::new());
+        let dep = Docker.parse_arg("alpine:3.19").unwrap();
+        let net = net(&fetch, &env);
+        Docker.versions(&dep, &net).unwrap();
+        assert_eq!(
+            Docker.pin_of(&dep, "3.19", &net),
+            Signal::Value(INDEX_DIGEST.into())
+        );
+        assert!(matches!(Docker.date(&dep, "3.19", &net), Signal::Value(_)));
+        let created = config_created(&image("alpine"), "3.19", &net).unwrap();
+        assert!(created.is_some());
+        let requests = fetch.requests();
+        let blobs: Vec<_> = requests
+            .iter()
+            .map(|r| &r.url)
+            .filter(|u| u.contains("/blobs/"))
+            .collect();
+        assert!(!blobs.is_empty());
+        assert!(
+            blobs.iter().all(|u| u.ends_with(CONFIG_DIGEST)),
+            "{blobs:?}"
+        );
+    }
+
+    #[test]
+    fn hostile_registry_answers_are_refused() {
+        let (fetch, env) = (fixtures(), env(&[]));
+        let net = net(&fetch, &env);
+        let evil = image("evil.example/app");
+        // A next page on another host, then a digest that would rewrite the URL.
+        assert!(matches!(
+            list_tags(&evil, &net),
+            Err(SourceError::Unexpected(_))
+        ));
+        assert!(matches!(
+            config_created(&evil, "1", &net),
+            Err(SourceError::Unexpected(_))
+        ));
+        assert_eq!(fetch.requests().len(), 2);
+    }
+
+    #[test]
+    fn offline_reads_what_an_authenticated_scan_cached() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = Env::new();
+        let online = CachedFetch::new(fixtures(), dir.path().into(), false);
+        let tags = list_tags(&image("alpine"), &net(&online, &env)).unwrap();
+        let offline = CachedFetch::new(fixtures(), dir.path().into(), true);
+        let again = list_tags(&image("alpine"), &net(&offline, &env)).unwrap();
+        assert_eq!(again, tags);
+    }
 
     #[test]
     fn matches_file_names() {

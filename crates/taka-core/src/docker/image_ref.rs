@@ -19,6 +19,10 @@ pub(crate) fn made_of(s: &str, extra: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || extra.contains(c))
 }
 
+pub(crate) fn valid_tag(tag: &str) -> bool {
+    made_of(tag, "_.-") && !tag.starts_with(['.', '-'])
+}
+
 /// `None` for anything else: the parts end up in registry URLs.
 pub fn parse_image(s: &str) -> Option<ImageRef> {
     let (name, digest) = match s.split_once('@') {
@@ -33,7 +37,7 @@ pub fn parse_image(s: &str) -> Option<ImageRef> {
         Some((name, tag)) if !tag.contains('/') => (name, Some(tag)),
         _ => (name, None),
     };
-    if tag.is_some_and(|t| !made_of(t, "_.-") || t.starts_with(['.', '-'])) {
+    if tag.is_some_and(|t| !valid_tag(t)) {
         return None;
     }
     let (registry, repository) = match name.split_once('/') {

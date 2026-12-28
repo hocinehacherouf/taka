@@ -1,0 +1,14 @@
+# Optional contributor setup: `mise install` gets the right Rust.
+# rustup keeps working without mise.
+
+[settings]
+# Rust comes from rust-toolchain.toml (also read by CI), so the version lives in one place.
+idiomatic_version_file_enable_tools = ["rust"]
+
+[tasks.check]
+description = "Run what the CI runs"
+run = [
+  "cargo fmt --check",
+  "cargo clippy --workspace --all-targets --locked -- -D warnings",
+  "cargo test --workspace --locked",
+]

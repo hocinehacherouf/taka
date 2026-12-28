@@ -107,43 +107,46 @@ fn check_exit_codes_and_last_line() {
         {"method":"GET","url":"https://endoflife.date/api/nginx.json","error":"timeout"}]"#,
     );
     let http = fixtures("http/mixed");
-    let cases: [(&str, &str, &Path, i32, &str); 6] = [
+    let cases: [(&[&str], &Path, i32, &str); 7] = [
         (
-            "github-actions",
-            "tj-actions/changed-files@v45.0.0",
+            &["github-actions", "tj-actions/changed-files@v45.0.0"],
             &http,
             3,
             "Do not download: exploited-current (balanced)",
         ),
         (
-            "github-actions",
-            "tj-actions/changed-files@v46.0.1",
+            &["github-actions", "tj-actions/changed-files@v46.0.1"],
             &http,
             3,
             "Do not download: cooldown (balanced)",
         ),
         (
-            "github-actions",
-            "actions/checkout@v4.2.2",
+            &["github-actions", "actions/checkout@v4.2.2"],
             &http,
             0,
             "OK to download",
         ),
         (
-            "docker",
-            "nginx:1.27",
+            &["docker", "nginx:1.27"],
             eol_down.path(),
             1,
             "Do not download: the check is incomplete",
         ),
-        ("docker", "${X}", &http, 1, ""),
+        (&["docker", "${X}"], &http, 1, ""),
+        // Offline with nothing cached: a missing answer fails no `scan`, but is no go-ahead.
+        (
+            &["docker", "nginx:1.27", "--offline"],
+            &http,
+            1,
+            "Do not download: the check is incomplete",
+        ),
         // An image named as an action is not an action.
-        ("github-actions", "docker://nginx:1.27", &http, 1, ""),
+        (&["github-actions", "docker://nginx:1.27"], &http, 1, ""),
     ];
-    for (ecosystem, reference, http, want, last) in cases {
-        let output = taka(&["check", ecosystem, reference], http, &[]);
+    for (args, http, want, last) in cases {
+        let output = taka(&[&["check"], args].concat(), http, &[]);
         let (stdout, stderr) = (text(&output.stdout), text(&output.stderr));
-        assert_eq!(code(&output), want, "{reference}: {stdout}{stderr}");
+        assert_eq!(code(&output), want, "{args:?}: {stdout}{stderr}");
         assert_eq!(stdout.lines().last().unwrap_or_default(), last, "{stdout}");
         if last.is_empty() {
             assert!(stderr.contains("expected"), "{stderr}");

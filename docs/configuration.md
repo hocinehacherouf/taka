@@ -223,7 +223,7 @@ The libraries taka uses read a few variables too:
 - `ALL_PROXY`, `HTTPS_PROXY`, `HTTP_PROXY` and `NO_PROXY`, or their lower-case forms: the
   proxy requests go through. The first of the first three that is set, in that order, is
   used.
-- `NO_COLOR`, `CLICOLOR`, `CLICOLOR_FORCE` and `TERM`: colours in the terminal report.
+- `NO_COLOR`, `CLICOLOR`, `CLICOLOR_FORCE`, `TERM` and `CI`: colours in the terminal report.
 - `HOME` and, on Linux, `XDG_CACHE_HOME`: where the cache is.
 
 ## Cache and offline mode
@@ -231,7 +231,8 @@ The libraries taka uses read a few variables too:
 Answers are cached in the `taka` folder of the user cache directory
 (`~/Library/Caches/taka` on macOS, `~/.cache/taka` on Linux). `--offline` sends no
 request and serves cached answers **whatever their age**; what is not cached is
-`unknown`, which does not by itself make the run fail.
+`unknown`, which does not by itself make `scan` or `plan` fail. For `check` it means the
+check is incomplete: `Do not download`, exit code `1`.
 
 ## Known limits
 

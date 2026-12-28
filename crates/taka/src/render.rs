@@ -59,7 +59,7 @@ pub fn terminal(report: &Report) -> String {
         if !out.is_empty() {
             line(&mut out, "");
         }
-        dependency(&mut out, one);
+        dependency(&mut out, one, report.generated_at);
     }
     if !report.errors.is_empty() {
         line(&mut out, "");
@@ -75,14 +75,15 @@ pub fn terminal(report: &Report) -> String {
     out
 }
 
-/// The last line of `check`. A failed source is never a go-ahead, whatever the rules say.
+/// The last line of `check`. Any error, an answer missing offline included, is never a
+/// go-ahead, whatever the rules say.
 fn answer(report: &Report) -> String {
-    let refused = report.dependencies.iter().map(|d| d.verdict());
-    match refused.max_by_key(|v| v.action) {
-        Some(v) if v.action > Action::Allow => {
-            format!("Do not download: {} ({})", v.rule, v.origin)
-        }
-        Some(_) if !engine::failed(report) => "OK to download".into(),
+    let verdicts = report.dependencies.iter().map(|d| d.verdict());
+    match verdicts.max_by_key(|v| v.action) {
+        Some(v) if report.errors.is_empty() => match v.action {
+            Action::Allow => "OK to download".into(),
+            _ => format!("Do not download: {} ({})", v.rule, v.origin),
+        },
         _ => "Do not download: the check is incomplete".into(),
     }
 }
@@ -142,7 +143,15 @@ fn gaps(out: &mut String, facts: &taka_core::model::Facts) {
     }
 }
 
-fn dependency(out: &mut String, one: &DependencyReport) {
+fn age_text(age: &Fact) -> Option<String> {
+    match age {
+        Fact::Age { days, origin } => Some(format!("age {days} days ({} date)", origin.name())),
+        Fact::Unknown(reason) => Some(format!("age unknown: {reason}")),
+        _ => None,
+    }
+}
+
+fn dependency(out: &mut String, one: &DependencyReport, now: jiff::Timestamp) {
     let dep = &one.dependency;
     let reference = &dep.reference;
     let version = reference.version.as_ref().or(one.exact_version.as_ref());
@@ -174,6 +183,9 @@ fn dependency(out: &mut String, one: &DependencyReport) {
     gaps(out, &one.facts);
     if let Some(verdict) = &one.adoption {
         verdict_line(out, "  adoption", verdict);
+        if let Some(age) = age_text(&engine::age(&one.release_date, now)) {
+            line(out, &format!("            {age}"));
+        }
     }
     if let Some(shown) = &one.proposal {
         proposal(out, "proposal", shown);
@@ -191,13 +203,7 @@ fn proposal(out: &mut String, label: &str, shown: &Proposal) {
     let label = format!("  {label}  {} ({kind})", shown.version);
     verdict_line(out, &label, &shown.verdict);
     let mut details = Vec::new();
-    match shown.facts.get(fact::AGE) {
-        Some(Fact::Age { days, origin }) => {
-            details.push(format!("age {days} days ({} date)", origin.name()));
-        }
-        Some(Fact::Unknown(reason)) => details.push(format!("age unknown: {reason}")),
-        _ => {}
-    }
+    details.extend(shown.facts.get(fact::AGE).and_then(age_text));
     if let Some(date) = shown.eligible_on {
         details.push(format!("eligible on {date}"));
     }

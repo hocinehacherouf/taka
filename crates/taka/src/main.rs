@@ -192,7 +192,8 @@ fn check(cli: &Cli, kind: Kind, reference: &str) -> Result<u8, Box<dyn Error>> {
     })?;
     // Without `--exit-code`: the answer is the point of the command.
     let refused = |d: &DependencyReport| d.verdict().action > Action::Allow;
-    Ok(if engine::failed(&report) {
+    // Stricter than `engine::failed`: an answer missing offline is no go-ahead either.
+    Ok(if !report.errors.is_empty() {
         1
     } else if report.dependencies.iter().any(refused) {
         3

@@ -385,7 +385,7 @@ fn advisory_facts(affecting: &Affecting) -> [(&'static str, Fact); 3] {
 }
 
 /// A date in the future is no proof of age: zero days.
-fn age(date: &Signal<Dated>, now: jiff::Timestamp) -> Fact {
+pub fn age(date: &Signal<Dated>, now: jiff::Timestamp) -> Fact {
     fact_of(date, |dated| Fact::Age {
         days: u32::try_from(now.duration_since(dated.at).as_hours() / 24).unwrap_or(0),
         origin: dated.origin,

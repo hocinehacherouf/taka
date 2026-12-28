@@ -160,7 +160,25 @@ struct Entry {
     response: Response,
 }
 
-/// A disk cache in front of another [`Fetch`]. Request headers are neither keyed nor stored.
+fn header_values<'a>(req: &'a Request, name: &'a str) -> impl Iterator<Item = &'a str> {
+    let named = req
+        .headers
+        .iter()
+        .filter(move |(n, _)| n.eq_ignore_ascii_case(name));
+    named.map(|(_, value)| value.as_str())
+}
+
+/// Creates the cache directory, private to its owner: it holds private repository metadata.
+fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(dir)
+}
+
+/// A disk cache in front of another [`Fetch`]. Request headers are never stored; only the
+/// `Accept` values and whether `Authorization` is present are part of the key.
 pub struct CachedFetch<F> {
     inner: F,
     dir: PathBuf,
@@ -178,10 +196,17 @@ impl<F: Fetch> CachedFetch<F> {
 
     fn path(&self, req: &Request) -> PathBuf {
         let mut hash = Sha256::new();
-        // Neither a method nor a URL holds a NUL, so the parts cannot run together.
+        // No method, URL or header value holds a NUL, so the parts cannot run together.
         for part in [req.method.as_str(), "\0", &req.url, "\0"] {
             hash.update(part);
         }
+        for value in header_values(req, "accept") {
+            hash.update(value);
+            hash.update(",");
+        }
+        // Whether there is a token, never the token itself.
+        let authorized = header_values(req, "authorization").next().is_some();
+        hash.update([0, u8::from(authorized)]);
         hash.update(req.body.as_deref().unwrap_or_default());
         let name: String = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
         self.dir.join(name)
@@ -211,8 +236,7 @@ impl<F: Fetch> Fetch for CachedFetch<F> {
             };
             // Best effort: a cache that cannot be written only costs another request.
             if let Ok(bytes) = serde_json::to_vec(&entry) {
-                let _ =
-                    std::fs::create_dir_all(&self.dir).and_then(|()| std::fs::write(path, bytes));
+                let _ = create_private_dir(&self.dir).and_then(|()| std::fs::write(path, bytes));
             }
         }
         Ok(response)
@@ -268,8 +292,10 @@ impl Fetch for FixtureFetch {
             .iter()
             .find(|f| f.method == method && f.url == req.url)
             .ok_or_else(|| FetchError::Transport(format!("no fixture for {method} {}", req.url)))?;
-        if fixture.error.as_deref() == Some("timeout") {
-            return Err(FetchError::Timeout);
+        match fixture.error.as_deref() {
+            None => {}
+            Some("timeout") => return Err(FetchError::Timeout),
+            Some(other) => panic!("fixture {method} {}: unknown error {other:?}", req.url),
         }
         let body = match &fixture.body_file {
             Some(name) => std::fs::read(self.dir.join(name))
@@ -451,12 +477,43 @@ mod tests {
     }
 
     #[test]
+    fn cache_key_separates_authorization_presence_and_accept() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("cache");
+        let fetch = CachedFetch::new(Stub(&[200], AtomicUsize::new(0)), dir.clone(), false);
+        let table: [&[(&str, &str)]; 4] = [
+            &[],
+            &[("Authorization", "Bearer t")],
+            &[("Accept", "application/a")],
+            &[("Accept", "application/b")],
+        ];
+        for (seen, headers) in table.into_iter().enumerate() {
+            let mut req = get("https://example.com/a");
+            req.headers = headers.iter().map(|&(n, v)| (n.into(), v.into())).collect();
+            fetch.send(&req).unwrap();
+            fetch.send(&req).unwrap();
+            assert_eq!(calls(&fetch), seen + 1, "{headers:?}");
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&dir).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o700);
+        }
+    }
+
+    #[test]
     fn token_never_leaks() {
         let dir = tempfile::tempdir().unwrap();
         let mut req = get("https://example.com/a");
         req.headers = auth_for(&req.url, "example.com", Some("s3cr3t-token"));
         assert_eq!(req.headers[0].1, "Bearer s3cr3t-token");
-        cached(&[200], &dir, false).send(&req).unwrap();
+        let fetch = cached(&[200], &dir, false);
+        fetch.send(&req).unwrap();
+        // Another token hits the same entry: its value is no part of the key.
+        req.headers = auth_for(&req.url, "example.com", Some("0ther-token"));
+        fetch.send(&req).unwrap();
+        assert_eq!(calls(&fetch), 1);
         let files: Vec<_> = std::fs::read_dir(dir.path()).unwrap().collect();
         assert_eq!(files.len(), 1);
         for file in files {

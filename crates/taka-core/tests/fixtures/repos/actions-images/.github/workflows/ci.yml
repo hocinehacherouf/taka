@@ -14,3 +14,6 @@ jobs:
     runs-on: ubuntu-latest
     container: ${{ matrix.image }}
     services: ${{ fromJSON(needs.setup.outputs.services) }}
+  none:
+    runs-on: ubuntu-latest
+    container: ""

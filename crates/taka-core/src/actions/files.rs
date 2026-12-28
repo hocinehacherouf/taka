@@ -94,6 +94,8 @@ pub fn extract_workflow(path: &Path, content: &str) -> Result<Vec<Dependency>, S
         found.extend(
             job_images(&document)
                 .into_iter()
+                // An empty image starts no container.
+                .filter(|(image, _)| !image.trim().is_empty())
                 .map(|(image, line)| image_dependency(image, at(line))),
         );
         // Any other value of an action's `runs.image` is a file of the repository.

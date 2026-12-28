@@ -452,13 +452,14 @@ mod tests {
         };
         assert_eq!(eol("nginx:1.20-alpine"), Fact::Bool(true));
         assert_eq!(eol("nginx:1.30.1"), Fact::Bool(false));
-        for image in [
-            "docker.io/acme/app:1",
-            "ghcr.io/library/nginx:1.20",
-            "nginx:latest",
-            "nginx:0.1",
+        for (image, want) in [
+            ("docker.io/acme/app:1", Fact::NotApplicable),
+            ("ghcr.io/library/nginx:1.20", Fact::NotApplicable),
+            // A known product, but which release line? A gap, to be shown.
+            ("nginx:latest", Fact::NotAssessed),
+            ("nginx:0.1", Fact::NotAssessed),
         ] {
-            assert_eq!(eol(image), Fact::NotApplicable, "{image}");
+            assert_eq!(eol(image), want, "{image}");
         }
         // No fixture: the source cannot answer.
         assert!(matches!(eol("redis:7"), Fact::Unknown(_)));

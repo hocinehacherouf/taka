@@ -255,6 +255,9 @@ check is incomplete: `Do not download`, exit code `1`.
   the pinned commit, its vulnerabilities are reported as unknown.
 - Docker image contents are not assessed: `vulnerabilities`, `malicious` and
   `exploited` are `not_assessed` for images.
+- `eol` is known for common Docker Hub official images only, and only when the tag starts
+  with a release number. For a tag such as `latest` or `bookworm`, or a release line that
+  endoflife.date does not list, it is `not_assessed`; for other images, `not_applicable`.
 - Advisory coverage of GitHub Actions is thin. taka's own signals (pinning, moved tags,
   age, archived repositories) are the main protection.
 - A date marked `publisher` can be set by the author of the release, so it is weak proof

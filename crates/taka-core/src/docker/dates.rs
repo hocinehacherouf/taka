@@ -147,14 +147,18 @@ fn eol_product(image: &ImageRef) -> Option<String> {
         .filter(|_| image.registry == "docker.io")
 }
 
-/// Whether the tag's release line is past its end of life.
+/// Whether the tag's release line is past its end of life. Not assessed when the tag, such
+/// as `latest` or `bookworm`, does not name a line the source lists.
 pub fn eol(image: &ImageRef, tag: &str, net: &Net) -> Fact {
-    let (Some(product), Some(version)) = (eol_product(image), TagVersion::parse(tag)) else {
+    let Some(product) = eol_product(image) else {
         return Fact::NotApplicable;
+    };
+    let Some(version) = TagVersion::parse(tag) else {
+        return Fact::NotAssessed;
     };
     match eol_cycle(&product, &version.parts, net) {
         Ok(Some(ended)) => Fact::Bool(ended),
-        Ok(None) => Fact::NotApplicable,
+        Ok(None) => Fact::NotAssessed,
         Err(error) => Fact::Unknown(error.to_string()),
     }
 }

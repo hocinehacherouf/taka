@@ -6,9 +6,10 @@ use std::path::{Path, PathBuf};
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use ignore::WalkBuilder;
 
+use crate::actions::{LOCK_PATH, lockfile};
 use crate::config::Config;
 use crate::ecosystem::Ecosystem;
-use crate::model::Dependency;
+use crate::model::{Dependency, EcosystemId};
 
 const MAX_BYTES: u64 = 1024 * 1024;
 
@@ -39,6 +40,7 @@ pub fn discover(root: &Path, config: &Config, ecosystems: &[&dyn Ecosystem]) -> 
         .follow_links(false)
         .filter_entry(|entry| entry.file_name() != ".git")
         .build();
+    let mut lock = None;
     for entry in walk {
         let entry = match entry {
             Ok(entry) => entry,
@@ -69,6 +71,13 @@ pub fn discover(root: &Path, config: &Config, ecosystems: &[&dyn Ecosystem]) -> 
         } else {
             read(entry.path())
         };
+        if path == Path::new(LOCK_PATH)
+            && matching
+                .iter()
+                .any(|e| e.id() == EcosystemId::GithubActions)
+        {
+            lock = content.as_ref().ok().cloned();
+        }
         for ecosystem in matching {
             let extracted = content
                 .as_ref()
@@ -81,6 +90,17 @@ pub fn discover(root: &Path, config: &Config, ecosystems: &[&dyn Ecosystem]) -> 
                     message,
                 }),
             }
+        }
+    }
+    // After the walk: the lock speaks for every workflow of the repository.
+    if let Some(text) = lock {
+        let path = Path::new(LOCK_PATH);
+        match lockfile::parse_lock(&text) {
+            Ok(lock) => lockfile::apply_lock(&mut found.dependencies, &lock, path),
+            Err(message) => found.errors.push(FileError {
+                path: path.to_path_buf(),
+                message,
+            }),
         }
     }
     found

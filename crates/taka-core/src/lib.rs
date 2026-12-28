@@ -1,5 +1,6 @@
 //! Core library of taka.
 
+pub mod actions;
 pub mod advisories;
 pub mod config;
 pub mod discovery;

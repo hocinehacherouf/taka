@@ -133,20 +133,23 @@ struct Service {
     image: Option<Spanned<String>>,
 }
 
-/// Every `services.<name>.image`.
-///
 /// Read with `serde-saphyr`, which bounds alias expansion and nesting: the file
 /// is not trusted.
-pub fn extract_compose(path: &Path, content: &str) -> Result<Vec<Dependency>, String> {
+pub(crate) fn yaml_documents<T: serde::de::DeserializeOwned>(
+    content: &str,
+) -> Result<Vec<T>, String> {
     let options = serde_saphyr::options! { with_snippet: false };
-    let documents =
-        serde_saphyr::from_multiple_with_options::<Compose>(content, options).map_err(|error| {
-            match error.location() {
-                Some(at) => format!("line {}: {error}", at.line()),
-                None => error.to_string(),
-            }
-        })?;
-    let mut found: Vec<Dependency> = documents
+    serde_saphyr::from_multiple_with_options(content, options).map_err(|error| {
+        match error.location() {
+            Some(at) => format!("line {}: {error}", at.line()),
+            None => error.to_string(),
+        }
+    })
+}
+
+/// Every `services.<name>.image`.
+pub fn extract_compose(path: &Path, content: &str) -> Result<Vec<Dependency>, String> {
+    let mut found: Vec<Dependency> = yaml_documents::<Compose>(content)?
         .into_iter()
         .filter_map(|d| d.services)
         .flat_map(BTreeMap::into_values)

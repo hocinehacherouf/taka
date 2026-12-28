@@ -13,7 +13,7 @@ pub struct ImageRef {
 }
 
 /// Whether `s` is not empty and holds only ASCII letters, digits and `extra`.
-fn made_of(s: &str, extra: &str) -> bool {
+pub(crate) fn made_of(s: &str, extra: &str) -> bool {
     !s.is_empty()
         && s.chars()
             .all(|c| c.is_ascii_alphanumeric() || extra.contains(c))

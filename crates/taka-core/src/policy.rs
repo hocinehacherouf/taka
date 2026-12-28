@@ -12,7 +12,7 @@ use crate::model::{DateOrigin, Dependency, EcosystemId, Fact, Facts, fact};
 use crate::version::UpdateType;
 
 /// Which reference a rule judges.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum Scope {
     Current,
@@ -33,16 +33,19 @@ pub enum Action {
 }
 
 /// Narrows the dependencies a rule applies to.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct Match {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub ecosystem: Option<EcosystemId>,
     /// Glob on the dependency name.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub update_type: Option<UpdateType>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Rule {
     pub name: String,

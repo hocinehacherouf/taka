@@ -217,6 +217,8 @@ impl<F: Fetch> CachedFetch<F> {
 
 impl<F: Fetch> Fetch for CachedFetch<F> {
     fn send(&self, req: &Request) -> Result<Response, FetchError> {
+        // Never the headers: they carry tokens.
+        log::debug!("{} {}", req.method.as_str(), req.url);
         let path = self.path(req);
         let entry = std::fs::read(&path)
             .ok()

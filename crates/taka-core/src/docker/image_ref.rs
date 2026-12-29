@@ -1,5 +1,6 @@
 //! Image references: `[registry/]repository[:tag][@sha256:digest]`.
 
+use crate::ecosystem::around;
 use crate::model::{Dependency, EcosystemId, Location, PinSource, Reference};
 use crate::parse::made_of;
 
@@ -63,6 +64,29 @@ pub fn parse_image(s: &str) -> Option<ImageRef> {
     })
 }
 
+/// `line` with the reference `raw` moved to `tag`, and to `digest` or to no digest.
+pub(crate) fn rewrite_image(
+    raw: &str,
+    line: &str,
+    tag: &str,
+    digest: Option<&str>,
+) -> Result<String, String> {
+    let hex = |d: &str| d.strip_prefix("sha256:").is_some_and(|h| made_of(h, ""));
+    if !valid_tag(tag) || digest.is_some_and(|d| !hex(d)) {
+        return Err("not a tag or a digest".into());
+    }
+    let (before, after) = around(line, raw)?;
+    let name = raw.split_once('@').map_or(raw, |(name, _)| name);
+    // A colon before the last `/` belongs to the registry's port.
+    let name = match name.rsplit_once(':') {
+        Some((name, old)) if !old.contains('/') => name,
+        _ => name,
+    };
+    let at = if digest.is_some() { "@" } else { "" };
+    let digest = digest.unwrap_or_default();
+    Ok(format!("{before}{name}:{tag}{at}{digest}{after}"))
+}
+
 /// A variable or a text that is not an image reference gives an unresolved dependency.
 pub fn image_dependency(raw: &str, location: Option<Location>) -> Dependency {
     let image = parse_image(raw);
@@ -89,6 +113,8 @@ pub fn image_dependency(raw: &str, location: Option<Location>) -> Dependency {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::docker::Docker;
+    use crate::ecosystem::Ecosystem;
 
     #[test]
     fn parse_image_table() {
@@ -191,5 +217,70 @@ mod tests {
         let dep = image_dependency("x?y", None);
         assert!(dep.reference.unresolved);
         assert_eq!((dep.name.as_str(), dep.reference.version), ("x?y", None));
+    }
+
+    #[test]
+    fn rewrite_table() {
+        let pin = Some("sha256:bbbb");
+        let pinned = "    image: \"ghcr.io/acme/app:1.2.0@sha256:aaaa\"";
+        let cases = [
+            (
+                "FROM nginx:1.27.0 AS web",
+                "nginx:1.27.0",
+                "1.27.3",
+                None,
+                Some("FROM nginx:1.27.3 AS web"),
+            ),
+            (
+                "FROM nginx:1.27.0",
+                "nginx:1.27.0",
+                "1.27.3",
+                pin,
+                Some("FROM nginx:1.27.3@sha256:bbbb"),
+            ),
+            (
+                pinned,
+                "ghcr.io/acme/app:1.2.0@sha256:aaaa",
+                "1.3.0",
+                pin,
+                Some("    image: \"ghcr.io/acme/app:1.3.0@sha256:bbbb\""),
+            ),
+            (
+                "      uses: docker://alpine:3.20",
+                "alpine:3.20",
+                "3.21",
+                None,
+                Some("      uses: docker://alpine:3.21"),
+            ),
+            (
+                "FROM localhost:5000/app",
+                "localhost:5000/app",
+                "2",
+                None,
+                Some("FROM localhost:5000/app:2"),
+            ),
+            (
+                "FROM nginx",
+                "nginx",
+                "1.27.3",
+                None,
+                Some("FROM nginx:1.27.3"),
+            ),
+            (
+                "COPY --from=nginx:1.27.0 /a /b # nginx:1.27.0",
+                "nginx:1.27.0",
+                "1.27.3",
+                None,
+                None,
+            ),
+            // What comes from a plan file must not add text of its own to the line.
+            ("FROM nginx", "nginx", "1\nRUN x", None, None),
+            ("FROM nginx", "nginx", "1", Some("sha256:b\nRUN x"), None),
+        ];
+        for (line, raw, version, pin, want) in cases {
+            let dep = image_dependency(raw, None);
+            let got = Docker::default().rewrite(&dep, line, version, pin);
+            assert_eq!(got.ok().as_deref(), want, "{line}");
+        }
     }
 }

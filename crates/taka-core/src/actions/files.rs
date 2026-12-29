@@ -7,6 +7,7 @@ use serde::de::{Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_saphyr::Spanned;
 
 use crate::docker::image_ref::image_dependency;
+use crate::ecosystem::around;
 use crate::model::{Dependency, EcosystemId, Location, PinSource, Reference};
 use crate::parse::{made_of, yaml_documents};
 
@@ -72,6 +73,45 @@ fn comment_version(uses: &str, line_text: &str) -> Option<String> {
     number
         .starts_with(|c: char| c.is_ascii_digit())
         .then(|| word.to_string())
+}
+
+/// `line` with the reference `raw` moved to `version`, or to the commit `pin` of that
+/// version, named in the comment that `comment_version` reads.
+pub(crate) fn rewrite_action(
+    raw: &str,
+    line: &str,
+    version: &str,
+    pin: Option<&str>,
+) -> Result<String, String> {
+    if !made_of(version, "._-/+") || pin.is_some_and(|p| !is_commit(p)) {
+        return Err("not a version or a commit".into());
+    }
+    let (before, after) = around(line, raw)?;
+    let (action, _) = raw.split_once('@').ok_or("the reference has no `@`")?;
+    let Some(pin) = pin else {
+        return Ok(format!("{before}{action}@{version}{after}"));
+    };
+    let number = version.strip_prefix('v').unwrap_or_default();
+    if !number.starts_with(|c: char| c.is_ascii_digit()) {
+        return Err(format!(
+            "`{version}` cannot be written as a version comment"
+        ));
+    }
+    let after = match comment_version(raw, line) {
+        // Its first occurrence: only quotes, braces and `#` come before the comment.
+        Some(old) => after.replacen(&old, version, 1),
+        None => {
+            // A comment goes after the closing quote and braces, and hides what follows.
+            let tail = after.trim_start_matches(['"', '\'', '}', ' ', '\t']);
+            if !tail.is_empty() && !tail.starts_with('#') {
+                return Err("no place for a version comment after the reference".into());
+            }
+            let closing = after[..after.len() - tail.len()].trim_end();
+            let rest = &after[closing.len()..];
+            format!("{closing} # {version}{rest}")
+        }
+    };
+    Ok(format!("{before}{action}@{pin}{after}"))
 }
 
 /// The `uses` and images of a workflow or an action.
@@ -261,6 +301,8 @@ mod tests {
     use std::path::Path;
 
     use super::*;
+    use crate::actions::GithubActions;
+    use crate::ecosystem::Ecosystem;
 
     const SHA: &str = "11bd71901bbe5b1630ceea73d27597364c9af683";
 
@@ -407,6 +449,84 @@ mod tests {
         ] {
             let dep = action_dependency(uses, "", None).unwrap();
             assert!(dep.reference.unresolved, "{uses}");
+        }
+    }
+
+    #[test]
+    fn rewrite_table() {
+        let new = "b".repeat(40);
+        let pin = Some(new.as_str());
+        let tag = "actions/checkout@v4".to_string();
+        let sha = format!("actions/checkout@{SHA}");
+        let sub = "acme/a/sub@v1".to_string();
+        let step = |reference: &str| format!("      - uses: {reference}");
+        let bumped = format!("actions/checkout@{new}");
+        let cases = [
+            (
+                step(&tag),
+                &tag,
+                "v5",
+                None,
+                Some(step("actions/checkout@v5")),
+            ),
+            (
+                step(&format!("{sha} # v4.2.1")),
+                &sha,
+                "v4.2.2",
+                pin,
+                Some(step(&format!("{bumped} # v4.2.2"))),
+            ),
+            (
+                step(&format!("{sha} # v4.2.1 keep this")),
+                &sha,
+                "v4.2.2",
+                pin,
+                Some(step(&format!("{bumped} # v4.2.2 keep this"))),
+            ),
+            (
+                step(&tag),
+                &tag,
+                "v4.2.2",
+                pin,
+                Some(step(&format!("{bumped} # v4.2.2"))),
+            ),
+            (
+                step(&format!("\"{tag}\"")),
+                &tag,
+                "v4.2.2",
+                pin,
+                Some(step(&format!("\"{bumped}\" # v4.2.2"))),
+            ),
+            (
+                step(&format!("{tag} # keep")),
+                &tag,
+                "v4.2.2",
+                pin,
+                Some(step(&format!("{bumped} # v4.2.2 # keep"))),
+            ),
+            (
+                format!("- {{uses: {tag}}}"),
+                &tag,
+                "v4.2.2",
+                pin,
+                Some(format!("- {{uses: {bumped}}} # v4.2.2")),
+            ),
+            // A comment here would hide the rest of the mapping.
+            (
+                format!("- {{uses: {tag}, id: a}}"),
+                &tag,
+                "v4.2.2",
+                pin,
+                None,
+            ),
+            (step(&sub), &sub, "v2", None, Some(step("acme/a/sub@v2"))),
+            (step(&tag), &tag, "4.2.2", pin, None),
+            (step(&tag), &tag, "v5\n      - run: x", None, None),
+        ];
+        for (line, raw, version, pin, want) in cases {
+            let dep = action_dependency(raw, &line, None).unwrap();
+            let got = GithubActions.rewrite(&dep, &line, version, pin);
+            assert_eq!(got.ok(), want, "{line}");
         }
     }
 }

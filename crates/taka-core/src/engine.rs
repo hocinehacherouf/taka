@@ -100,6 +100,7 @@ fn assemble(
         summary: summarise(&assessed),
         dependencies: assessed.into_iter().map(|a| a.report).collect(),
         errors,
+        plan: None,
     }
 }
 

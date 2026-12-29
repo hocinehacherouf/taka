@@ -250,6 +250,7 @@ mod tests {
                 scope: "a\u{1b}[2J\u{9b}".into(),
                 message: "b\r\nc\u{202e}".into(),
             }],
+            plan: None,
         };
         let shown = terminal(&report);
         let want = "  a\u{fffd}[2J\u{fffd}: b\u{fffd}\u{fffd}c\u{fffd}\n";

@@ -10,6 +10,7 @@ pub mod engine;
 pub mod fetch;
 pub mod model;
 mod parse;
+pub mod plan;
 pub mod policy;
 pub mod report;
 pub mod version;

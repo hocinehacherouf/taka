@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use taka_core::engine;
 use taka_core::model::{Fact, Signal, fact};
-use taka_core::plan::{Applied, Plan};
+use taka_core::plan::{Applied, Edit, Plan};
 use taka_core::policy::{Action, Verdict};
 use taka_core::report::{DependencyReport, Proposal, Report};
 
@@ -91,6 +91,9 @@ fn planned(out: &mut String, plan: &Plan) {
     let files = many(plan.files.len(), "file");
     let left = plan.skipped.len();
     line(out, &format!("Plan: {edits} in {files}, {left} left out."));
+    for edit in &plan.edits {
+        edit_line(out, edit);
+    }
     for skipped in &plan.skipped {
         let at = match (&skipped.path, skipped.line) {
             (Some(path), Some(line)) => format!("{path}:{line}  "),
@@ -98,6 +101,14 @@ fn planned(out: &mut String, plan: &Plan) {
         };
         line(out, &format!("  {at}{}  {}", skipped.name, skipped.reason));
     }
+}
+
+fn edit_line(out: &mut String, edit: &Edit) {
+    let at = format!("{}:{}", edit.path, edit.line);
+    let pinned = if edit.pin.is_some() { " (pinned)" } else { "" };
+    let accepted = if edit.accepted { " (accepted)" } else { "" };
+    let change = format!("{} {} -> {}", edit.name, edit.from, edit.version);
+    line(out, &format!("  {at:<28}  {change}{pinned}{accepted}"));
 }
 
 /// The report of `apply`, done or refused.
@@ -114,10 +125,7 @@ pub fn applied(report: &Applied) -> String {
         } else {
             let files = Vec::from_iter(files).join(", ");
             line(&mut out, &format!("Written: {files}"));
-            line(
-                &mut out,
-                "The plan lists the other files: the directory is partly updated.",
-            );
+            line(&mut out, "The directory is partly updated.");
         }
         return out;
     }
@@ -125,10 +133,7 @@ pub fn applied(report: &Applied) -> String {
     let files = many(files.len(), "file");
     line(&mut out, &format!("Applied {updates} in {files}."));
     for edit in &report.applied {
-        let at = format!("{}:{}", edit.path, edit.line);
-        let pinned = if edit.pin.is_some() { " (pinned)" } else { "" };
-        let change = format!("{} {} -> {}", edit.name, edit.from, edit.version);
-        line(&mut out, &format!("  {at:<28}  {change}{pinned}"));
+        edit_line(&mut out, edit);
     }
     let left = report.skipped.len();
     line(&mut out, &format!("Left out by the plan: {left}."));

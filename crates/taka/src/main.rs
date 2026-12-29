@@ -200,6 +200,11 @@ fn repository(
         Ok(report)
     })?;
     if let Some(file) = out {
+        // The scanned repository may hold a link to a file of the user under that name.
+        if file.symlink_metadata().is_ok_and(|meta| meta.is_symlink()) {
+            let file = file.display();
+            return Err(format!("{file}: the plan is not written through a symbolic link").into());
+        }
         std::fs::write(file, json(serde_json::to_string_pretty(&report))?)
             .map_err(|e| format!("{}: {e}", file.display()))?;
         if matches!(cli.format, Format::Terminal) {

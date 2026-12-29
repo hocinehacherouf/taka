@@ -269,14 +269,9 @@ fn copy(from: &Path, to: &Path) {
 fn plan_changes_no_file() {
     let dir = tempfile::tempdir().unwrap();
     copy(&fixtures("repos/mixed"), dir.path());
-    let snapshot = || {
-        let mut found = BTreeMap::new();
-        files(dir.path(), &mut found);
-        found
-    };
-    let before = snapshot();
+    let before = tree(dir.path());
     assert_eq!(code(&run(&["plan", path(&dir)])), 0);
-    assert_eq!(snapshot(), before);
+    assert_eq!(tree(dir.path()), before);
 }
 
 fn tree(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
@@ -300,6 +295,13 @@ fn planned() -> (tempfile::TempDir, tempfile::TempDir, String, Output) {
 #[test]
 fn plan_out_then_apply_updates_the_files() {
     let (dir, _out, plan, output) = planned();
+    let nginx = "\n  Dockerfile:1                  docker.io/library/nginx 1.26 -> 1.27\n";
+    let shown = run(&["plan", path(&dir)]);
+    assert!(
+        text(&shown.stdout).contains(nginx),
+        "{}",
+        text(&shown.stdout)
+    );
     assert_eq!(fs::read(&plan).unwrap(), output.stdout);
     let report: Value = serde_json::from_slice(&output.stdout).unwrap();
     let edits = report["plan"]["edits"].as_array().unwrap();
@@ -309,6 +311,7 @@ fn plan_out_then_apply_updates_the_files() {
     let stdout = text(&applied.stdout);
     assert_eq!(code(&applied), 0, "{stdout}{}", text(&applied.stderr));
     assert!(stdout.starts_with("Applied "), "{stdout}");
+    assert!(stdout.contains(nginx), "{stdout}");
 
     let after = tree(dir.path());
     let changed: Vec<_> = after

@@ -17,6 +17,11 @@ on:
 permissions:
   contents: read
 
+# One tag run at a time: two releases must not race for `:latest` or the tap formula.
+concurrency:
+  group: ${{ github.event_name == 'push' && 'release' || format('release-{0}', github.ref) }}
+  cancel-in-progress: false
+
 # No build cache in this workflow: a poisoned cache would end up in the published binary.
 jobs:
   build:
@@ -235,7 +240,8 @@ jobs:
   # The GitHub release. A re-run adds the assets it lacks and never replaces one.
   release:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    needs: [build, formula]
+    # Also the checks that publish nothing: no release while the image or the packaged crates fail.
+    needs: [build, formula, image, package]
     runs-on: ubuntu-24.04
     permissions:
       contents: write

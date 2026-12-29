@@ -23,6 +23,9 @@ As a container image, here scanning the current directory:
 docker run --rm -v "$PWD:/work:ro" ghcr.io/hocinehacherouf/taka scan
 ```
 
+The image runs as user 65532. If that user cannot read your directory, add
+`--user "$(id -u):$(id -g)"`.
+
 From crates.io, with Rust 1.95 or later and a C compiler:
 
 ```sh

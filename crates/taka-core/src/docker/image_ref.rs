@@ -18,20 +18,28 @@ pub(crate) fn valid_tag(tag: &str) -> bool {
     made_of(tag, "_.-") && !tag.starts_with(['.', '-'])
 }
 
+fn valid_digest(digest: &str) -> bool {
+    digest
+        .strip_prefix("sha256:")
+        .is_some_and(|hex| made_of(hex, ""))
+}
+
+/// The name and the tag of a reference without its digest.
+fn split_tag(name: &str) -> (&str, Option<&str>) {
+    // A colon before the last `/` belongs to the registry's port.
+    match name.rsplit_once(':') {
+        Some((name, tag)) if !tag.contains('/') => (name, Some(tag)),
+        _ => (name, None),
+    }
+}
+
 /// `None` for anything else: the parts end up in registry URLs.
 pub fn parse_image(s: &str) -> Option<ImageRef> {
     let (name, digest) = match s.split_once('@') {
-        Some((name, digest)) => {
-            let hex = digest.strip_prefix("sha256:")?;
-            made_of(hex, "").then_some((name, Some(digest)))?
-        }
+        Some((name, digest)) => valid_digest(digest).then_some((name, Some(digest)))?,
         None => (s, None),
     };
-    // A colon before the last `/` belongs to the registry's port.
-    let (name, tag) = match name.rsplit_once(':') {
-        Some((name, tag)) if !tag.contains('/') => (name, Some(tag)),
-        _ => (name, None),
-    };
+    let (name, tag) = split_tag(name);
     if tag.is_some_and(|t| !valid_tag(t)) {
         return None;
     }
@@ -71,17 +79,12 @@ pub(crate) fn rewrite_image(
     tag: &str,
     digest: Option<&str>,
 ) -> Result<String, String> {
-    let hex = |d: &str| d.strip_prefix("sha256:").is_some_and(|h| made_of(h, ""));
-    if !valid_tag(tag) || digest.is_some_and(|d| !hex(d)) {
+    if !valid_tag(tag) || digest.is_some_and(|d| !valid_digest(d)) {
         return Err("not a tag or a digest".into());
     }
     let (before, after) = around(line, raw)?;
     let name = raw.split_once('@').map_or(raw, |(name, _)| name);
-    // A colon before the last `/` belongs to the registry's port.
-    let name = match name.rsplit_once(':') {
-        Some((name, old)) if !old.contains('/') => name,
-        _ => name,
-    };
+    let (name, _) = split_tag(name);
     let at = if digest.is_some() { "@" } else { "" };
     let digest = digest.unwrap_or_default();
     Ok(format!("{before}{name}:{tag}{at}{digest}{after}"))

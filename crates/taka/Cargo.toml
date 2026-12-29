@@ -4,6 +4,11 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+description = "Security-first dependency updater: scan, plan and apply updates for Docker images and GitHub Actions"
+readme = "../../README.md"
+keywords = ["dependencies", "security", "docker", "github-actions", "supply-chain"]
+categories = ["command-line-utilities", "development-tools"]
 
 [dependencies]
 anstream = "1.0"
@@ -13,7 +18,7 @@ dirs = "6.0"
 jiff = "1.1.1"
 log = { version = "0.4", features = ["std"] }
 serde_json = "1.0.157"
-taka-core = { path = "../taka-core" }
+taka-core = { version = "0.1.0", path = "../taka-core" }
 
 [dev-dependencies]
 tempfile = "3.27.0"

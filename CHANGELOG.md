@@ -5,7 +5,9 @@ Each breaking change is listed here.
 
 ## Unreleased
 
-Stage 1: scan and plan, without changing any file.
+## 0.1.0 - 2026-12-29
+
+Scan and plan without changing any file, then apply a plan.
 
 - `taka scan` and `taka plan` for Docker images (Dockerfiles, Compose files) and GitHub
   Actions (workflows, composite actions, the lock file), with terminal and JSON reports
@@ -16,11 +18,8 @@ Stage 1: scan and plan, without changing any file.
 - Policy as ordered rules, with the `balanced` and `strict` presets, in `.taka.yaml`.
 - `taka config show`, `validate` and `schema`.
 - On-disk cache, offline mode, logs on stderr and in a file.
-
-Stage 2: apply.
-
 - `taka plan --out <FILE>` writes a plan file, and `--accept <NAME>` adds a `review`
   update to it.
 - `taka apply <PLAN>` writes the edits of a plan, all of them or none, without network.
-- The JSON report of `plan` has a new `plan` field (`schema_version` stays `1`), and its
+- The JSON report of `plan` has a `plan` field (`schema_version` stays `1`), and its
   terminal report ends with what is planned and left out.

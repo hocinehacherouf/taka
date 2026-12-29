@@ -280,20 +280,45 @@ pub fn read(path: &Path) -> Result<Plan, String> {
     }
 }
 
+/// Why `apply` did not write the whole plan.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Refusal {
+    pub message: String,
+    /// The paths already replaced; empty when nothing was written.
+    pub written: Vec<String>,
+}
+
+/// Before the first write, nothing is written.
+impl From<String> for Refusal {
+    fn from(message: String) -> Self {
+        Refusal {
+            message,
+            written: Vec::new(),
+        }
+    }
+}
+
 /// Writes the edits of `plan` under `root`, or nothing. `Err` names the first check that failed.
-/// The plan is not trusted.
+/// Only a rename that fails after another leaves files written. The plan is not trusted.
 pub fn apply(
     root: &Path,
     plan: &Plan,
     config: &Config,
     ecosystems: &[&dyn Ecosystem],
     now: Timestamp,
-) -> Result<Vec<Edit>, String> {
+) -> Result<Vec<Edit>, Refusal> {
     if now > plan.expires_at {
-        return Err(format!(
+        return Err(Refusal::from(format!(
             "the plan expired on {}; run taka plan again",
             plan.expires_at
-        ));
+        )));
+    }
+    // `expires_at` comes from the file: a later one would stretch the plan's life.
+    if plan.expires_at > now + SignedDuration::from_hours(PLAN_TTL_HOURS) {
+        return Err(Refusal::from(format!(
+            "the plan expires on {}, more than {PLAN_TTL_HOURS} hours from now; run taka plan again",
+            plan.expires_at
+        )));
     }
     let enabled: Vec<&dyn Ecosystem> = ecosystems
         .iter()
@@ -303,7 +328,7 @@ pub fn apply(
     let mut errors = Vec::new();
     let ignored = ignore_set(&config.ignore_paths, &mut errors);
     if let Some(error) = errors.first() {
-        return Err(format!("{}: {}", error.path.display(), error.message));
+        return Err(format!("{}: {}", error.path.display(), error.message).into());
     }
     let paths = plan.files.iter().map(|file| &file.path);
     for path in paths.chain(plan.edits.iter().map(|edit| &edit.path)) {
@@ -314,12 +339,26 @@ pub fn apply(
             || ignored.is_match(relative)
             || !enabled.iter().any(|e| e.matches(relative))
         {
-            return Err(format!("{path}: not a file taka reads"));
+            return Err(format!("{path}: not a file taka reads").into());
         }
     }
     let listed = |edit: &&Edit| plan.files.iter().any(|file| file.path == edit.path);
     if let Some(edit) = plan.edits.iter().find(|edit| !listed(edit)) {
-        return Err(format!("{}: edited but not listed in `files`", edit.path));
+        return Err(format!("{}: edited but not listed in `files`", edit.path).into());
+    }
+    let wanted = |edit: &Edit| match edit.verdict {
+        Action::Allow => true,
+        Action::Review => edit.accepted,
+        Action::Wait | Action::Block => false,
+    };
+    if let Some(edit) = plan.edits.iter().find(|edit| !wanted(edit)) {
+        return Err(format!(
+            "{}:{}: verdict {} cannot be applied",
+            edit.path,
+            edit.line,
+            edit.verdict.name()
+        )
+        .into());
     }
     if locked(root) {
         let action = |edit: &&Edit| edit.ecosystem == EcosystemId::GithubActions;
@@ -327,7 +366,8 @@ pub fn apply(
             return Err(format!(
                 "{}: {} cannot be edited while {LOCK_PATH} exists",
                 edit.path, edit.name
-            ));
+            )
+            .into());
         }
     }
 
@@ -337,9 +377,9 @@ pub fn apply(
         let (text, sha256) =
             read_source(&root.join(path)).map_err(|error| format!("{path}: {error}"))?;
         if sha256 != file.sha256 {
-            return Err(format!(
-                "{path} changed since the plan was made; run taka plan again"
-            ));
+            return Err(
+                format!("{path} changed since the plan was made; run taka plan again").into(),
+            );
         }
         texts.insert(path.as_str(), text);
     }
@@ -373,10 +413,10 @@ pub fn apply(
             // What any tag, digest or commit is made of; `rewrite` has the exact rules.
             let plain = |value: &str| made_of(value, "._:+-/");
             if !plain(&edit.version) || edit.pin.as_deref().is_some_and(|pin| !plain(pin)) {
-                return Err(refused("not a version or a pin"));
+                return Err(refused("not a version or a pin").into());
             }
             if dep.reference.pin_source == Some(PinSource::Inline) && edit.pin.is_none() {
-                return Err(refused("the edit drops the pin"));
+                return Err(refused("the edit drops the pin").into());
             }
             let index = (edit.line as usize).saturating_sub(1);
             let line = lines.get(index).copied().unwrap_or_default();
@@ -387,11 +427,11 @@ pub fn apply(
                 .rewrite(dep, body, &edit.version, edit.pin.as_deref())
                 .map_err(|error| refused(&error))?;
             if body != edit.before || after != edit.after {
-                return Err(refused("the edit does not match the file"));
+                return Err(refused("the edit does not match the file").into());
             }
             let ending = &line[body.len()..];
             if new_lines.insert(index, after + ending).is_some() {
-                return Err(refused("two edits on one line"));
+                return Err(refused("two edits on one line").into());
             }
         }
         if new_lines.is_empty() {
@@ -450,7 +490,7 @@ fn holds(directory: &Path, name: &OsStr) -> io::Result<bool> {
 
 /// Every new content goes to a temporary file first, so that the likely failures (permissions,
 /// full disk) happen while nothing has changed. Then each one is renamed over its original.
-fn write_all(root: &Path, changes: &[(&str, String)]) -> Result<(), String> {
+fn write_all(root: &Path, changes: &[(&str, String)]) -> Result<(), Refusal> {
     let mut staged = Vec::new();
     for (number, (path, content)) in changes.iter().enumerate() {
         let target = root.join(path);
@@ -458,22 +498,20 @@ fn write_all(root: &Path, changes: &[(&str, String)]) -> Result<(), String> {
         let temporary = target.with_file_name(name);
         if let Err(error) = stage(&target, &temporary, content) {
             discard(&staged);
-            return Err(format!("cannot write {path}: {error}; nothing was written"));
+            return Err(format!("cannot write {path}: {error}").into());
         }
         staged.push((*path, temporary, target));
     }
     for (done, (path, temporary, target)) in staged.iter().enumerate() {
         if let Err(error) = fs::rename(temporary, target) {
             discard(&staged[done..]);
-            let names = |part: &[(&str, PathBuf, PathBuf)]| {
-                let names: Vec<_> = part.iter().map(|(path, ..)| *path).collect();
-                names.join(", ")
-            };
-            return Err(format!(
-                "cannot write {path}: {error}; written: [{}]; not written: [{}]",
-                names(&staged[..done]),
-                names(&staged[done..])
-            ));
+            return Err(Refusal {
+                message: format!("cannot write {path}: {error}"),
+                written: staged[..done]
+                    .iter()
+                    .map(|(path, ..)| (*path).into())
+                    .collect(),
+            });
         }
     }
     Ok(())
@@ -574,11 +612,15 @@ mod tests {
         }
     }
 
+    /// Every refusal the tests provoke comes before the first write.
     fn applied(root: &Path, plan: &Plan, config: &Config, now: &str) -> Result<Vec<Edit>, String> {
         let docker = Docker::default();
         let now = now.parse().unwrap();
         let ecosystems: [&dyn Ecosystem; 2] = [&docker, &GithubActions];
-        apply(root, plan, config, &ecosystems, now)
+        apply(root, plan, config, &ecosystems, now).map_err(|refusal| {
+            assert!(refusal.written.is_empty());
+            refusal.message
+        })
     }
 
     const NOW: &str = "2026-12-29T10:00:00Z";
@@ -659,7 +701,7 @@ mod tests {
             mode(0o555);
             if fs::write(dir.path().join("z/probe"), "").is_err() {
                 let error = applied(dir.path(), &plan, &config(), NOW).unwrap_err();
-                assert!(error.contains("nothing was written"), "{error}");
+                assert!(error.contains("cannot write z/Dockerfile"), "{error}");
                 assert_eq!(bytes(dir.path(), "Dockerfile"), from);
                 assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
             }
@@ -715,6 +757,7 @@ mod tests {
         let cases = [
             (with(|e| e.after = "RUN curl evil".into()), "does not match"),
             (with(|e| e.version = "1 2".into()), "not a version"),
+            (with(|e| e.verdict = Action::Review), "cannot be applied"),
             // Exactly what `rewrite` gives without a pin.
             (
                 with(|e| {
@@ -750,6 +793,10 @@ mod tests {
         let plan = planned(dir.path(), &[(path, workflow)], "v5");
         let late = applied(dir.path(), &plan, &config(), "2026-12-30T09:00:01Z").unwrap_err();
         assert!(late.contains("expired"), "{late}");
+        let mut stretched = plan.clone();
+        stretched.expires_at = "2027-01-01T00:00:00Z".parse().unwrap();
+        let far = applied(dir.path(), &stretched, &config(), NOW).unwrap_err();
+        assert!(far.contains("more than 24 hours"), "{far}");
         // The lock appeared after the plan was made.
         fs::write(dir.path().join(LOCK_PATH), "").unwrap();
         let locked = applied(dir.path(), &plan, &config(), NOW).unwrap_err();

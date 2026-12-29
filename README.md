@@ -11,10 +11,34 @@ Only `apply` changes files, and only the dependency references a plan lists.
 
 ## Install
 
-From a clone, with Rust 1.95 or later:
+With Homebrew (macOS and Linux):
 
 ```sh
-cargo install --path crates/taka
+brew install hocinehacherouf/tap/taka
+```
+
+As a container image, here scanning the current directory:
+
+```sh
+docker run --rm -v "$PWD:/work:ro" ghcr.io/hocinehacherouf/taka scan
+```
+
+From crates.io, with Rust 1.95 or later and a C compiler:
+
+```sh
+cargo install taka
+```
+
+Or download the archive for your system (`taka-<target>.tar.gz`, with its `.sha256`) from the
+[releases](https://github.com/hocinehacherouf/taka/releases) and put `taka` on your `PATH`.
+There are builds for macOS and static Linux, on x86-64 and arm64.
+
+The archives and the image carry a signed build provenance attestation. Verify it with the
+[GitHub CLI](https://cli.github.com):
+
+```sh
+gh attestation verify taka-<target>.tar.gz --repo hocinehacherouf/taka
+gh attestation verify oci://ghcr.io/hocinehacherouf/taka:<version> --repo hocinehacherouf/taka
 ```
 
 ## Use

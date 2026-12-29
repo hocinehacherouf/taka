@@ -14,7 +14,7 @@ use crate::actions::LOCK_PATH;
 use crate::config::Config;
 use crate::discovery::ignore_set;
 use crate::ecosystem::Ecosystem;
-use crate::model::{EcosystemId, PinSource, Signal};
+use crate::model::{Dependency, EcosystemId, PinSource, Signal};
 use crate::parse::{made_of, read_text, read_text_up_to};
 use crate::policy::Action;
 use crate::report::{DependencyReport, Proposal, Report, ReportError, SCHEMA_VERSION};
@@ -46,6 +46,8 @@ pub struct Edit {
     pub path: String,
     pub line: u32,
     pub raw: String,
+    /// The version in use as the file says it: a tag, a version comment or the pin.
+    pub from: String,
     pub version: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pin: Option<String>,
@@ -226,6 +228,7 @@ pub fn build(
             path,
             line: location.line,
             raw: dep.raw.clone(),
+            from: current(dep),
             version: proposal.version.clone(),
             pin,
             before: before.into(),
@@ -244,6 +247,13 @@ pub fn build(
         edits,
         skipped,
     })
+}
+
+/// Read from the file alone, so that `apply` can check what its report shows.
+fn current(dep: &Dependency) -> String {
+    let reference = &dep.reference;
+    let version = reference.version.as_ref().or(reference.pin.as_ref());
+    version.map_or("-", String::as_str).into()
 }
 
 /// The proposal to write, and whether it is one the user accepted by name.
@@ -426,7 +436,7 @@ pub fn apply(
             let after = ecosystem
                 .rewrite(dep, body, &edit.version, edit.pin.as_deref())
                 .map_err(|error| refused(&error))?;
-            if body != edit.before || after != edit.after {
+            if body != edit.before || after != edit.after || current(dep) != edit.from {
                 return Err(refused("the edit does not match the file").into());
             }
             let ending = &line[body.len()..];

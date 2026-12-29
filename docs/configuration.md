@@ -104,6 +104,65 @@ suffix. At most 20 are judged per dependency, newest first. With the presets, a 
 that is itself known to be exploited is `block`; one that keeps a known vulnerability of the
 version in use, not exploited, can be allowed, and the report shows how many it has.
 
+## Plan and apply
+
+```sh
+taka plan --out plan.json [--accept <NAME>]...
+taka apply plan.json [PATH]
+```
+
+Run both from the repository root: paths in a plan are relative to the scanned directory,
+and `.github/workflows/actions.lock` is looked up under it only.
+
+The plan is the `plan` field of the JSON report: `files` (with their SHA-256), `edits`
+(the line `before` and `after`) and `skipped`. Read it like a diff: whoever can edit it
+can point an edit at another version.
+
+Only `allow` updates become edits. `--accept <NAME>`, repeatable, also takes the newest
+candidate of that dependency when its verdict is `review`; the name is the one the report
+shows (`docker.io/library/nginx`, `actions/checkout`), and an unknown one is an error.
+`wait` and `block` never become edits.
+
+### What a plan leaves out
+
+Each update left out is in `skipped`, with its reason. A dependency can be listed twice.
+The reasons include:
+
+- the verdict is `wait`, `block`, or `review` not accepted;
+- `actions.lock` exists: no action of the repository is updated, also in workflows the
+  lock does not list. Update by hand, then run `gh actions-lock --relock`. Container
+  images are still updated;
+- the dependency comes from `actions.lock` only (transitive);
+- the reference must be pinned and the new digest or commit is unknown;
+- the reference cannot be found exactly once on its line;
+- two dependencies share the line: neither is edited;
+- an action to pin whose version does not start with `v`: taka only reads `# v…`
+  comments, so the next scan would lose the version.
+
+### What `apply` refuses
+
+One failed check and no file is written. Run `taka plan` again after:
+
+- the plan expired, 24 hours after it was made, or says it expires later than that. There
+  is no option to force it;
+- a planned file changed since the plan was made.
+
+It also refuses:
+
+- a file that is not a `plan` report of `schema_version` 1, or larger than 32 MiB;
+- a path that is not relative to `PATH`, goes through a symbolic link, is under `.git`,
+  is ignored by `ignore.paths`, or is not a file an enabled ecosystem reads;
+- an edit whose verdict is not `allow`, or `review` with `accepted`;
+- an edit that does not match its file, is not a plain version and pin, or would drop a
+  pin written in the file;
+- an edit of an action while `actions.lock` exists.
+
+`apply` reads the configuration only to know which ecosystems are enabled and which paths
+are ignored. It does not look at git: nothing is committed.
+
+Each file is replaced by a rename. If a rename fails after another succeeded, the report
+says which files were written: the directory is then partly updated.
+
 ## Before you download
 
 ```sh
@@ -261,6 +320,11 @@ request and serves cached answers **whatever their age**; what is not cached is
 check is incomplete: `Do not download`, exit code `1`.
 
 ## Known limits
+
+- An invalid `ignore.paths` pattern is only reported by `scan` and `plan`, but makes
+  `apply` refuse the whole plan.
+- `apply` also replaces a read-only file: the write is a rename in its directory. The
+  file keeps its permissions.
 
 - A GitHub Action pinned to a commit is matched to advisories through the version tags of
   that commit. OSV returned nothing for the commit query that was tried, on the malicious

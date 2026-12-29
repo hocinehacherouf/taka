@@ -3,10 +3,11 @@
 //! Much of it comes from the scanned repository and from remote sources, so every line goes
 //! through [`clean`]: an escape sequence must not rewrite what the reader sees.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use taka_core::engine;
 use taka_core::model::{Fact, Signal, fact};
+use taka_core::plan::{Applied, Plan};
 use taka_core::policy::{Action, Verdict};
 use taka_core::report::{DependencyReport, Proposal, Report};
 
@@ -72,6 +73,66 @@ pub fn terminal(report: &Report) -> String {
         line(&mut out, "");
         line(&mut out, &answer(report));
     }
+    if let Some(plan) = &report.plan {
+        line(&mut out, "");
+        planned(&mut out, plan);
+    }
+    out
+}
+
+fn many(n: usize, noun: &str) -> String {
+    let s = if n == 1 { "" } else { "s" };
+    format!("{n} {noun}{s}")
+}
+
+/// What `apply` would write, and what the plan leaves out.
+fn planned(out: &mut String, plan: &Plan) {
+    let edits = many(plan.edits.len(), "edit");
+    let files = many(plan.files.len(), "file");
+    let left = plan.skipped.len();
+    line(out, &format!("Plan: {edits} in {files}, {left} left out."));
+    for skipped in &plan.skipped {
+        let at = match (&skipped.path, skipped.line) {
+            (Some(path), Some(line)) => format!("{path}:{line}  "),
+            _ => String::new(),
+        };
+        line(out, &format!("  {at}{}  {}", skipped.name, skipped.reason));
+    }
+}
+
+/// The report of `apply`, done or refused.
+pub fn applied(report: &Applied) -> String {
+    let mut out = String::new();
+    let files: BTreeSet<&str> = report.applied.iter().map(|e| e.path.as_str()).collect();
+    if !report.errors.is_empty() {
+        for error in &report.errors {
+            line(&mut out, &format!("error: {}", error.message));
+        }
+        // Only a failure between two files leaves some written.
+        if files.is_empty() {
+            line(&mut out, "Nothing was written.");
+        } else {
+            let files = Vec::from_iter(files).join(", ");
+            line(&mut out, &format!("Written: {files}"));
+            line(
+                &mut out,
+                "The plan lists the other files: the directory is partly updated.",
+            );
+        }
+        return out;
+    }
+    let updates = many(report.applied.len(), "update");
+    let files = many(files.len(), "file");
+    line(&mut out, &format!("Applied {updates} in {files}."));
+    for edit in &report.applied {
+        let at = format!("{}:{}", edit.path, edit.line);
+        let pinned = if edit.pin.is_some() { " (pinned)" } else { "" };
+        let change = format!("{} {} -> {}", edit.name, edit.from, edit.version);
+        line(&mut out, &format!("  {at:<28}  {change}{pinned}"));
+    }
+    let left = report.skipped.len();
+    line(&mut out, &format!("Left out by the plan: {left}."));
+    line(&mut out, "Nothing was committed.");
     out
 }
 

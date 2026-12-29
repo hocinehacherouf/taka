@@ -1,5 +1,6 @@
 //! The edits a `plan` report asks for, and writing them.
 
+use std::collections::BTreeSet;
 use std::collections::btree_map::{BTreeMap, Entry};
 use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
@@ -18,7 +19,6 @@ use crate::model::{Dependency, EcosystemId, PinSource, Signal};
 use crate::parse::{made_of, read_text, read_text_up_to};
 use crate::policy::Action;
 use crate::report::{DependencyReport, Proposal, Report, ReportError, SCHEMA_VERSION};
-use crate::version::UpdateType;
 
 pub const PLAN_TTL_HOURS: i64 = 24;
 pub const MAX_PLAN_BYTES: u64 = 32 * 1024 * 1024;
@@ -94,10 +94,76 @@ fn slashed(path: &Path) -> Option<String> {
     parts.map(|parts| parts.join("/"))
 }
 
+/// Under `root` or above it: the scanned folder may be a part of a locked repository.
 /// A lock that cannot be looked at counts as present.
 fn locked(root: &Path) -> bool {
-    let lock = root.join(LOCK_PATH).symlink_metadata();
-    !matches!(lock, Err(error) if error.kind() == ErrorKind::NotFound)
+    let Ok(root) = root.canonicalize() else {
+        return true;
+    };
+    root.ancestors().any(|directory| {
+        let lock = directory.join(LOCK_PATH).symlink_metadata();
+        !matches!(lock, Err(error) if error.kind() == ErrorKind::NotFound)
+    })
+}
+
+fn must_pin(dep: &Dependency, config: &Config) -> bool {
+    dep.reference.pin_source == Some(PinSource::Inline)
+        || config.pin.get(&dep.ecosystem) == Some(&true)
+}
+
+/// The reference `edit` is about.
+fn points_at(edit: &Edit, dep: &Dependency) -> bool {
+    dep.ecosystem == edit.ecosystem
+        && dep.name == edit.name
+        && dep.raw == edit.raw
+        && dep.location.as_ref().is_some_and(|at| at.line == edit.line)
+        && !dep.reference.unresolved
+}
+
+fn extracted(
+    ecosystems: &[&dyn Ecosystem],
+    path: &str,
+    text: &str,
+) -> Result<Vec<Dependency>, String> {
+    let path = Path::new(path);
+    let mut found = Vec::new();
+    for ecosystem in ecosystems.iter().filter(|e| e.matches(path)) {
+        found.extend(ecosystem.extract(path, text)?);
+    }
+    Ok(found)
+}
+
+/// `text` with the edited lines, each keeping its own ending. `Err` unless it reads back as
+/// the edits say: the right text on a line is not enough to be the reference.
+fn rewritten(
+    ecosystems: &[&dyn Ecosystem],
+    path: &str,
+    text: &str,
+    edits: &[&Edit],
+) -> Result<String, String> {
+    let mut lines: Vec<String> = text.split_inclusive('\n').map(Into::into).collect();
+    for edit in edits {
+        let line = &mut lines[edit.line as usize - 1];
+        line.replace_range(..edit.before.len(), &edit.after);
+    }
+    let content = lines.concat();
+    let old = extracted(ecosystems, path, text)?;
+    let new = extracted(ecosystems, path, &content)?;
+    let as_said = |(old, new): (&Dependency, &Dependency)| {
+        let Some(edit) = edits.iter().find(|edit| points_at(edit, old)) else {
+            return old == new;
+        };
+        new.ecosystem == old.ecosystem
+            && new.name == old.name
+            && new.location == old.location
+            && !new.reference.unresolved
+            && new.reference.version.as_ref() == Some(&edit.version)
+            && new.reference.pin == edit.pin
+    };
+    if old.len() != new.len() || !old.iter().zip(&new).all(as_said) {
+        return Err("the new text would not read back as this dependency and version".into());
+    }
+    Ok(content)
 }
 
 /// The plan of a finished `plan` report. `Err` when a name in `accept` matches no dependency.
@@ -125,9 +191,6 @@ pub fn build(
     let mut skipped = Vec::new();
     for one in &report.dependencies {
         let dep = &one.dependency;
-        if dep.reference.unresolved {
-            continue;
-        }
         let path = dep.location.as_ref().and_then(|at| slashed(&at.path));
         let line = dep.location.as_ref().map(|at| at.line);
         let mut skip = |reason: String| {
@@ -153,12 +216,8 @@ pub fn build(
         let Some((proposal, accepted)) = chosen else {
             continue;
         };
-        let location = match &dep.location {
-            Some(location) if !dep.transitive => location,
-            _ => {
-                skip("comes from actions.lock only; no file line to edit".into());
-                continue;
-            }
+        let Some(location) = &dep.location else {
+            continue;
         };
         if dep.ecosystem == EcosystemId::GithubActions && locked {
             skip(
@@ -193,11 +252,8 @@ pub fn build(
             skip("the file no longer has this line".into());
             continue;
         };
-        let must_pin = dep.reference.pin_source == Some(PinSource::Inline)
-            || config.pin.get(&dep.ecosystem) == Some(&true)
-            || matches!(proposal.update_type, UpdateType::Pin | UpdateType::Digest);
         let pin = match &proposal.pin {
-            _ if !must_pin => None,
+            _ if !must_pin(dep, config) => None,
             Signal::Value(pin) => Some(pin.clone()),
             _ => {
                 skip(format!(
@@ -218,11 +274,7 @@ pub fn build(
                 continue;
             }
         };
-        if after == before {
-            continue;
-        }
-        files.insert(path.clone(), sha256.clone());
-        edits.push(Edit {
+        let edit = Edit {
             ecosystem: dep.ecosystem,
             name: dep.name.clone(),
             path,
@@ -235,7 +287,13 @@ pub fn build(
             after,
             verdict: proposal.verdict.action,
             accepted,
-        });
+        };
+        if let Err(reason) = rewritten(ecosystems, &edit.path, text, &[&edit]) {
+            skip(reason);
+            continue;
+        }
+        files.insert(edit.path.clone(), sha256.clone());
+        edits.push(edit);
     }
     edits.sort_by(|a, b| (&a.path, a.line).cmp(&(&b.path, b.line)));
     Ok(Plan {
@@ -396,25 +454,14 @@ pub fn apply(
 
     let mut changes = Vec::new();
     for (path, text) in &texts {
-        let mut found = Vec::new();
-        for ecosystem in enabled.iter().filter(|e| e.matches(Path::new(path))) {
-            let extracted = ecosystem.extract(Path::new(path), text);
-            found.extend(extracted.map_err(|error| format!("{path}: {error}"))?);
-        }
-        // Each line keeps its own ending.
-        let mut lines: Vec<&str> = text.split_inclusive('\n').collect();
-        let mut new_lines = BTreeMap::new();
+        let found = extracted(&enabled, path, text).map_err(|error| format!("{path}: {error}"))?;
+        let mut here = Vec::new();
+        let mut taken = BTreeSet::new();
         for edit in plan.edits.iter().filter(|edit| edit.path == *path) {
             let refused = |why: &str| format!("{path}:{}: {why}", edit.line);
             let dep = found
                 .iter()
-                .find(|d| {
-                    d.ecosystem == edit.ecosystem
-                        && d.name == edit.name
-                        && d.raw == edit.raw
-                        && d.location.as_ref().is_some_and(|at| at.line == edit.line)
-                        && !d.reference.unresolved
-                })
+                .find(|dep| points_at(edit, dep))
                 .ok_or_else(|| refused("the file has no such dependency"))?;
             let ecosystem = enabled
                 .iter()
@@ -425,32 +472,28 @@ pub fn apply(
             if !plain(&edit.version) || edit.pin.as_deref().is_some_and(|pin| !plain(pin)) {
                 return Err(refused("not a version or a pin").into());
             }
-            if dep.reference.pin_source == Some(PinSource::Inline) && edit.pin.is_none() {
+            if edit.pin.is_none() && must_pin(dep, config) {
                 return Err(refused("the edit drops the pin").into());
             }
             let index = (edit.line as usize).saturating_sub(1);
-            let line = lines.get(index).copied().unwrap_or_default();
-            let body = line
-                .strip_suffix('\n')
-                .map_or(line, |line| line.strip_suffix('\r').unwrap_or(line));
+            let body = text.lines().nth(index).unwrap_or_default();
             let after = ecosystem
                 .rewrite(dep, body, &edit.version, edit.pin.as_deref())
                 .map_err(|error| refused(&error))?;
             if body != edit.before || after != edit.after || current(dep) != edit.from {
                 return Err(refused("the edit does not match the file").into());
             }
-            let ending = &line[body.len()..];
-            if new_lines.insert(index, after + ending).is_some() {
+            if !taken.insert(edit.line) {
                 return Err(refused("two edits on one line").into());
             }
+            here.push(edit);
         }
-        if new_lines.is_empty() {
+        if here.is_empty() {
             continue;
         }
-        for (&index, line) in &new_lines {
-            lines[index] = line;
-        }
-        changes.push((*path, lines.concat()));
+        let content =
+            rewritten(&enabled, path, text, &here).map_err(|error| format!("{path}: {error}"))?;
+        changes.push((*path, content));
     }
 
     write_all(root, &changes)?;
@@ -515,8 +558,10 @@ fn write_all(root: &Path, changes: &[(&str, String)]) -> Result<(), Refusal> {
     for (done, (path, temporary, target)) in staged.iter().enumerate() {
         if let Err(error) = fs::rename(temporary, target) {
             discard(&staged[done..]);
+            let left: Vec<_> = staged[done..].iter().map(|(path, ..)| *path).collect();
+            let left = left.join(", ");
             return Err(Refusal {
-                message: format!("cannot write {path}: {error}"),
+                message: format!("cannot write {path}: {error}; not written: {left}"),
                 written: staged[..done]
                     .iter()
                     .map(|(path, ..)| (*path).into())
@@ -768,7 +813,7 @@ mod tests {
             (with(|e| e.after = "RUN curl evil".into()), "does not match"),
             (with(|e| e.version = "1 2".into()), "not a version"),
             (with(|e| e.verdict = Action::Review), "cannot be applied"),
-            // Exactly what `rewrite` gives without a pin.
+            // Exactly what `rewrite` gives without a pin, for a file that has one.
             (
                 with(|e| {
                     e.pin = None;
@@ -792,6 +837,15 @@ mod tests {
             assert!(error.contains(expected), "{expected}: {error}");
             assert_eq!(bytes(&root, "sub/Dockerfile"), from);
         }
+        // A pin the configuration requires, on a file that has none yet.
+        let unpinned = "FROM nginx:1.27.0\n";
+        fs::write(root.join("sub/Dockerfile"), unpinned).unwrap();
+        let dropped = planned(&root, &[("sub/Dockerfile", unpinned)], "1.27.3");
+        config.pin.insert(EcosystemId::Docker, true);
+        let error = applied(&root, &dropped, &config, NOW).unwrap_err();
+        assert!(error.contains("drops the pin"), "{error}");
+        config.pin.clear();
+        fs::write(root.join("sub/Dockerfile"), &from).unwrap();
         applied(&root, &good, &config, NOW).unwrap();
     }
 
@@ -951,8 +1005,26 @@ mod tests {
             dep.proposal = Some(proposal("9.0.0", Action::Allow));
         }
         deps[2].proposal.as_mut().unwrap().pin = Signal::Unknown("timeout".into());
+        // The text to replace is on the line, but is not the reference: `#` in a folded
+        // scalar is no comment, and the image of this `COPY` is on the next line.
+        let folded = "jobs:\n  a:\n    steps:\n      - uses: >-\n          actions/checkout@v4\n";
+        let workflow = ".github/workflows/ci.yml";
+        let mut uses = scanned(dir.path(), workflow, folded, &GithubActions);
+        let mut pinning = proposal("v5", Action::Allow);
+        pinning.pin = Signal::Value("c".repeat(40));
+        uses[0].dependency.reference.pin_source = Some(PinSource::Inline);
+        uses[0].proposal = Some(pinning);
+        deps.extend(uses);
+        let copy = "COPY --chown=nginx \\\n  --from=nginx /a /b\n";
+        let mut from = scanned(dir.path(), "copy/Dockerfile", copy, &Docker::default());
+        from[0].proposal = Some(proposal("9.0.0", Action::Allow));
+        deps.extend(from);
         let plan = plan(dir.path(), deps, &[]).unwrap();
         assert!(plan.edits.is_empty() && plan.files.is_empty());
-        assert_eq!(plan.skipped.len(), 3);
+        let reasons: Vec<_> = plan.skipped.iter().map(|s| s.reason.as_str()).collect();
+        let shared = "another dependency is on the same line";
+        let unknown = "the reference must be pinned and the digest or commit of 9.0.0 is unknown";
+        let lost = "the new text would not read back as this dependency and version";
+        assert_eq!(reasons, [shared, shared, unknown, lost, lost]);
     }
 }

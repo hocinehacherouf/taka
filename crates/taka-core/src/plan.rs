@@ -116,15 +116,19 @@ pub fn build(
                 reason,
             })
         };
-        let Some((proposal, accepted)) = chosen(one, accept) else {
-            if let Some(held) = &one.held_back {
-                let action = held.verdict.action;
-                let mut reason = format!("verdict is {}", action.name());
-                if action == Action::Review {
-                    reason += &format!("; pass --accept {} to include it", dep.name);
-                }
-                skip(reason);
+        let chosen = chosen(one, accept);
+        // What is held back is left out even when an older version becomes an edit.
+        if let Some(held) = &one.held_back
+            && !matches!(chosen, Some((_, true)))
+        {
+            let action = held.verdict.action;
+            let mut reason = format!("verdict is {}", action.name());
+            if action == Action::Review {
+                reason += &format!("; pass --accept {} to include it", dep.name);
             }
+            skip(reason);
+        }
+        let Some((proposal, accepted)) = chosen else {
             continue;
         };
         let location = match &dep.location {
@@ -364,6 +368,13 @@ mod tests {
         assert_eq!(taken.edits[0].version, "2.0.0");
 
         assert!(plan(dir.path(), deps.clone(), &["nignx"]).is_err());
+
+        // An allow edit does not hide what is held back.
+        deps[0].proposal = Some(proposal("1.27.3", Action::Allow));
+        let both = plan(dir.path(), deps.clone(), &[]).unwrap();
+        assert_eq!(both.edits[0].version, "1.27.3");
+        assert!(both.skipped[0].reason.contains("--accept"));
+        deps[0].proposal = None;
 
         deps[0].held_back = Some(proposal("2.0.0", Action::Wait));
         let waiting = plan(dir.path(), deps, &[&name]).unwrap();

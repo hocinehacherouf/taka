@@ -153,7 +153,10 @@ fn rewritten(
         let Some(edit) = edits.iter().find(|edit| points_at(edit, old)) else {
             return old == new;
         };
-        new.ecosystem == old.ecosystem
+        // An edit that leaves its own reference as it was has changed some other text.
+        let (was, is) = (&old.reference, &new.reference);
+        (&was.version, &was.pin) != (&is.version, &is.pin)
+            && new.ecosystem == old.ecosystem
             && new.name == old.name
             && new.location == old.location
             && !new.reference.unresolved
@@ -845,6 +848,19 @@ mod tests {
         let error = applied(&root, &dropped, &config, NOW).unwrap_err();
         assert!(error.contains("drops the pin"), "{error}");
         config.pin.clear();
+        // An untagged image already reads as `latest`: only the other text would change.
+        let copy = "COPY --chown=nginx \\\n  --from=nginx /a /b\n";
+        fs::write(root.join("sub/Dockerfile"), copy).unwrap();
+        let mut elsewhere = good.clone();
+        elsewhere.files[0].sha256 = read_source(&root.join("sub/Dockerfile")).unwrap().1;
+        let edit = &mut elsewhere.edits[0];
+        (edit.raw, edit.from, edit.version) = ("nginx".into(), "latest".into(), "latest".into());
+        edit.pin = None;
+        edit.before = "COPY --chown=nginx \\".into();
+        edit.after = "COPY --chown=nginx:latest \\".into();
+        let error = applied(&root, &elsewhere, &config, NOW).unwrap_err();
+        assert!(error.contains("read back"), "{error}");
+        assert_eq!(bytes(&root, "sub/Dockerfile"), copy);
         fs::write(root.join("sub/Dockerfile"), &from).unwrap();
         applied(&root, &good, &config, NOW).unwrap();
     }

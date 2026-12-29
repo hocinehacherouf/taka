@@ -88,7 +88,8 @@ jobs:
       - name: Package
         run: |
           name="taka-$TARGET"
-          tar -czf "$name.tar.gz" LICENSE README.md -C "target/$TARGET/release" taka
+          # COPYFILE_DISABLE: no "._*" entries from the macOS tar.
+          COPYFILE_DISABLE=1 tar -czf "$name.tar.gz" LICENSE README.md -C "target/$TARGET/release" taka
           shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"
       - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
@@ -177,6 +178,7 @@ jobs:
           persist-credentials: false
       - name: Check that the script refuses a bad hash
         run: |
+          set -o pipefail
           fake="$(mktemp -d)"
           hash="$(printf '%064d' 0)"
           reset() {

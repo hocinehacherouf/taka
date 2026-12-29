@@ -112,11 +112,11 @@ taka apply plan.json [PATH]
 ```
 
 Run both from the repository root: paths in a plan are relative to the scanned directory,
-and `.github/workflows/actions.lock` is looked up under it only.
+and `.github/workflows/actions.lock` is looked up under the scanned directory and above it.
 
 The plan is the `plan` field of the JSON report: `files` (with their SHA-256), `edits`
 (the line `before` and `after`) and `skipped`. Read it like a diff: whoever can edit it
-can point an edit at another version.
+can point an edit at another version. `--out` does not write through a symbolic link.
 
 Only `allow` updates become edits. `--accept <NAME>`, repeatable, also takes the newest
 candidate of that dependency when its verdict is `review`; the name is the one the report
@@ -132,9 +132,10 @@ The reasons include:
 - `actions.lock` exists: no action of the repository is updated, also in workflows the
   lock does not list. Update by hand, then run `gh actions-lock --relock`. Container
   images are still updated;
-- the dependency comes from `actions.lock` only (transitive);
 - the reference must be pinned and the new digest or commit is unknown;
 - the reference cannot be found exactly once on its line;
+- the new line would not read back as this dependency and version (the text on the line
+  is not the reference);
 - two dependencies share the line: neither is edited;
 - an action to pin whose version does not start with `v`: taka only reads `# v…`
   comments, so the next scan would lose the version.
@@ -153,12 +154,13 @@ It also refuses:
 - a path that is not relative to `PATH`, goes through a symbolic link, is under `.git`,
   is ignored by `ignore.paths`, or is not a file an enabled ecosystem reads;
 - an edit whose verdict is not `allow`, or `review` with `accepted`;
-- an edit that does not match its file, is not a plain version and pin, or would drop a
-  pin written in the file;
+- an edit that does not match its file, is not a plain version and pin, would drop a
+  pin written in the file or required by `pin`, or gives a file that does not read back
+  as the plan says;
 - an edit of an action while `actions.lock` exists.
 
-`apply` reads the configuration only to know which ecosystems are enabled and which paths
-are ignored. It does not look at git: nothing is committed.
+`apply` reads the configuration only to know which ecosystems are enabled, which must be
+pinned and which paths are ignored. It does not look at git: nothing is committed.
 
 Each file is replaced by a rename. If a rename fails after another succeeded, the report
 says which files were written: the directory is then partly updated.

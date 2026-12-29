@@ -1,8 +1,10 @@
-//! The edits a `plan` report asks for.
+//! The edits a `plan` report asks for, and writing them.
 
 use std::collections::btree_map::{BTreeMap, Entry};
-use std::io::ErrorKind;
-use std::path::Path;
+use std::ffi::OsStr;
+use std::fs::{self, OpenOptions};
+use std::io::{self, ErrorKind, Write};
+use std::path::{Component, Path, PathBuf};
 
 use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
@@ -10,14 +12,16 @@ use sha2::{Digest, Sha256};
 
 use crate::actions::LOCK_PATH;
 use crate::config::Config;
+use crate::discovery::ignore_set;
 use crate::ecosystem::Ecosystem;
 use crate::model::{EcosystemId, PinSource, Signal};
-use crate::parse::read_text;
+use crate::parse::{made_of, read_text, read_text_up_to};
 use crate::policy::Action;
-use crate::report::{DependencyReport, Proposal, Report};
+use crate::report::{DependencyReport, Proposal, Report, ReportError, SCHEMA_VERSION};
 use crate::version::UpdateType;
 
 pub const PLAN_TTL_HOURS: i64 = 24;
+pub const MAX_PLAN_BYTES: u64 = 32 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Plan {
@@ -61,10 +65,22 @@ pub struct Skipped {
     pub reason: String,
 }
 
+/// The report of `apply`.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Applied {
+    pub schema_version: u32,
+    /// "apply".
+    pub command: String,
+    pub generated_at: Timestamp,
+    pub applied: Vec<Edit>,
+    pub skipped: Vec<Skipped>,
+    pub errors: Vec<ReportError>,
+}
+
 /// The text of a file and its SHA-256, or why it could not be read.
 type Source = Result<(String, String), String>;
 
-fn read(path: &Path) -> Source {
+fn read_source(path: &Path) -> Source {
     let text = read_text(path).map_err(|error| format!("cannot read the file: {error}"))?;
     let hash = Sha256::digest(text.as_bytes());
     let sha256 = hash.iter().map(|byte| format!("{byte:02x}")).collect();
@@ -74,6 +90,12 @@ fn read(path: &Path) -> Source {
 fn slashed(path: &Path) -> Option<String> {
     let parts: Option<Vec<_>> = path.iter().map(|part| part.to_str()).collect();
     parts.map(|parts| parts.join("/"))
+}
+
+/// A lock that cannot be looked at counts as present.
+fn locked(root: &Path) -> bool {
+    let lock = root.join(LOCK_PATH).symlink_metadata();
+    !matches!(lock, Err(error) if error.kind() == ErrorKind::NotFound)
 }
 
 /// The plan of a finished `plan` report. `Err` when a name in `accept` matches no dependency.
@@ -93,9 +115,7 @@ pub fn build(
     if let Some(name) = accept.iter().find(|name| !known(name)) {
         return Err(format!("--accept {name}: no dependency has this name"));
     }
-    // A lock that cannot be looked at counts as present.
-    let lock = root.join(LOCK_PATH).symlink_metadata();
-    let locked = !matches!(lock, Err(error) if error.kind() == ErrorKind::NotFound);
+    let locked = locked(root);
 
     let mut sources = BTreeMap::new();
     let mut files = BTreeMap::new();
@@ -157,7 +177,7 @@ pub fn build(
         };
         let source = match sources.entry(path.clone()) {
             Entry::Occupied(entry) => entry.into_mut(),
-            Entry::Vacant(entry) => entry.insert(read(&root.join(&location.path))),
+            Entry::Vacant(entry) => entry.insert(read_source(&root.join(&location.path))),
         };
         let (text, sha256) = match source {
             Ok(source) => source,
@@ -237,6 +257,253 @@ fn chosen<'a>(one: &'a DependencyReport, accept: &[String]) -> Option<(&'a Propo
     }
 }
 
+/// Reads a plan file: at most MAX_PLAN_BYTES, schema_version 1, command "plan", a `plan` field.
+pub fn read(path: &Path) -> Result<Plan, String> {
+    #[derive(Deserialize)]
+    struct PlanFile {
+        schema_version: u32,
+        command: String,
+        plan: Option<Plan>,
+    }
+    let refused = |why: String| format!("cannot read the plan {}: {why}", path.display());
+    let text = read_text_up_to(path, MAX_PLAN_BYTES).map_err(|error| refused(error.to_string()))?;
+    let file: PlanFile = serde_json::from_str(&text).map_err(|error| refused(error.to_string()))?;
+    if file.schema_version != SCHEMA_VERSION {
+        return Err(refused(format!(
+            "schema_version {} is not {SCHEMA_VERSION}",
+            file.schema_version
+        )));
+    }
+    match file.plan {
+        Some(plan) if file.command == "plan" => Ok(plan),
+        _ => Err(refused("not the report of `taka plan`".into())),
+    }
+}
+
+/// Writes the edits of `plan` under `root`, or nothing. `Err` names the first check that failed.
+/// The plan is not trusted.
+pub fn apply(
+    root: &Path,
+    plan: &Plan,
+    config: &Config,
+    ecosystems: &[&dyn Ecosystem],
+    now: Timestamp,
+) -> Result<Vec<Edit>, String> {
+    if now > plan.expires_at {
+        return Err(format!(
+            "the plan expired on {}; run taka plan again",
+            plan.expires_at
+        ));
+    }
+    let enabled: Vec<&dyn Ecosystem> = ecosystems
+        .iter()
+        .copied()
+        .filter(|e| config.is_enabled(e.id()))
+        .collect();
+    let mut errors = Vec::new();
+    let ignored = ignore_set(&config.ignore_paths, &mut errors);
+    if let Some(error) = errors.first() {
+        return Err(format!("{}: {}", error.path.display(), error.message));
+    }
+    let paths = plan.files.iter().map(|file| &file.path);
+    for path in paths.chain(plan.edits.iter().map(|edit| &edit.path)) {
+        check_path(root, path)?;
+        // As `discover`: what it leaves out is not a file taka reads.
+        let relative = Path::new(path);
+        if relative.iter().any(|part| part == ".git")
+            || ignored.is_match(relative)
+            || !enabled.iter().any(|e| e.matches(relative))
+        {
+            return Err(format!("{path}: not a file taka reads"));
+        }
+    }
+    let listed = |edit: &&Edit| plan.files.iter().any(|file| file.path == edit.path);
+    if let Some(edit) = plan.edits.iter().find(|edit| !listed(edit)) {
+        return Err(format!("{}: edited but not listed in `files`", edit.path));
+    }
+    if locked(root) {
+        let action = |edit: &&Edit| edit.ecosystem == EcosystemId::GithubActions;
+        if let Some(edit) = plan.edits.iter().find(action) {
+            return Err(format!(
+                "{}: {} cannot be edited while {LOCK_PATH} exists",
+                edit.path, edit.name
+            ));
+        }
+    }
+
+    let mut texts = BTreeMap::new();
+    for file in &plan.files {
+        let path = &file.path;
+        let (text, sha256) =
+            read_source(&root.join(path)).map_err(|error| format!("{path}: {error}"))?;
+        if sha256 != file.sha256 {
+            return Err(format!(
+                "{path} changed since the plan was made; run taka plan again"
+            ));
+        }
+        texts.insert(path.as_str(), text);
+    }
+
+    let mut changes = Vec::new();
+    for (path, text) in &texts {
+        let mut found = Vec::new();
+        for ecosystem in enabled.iter().filter(|e| e.matches(Path::new(path))) {
+            let extracted = ecosystem.extract(Path::new(path), text);
+            found.extend(extracted.map_err(|error| format!("{path}: {error}"))?);
+        }
+        // Each line keeps its own ending.
+        let mut lines: Vec<&str> = text.split_inclusive('\n').collect();
+        let mut new_lines = BTreeMap::new();
+        for edit in plan.edits.iter().filter(|edit| edit.path == *path) {
+            let refused = |why: &str| format!("{path}:{}: {why}", edit.line);
+            let dep = found
+                .iter()
+                .find(|d| {
+                    d.ecosystem == edit.ecosystem
+                        && d.name == edit.name
+                        && d.raw == edit.raw
+                        && d.location.as_ref().is_some_and(|at| at.line == edit.line)
+                        && !d.reference.unresolved
+                })
+                .ok_or_else(|| refused("the file has no such dependency"))?;
+            let ecosystem = enabled
+                .iter()
+                .find(|e| e.id() == edit.ecosystem)
+                .ok_or_else(|| refused("its ecosystem is not enabled"))?;
+            // What any tag, digest or commit is made of; `rewrite` has the exact rules.
+            let plain = |value: &str| made_of(value, "._:+-/");
+            if !plain(&edit.version) || edit.pin.as_deref().is_some_and(|pin| !plain(pin)) {
+                return Err(refused("not a version or a pin"));
+            }
+            if dep.reference.pin_source == Some(PinSource::Inline) && edit.pin.is_none() {
+                return Err(refused("the edit drops the pin"));
+            }
+            let index = (edit.line as usize).saturating_sub(1);
+            let line = lines.get(index).copied().unwrap_or_default();
+            let body = line
+                .strip_suffix('\n')
+                .map_or(line, |line| line.strip_suffix('\r').unwrap_or(line));
+            let after = ecosystem
+                .rewrite(dep, body, &edit.version, edit.pin.as_deref())
+                .map_err(|error| refused(&error))?;
+            if body != edit.before || after != edit.after {
+                return Err(refused("the edit does not match the file"));
+            }
+            let ending = &line[body.len()..];
+            if new_lines.insert(index, after + ending).is_some() {
+                return Err(refused("two edits on one line"));
+            }
+        }
+        if new_lines.is_empty() {
+            continue;
+        }
+        for (&index, line) in &new_lines {
+            lines[index] = line;
+        }
+        changes.push((*path, lines.concat()));
+    }
+
+    write_all(root, &changes)?;
+    Ok(plan.edits.clone())
+}
+
+/// Relative, written one way only, spelt as on disk and through no symbolic link.
+fn check_path(root: &Path, path: &str) -> Result<(), String> {
+    let relative = Path::new(path);
+    let normal = relative
+        .components()
+        .all(|part| matches!(part, Component::Normal(_)));
+    if path.is_empty() || !normal || slashed(relative).as_deref() != Some(path) {
+        return Err(format!("{path}: not a path under the root"));
+    }
+    let mut at = root.to_path_buf();
+    for part in relative.iter() {
+        // A file system that ignores case would take another spelling, past the checks on names.
+        if !holds(&at, part).map_err(|error| format!("{path}: {error}"))? {
+            return Err(format!("{path}: no such file"));
+        }
+        at.push(part);
+        let meta = at
+            .symlink_metadata()
+            .map_err(|error| format!("{path}: {error}"))?;
+        if meta.is_symlink() {
+            return Err(format!("{path}: symbolic links are not followed"));
+        }
+    }
+    Ok(())
+}
+
+fn holds(directory: &Path, name: &OsStr) -> io::Result<bool> {
+    // An empty root means the current directory.
+    let directory = if directory.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        directory
+    };
+    for entry in fs::read_dir(directory)? {
+        if entry?.file_name() == name {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Every new content goes to a temporary file first, so that the likely failures (permissions,
+/// full disk) happen while nothing has changed. Then each one is renamed over its original.
+fn write_all(root: &Path, changes: &[(&str, String)]) -> Result<(), String> {
+    let mut staged = Vec::new();
+    for (number, (path, content)) in changes.iter().enumerate() {
+        let target = root.join(path);
+        let name = format!(".taka-{}-{number}.tmp", std::process::id());
+        let temporary = target.with_file_name(name);
+        if let Err(error) = stage(&target, &temporary, content) {
+            discard(&staged);
+            return Err(format!("cannot write {path}: {error}; nothing was written"));
+        }
+        staged.push((*path, temporary, target));
+    }
+    for (done, (path, temporary, target)) in staged.iter().enumerate() {
+        if let Err(error) = fs::rename(temporary, target) {
+            discard(&staged[done..]);
+            let names = |part: &[(&str, PathBuf, PathBuf)]| {
+                let names: Vec<_> = part.iter().map(|(path, ..)| *path).collect();
+                names.join(", ")
+            };
+            return Err(format!(
+                "cannot write {path}: {error}; written: [{}]; not written: [{}]",
+                names(&staged[..done]),
+                names(&staged[done..])
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// A new file with the permissions of `target`. Nothing is left behind on failure.
+fn stage(target: &Path, temporary: &Path, content: &str) -> io::Result<()> {
+    let permissions = target.metadata()?.permissions();
+    // `create_new` follows no link and overwrites nothing.
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(temporary)?;
+    let written = file
+        .write_all(content.as_bytes())
+        .and_then(|()| file.set_permissions(permissions))
+        .and_then(|()| file.sync_all());
+    if written.is_err() {
+        let _ = fs::remove_file(temporary);
+    }
+    written
+}
+
+/// Removes what was staged and not renamed; the error being reported matters more.
+fn discard(staged: &[(&str, PathBuf, PathBuf)]) {
+    for (_, temporary, _) in staged {
+        let _ = fs::remove_file(temporary);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
@@ -296,6 +563,222 @@ mod tests {
             .collect()
     }
 
+    fn config() -> Config {
+        Config {
+            enabled: BTreeMap::new(),
+            pin: BTreeMap::new(),
+            ignore_paths: Vec::new(),
+            github_api_url: String::new(),
+            rules: Vec::new(),
+            sources: Vec::new(),
+        }
+    }
+
+    fn applied(root: &Path, plan: &Plan, config: &Config, now: &str) -> Result<Vec<Edit>, String> {
+        let docker = Docker::default();
+        let now = now.parse().unwrap();
+        let ecosystems: [&dyn Ecosystem; 2] = [&docker, &GithubActions];
+        apply(root, plan, config, &ecosystems, now)
+    }
+
+    const NOW: &str = "2026-12-29T10:00:00Z";
+
+    /// A plan that moves every dependency of every file to `version`.
+    fn planned(root: &Path, files: &[(&str, &str)], version: &str) -> Plan {
+        let mut deps = Vec::new();
+        for &(path, content) in files {
+            let docker = Docker::default();
+            let ecosystem: &dyn Ecosystem = if path.ends_with(".yml") {
+                &GithubActions
+            } else {
+                &docker
+            };
+            deps.extend(scanned(root, path, content, ecosystem));
+        }
+        for dep in &mut deps {
+            dep.proposal = Some(proposal(version, Action::Allow));
+        }
+        plan(root, deps, &[]).unwrap()
+    }
+
+    fn bytes(root: &Path, path: &str) -> String {
+        fs::read_to_string(root.join(path)).unwrap()
+    }
+
+    #[test]
+    fn apply_writes_exactly_the_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let workflow = ".github/workflows/ci.yml";
+        let plan = planned(
+            dir.path(),
+            &[
+                (
+                    "Dockerfile",
+                    "# a\r\nFROM nginx:1.27.0 AS b\r\nRUN true\r\n",
+                ),
+                (
+                    workflow,
+                    "jobs:\n  a:\n    steps:\n      - uses: actions/checkout@v4",
+                ),
+            ],
+            "5.0.0",
+        );
+        let edits = applied(dir.path(), &plan, &config(), NOW).unwrap();
+        assert_eq!(edits, plan.edits);
+        assert_eq!(
+            bytes(dir.path(), "Dockerfile"),
+            "# a\r\nFROM nginx:5.0.0 AS b\r\nRUN true\r\n"
+        );
+        assert_eq!(
+            bytes(dir.path(), workflow),
+            "jobs:\n  a:\n    steps:\n      - uses: actions/checkout@5.0.0"
+        );
+        // No temporary file is left behind.
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+        let again = applied(dir.path(), &plan, &config(), NOW).unwrap_err();
+        assert!(again.contains("changed since the plan"), "{again}");
+    }
+
+    #[test]
+    fn one_bad_file_leaves_every_file_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let from = "FROM nginx:1.27.0\n";
+        let plan = planned(
+            dir.path(),
+            &[("Dockerfile", from), ("z/Dockerfile", from)],
+            "1.27.3",
+        );
+        // A file that cannot be written; root ignores permissions.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |mode| {
+                let permissions = fs::Permissions::from_mode(mode);
+                fs::set_permissions(dir.path().join("z"), permissions).unwrap();
+            };
+            mode(0o555);
+            if fs::write(dir.path().join("z/probe"), "").is_err() {
+                let error = applied(dir.path(), &plan, &config(), NOW).unwrap_err();
+                assert!(error.contains("nothing was written"), "{error}");
+                assert_eq!(bytes(dir.path(), "Dockerfile"), from);
+                assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+            }
+            mode(0o755);
+        }
+        fs::write(dir.path().join("z/Dockerfile"), "FROM nginx:1.27.1\n").unwrap();
+        let error = applied(dir.path(), &plan, &config(), NOW).unwrap_err();
+        assert!(error.contains("z/Dockerfile changed"), "{error}");
+        assert_eq!(bytes(dir.path(), "Dockerfile"), from);
+    }
+
+    #[test]
+    fn forged_plans_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        let from = format!("FROM nginx:1.27.0@sha256:{}\n", "a".repeat(64));
+        // The same bytes everywhere: only the path differs from a good plan.
+        for path in [
+            "../x/Dockerfile",
+            "README.md",
+            ".git/Dockerfile",
+            "vendor/Dockerfile",
+        ] {
+            fs::create_dir_all(root.join(path).parent().unwrap()).unwrap();
+            fs::write(root.join(path), &from).unwrap();
+        }
+        let mut deps = scanned(&root, "sub/Dockerfile", &from, &Docker::default());
+        let mut held = proposal("1.27.3", Action::Allow);
+        held.pin = Signal::Value(format!("sha256:{}", "b".repeat(64)));
+        deps[0].proposal = Some(held);
+        let good = plan(&root, deps, &[]).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("sub", root.join("link")).unwrap();
+        let mut config = config();
+        config.ignore_paths = vec!["vendor/**".into()];
+
+        let moved = |path: &str| {
+            let mut plan = good.clone();
+            plan.files[0].path = path.into();
+            plan.edits[0].path = path.into();
+            plan
+        };
+        let with = |change: fn(&mut Edit)| {
+            let mut plan = good.clone();
+            change(&mut plan.edits[0]);
+            plan
+        };
+        let mut unlisted = good.clone();
+        unlisted.files.clear();
+        let mut twice = good.clone();
+        twice.edits.push(good.edits[0].clone());
+        let absolute = root.join("sub/Dockerfile").display().to_string();
+        let cases = [
+            (with(|e| e.after = "RUN curl evil".into()), "does not match"),
+            (with(|e| e.version = "1 2".into()), "not a version"),
+            // Exactly what `rewrite` gives without a pin.
+            (
+                with(|e| {
+                    e.pin = None;
+                    e.after = "FROM nginx:1.27.3".into();
+                }),
+                "drops the pin",
+            ),
+            (moved("../x/Dockerfile"), "not a path under the root"),
+            (moved(&absolute), "not a path under the root"),
+            (moved(".git/Dockerfile"), "not a file taka reads"),
+            (moved("vendor/Dockerfile"), "not a file taka reads"),
+            (moved("README.md"), "not a file taka reads"),
+            (moved("SUB/Dockerfile"), "no such file"),
+            #[cfg(unix)]
+            (moved("link/Dockerfile"), "symbolic link"),
+            (unlisted, "not listed"),
+            (twice, "two edits"),
+        ];
+        for (plan, expected) in cases {
+            let error = applied(&root, &plan, &config, NOW).unwrap_err();
+            assert!(error.contains(expected), "{expected}: {error}");
+            assert_eq!(bytes(&root, "sub/Dockerfile"), from);
+        }
+        applied(&root, &good, &config, NOW).unwrap();
+    }
+
+    #[test]
+    fn expired_or_locked_plan_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let workflow = "jobs:\n  a:\n    steps:\n      - uses: actions/checkout@v4\n";
+        let path = ".github/workflows/ci.yml";
+        let plan = planned(dir.path(), &[(path, workflow)], "v5");
+        let late = applied(dir.path(), &plan, &config(), "2026-12-30T09:00:01Z").unwrap_err();
+        assert!(late.contains("expired"), "{late}");
+        // The lock appeared after the plan was made.
+        fs::write(dir.path().join(LOCK_PATH), "").unwrap();
+        let locked = applied(dir.path(), &plan, &config(), NOW).unwrap_err();
+        assert!(locked.contains("actions.lock"), "{locked}");
+        assert_eq!(bytes(dir.path(), path), workflow);
+    }
+
+    #[test]
+    fn read_takes_only_a_plan_report() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("plan.json");
+        let report = |version: u32, command: &str| {
+            format!(
+                r#"{{"schema_version":{version},"command":"{command}","summary":{{}},
+                "plan":{{"expires_at":"2026-12-30T09:00:00Z","files":[],"edits":[],"skipped":[]}}}}"#
+            )
+        };
+        fs::write(&file, report(1, "plan")).unwrap();
+        assert!(super::read(&file).unwrap().edits.is_empty());
+        for bad in [
+            report(2, "plan"),
+            report(1, "scan"),
+            r#"{"schema_version":1,"command":"plan"}"#.into(),
+        ] {
+            fs::write(&file, &bad).unwrap();
+            assert!(super::read(&file).is_err(), "{bad}");
+        }
+    }
+
     fn plan(
         root: &Path,
         dependencies: Vec<DependencyReport>,
@@ -310,14 +793,7 @@ mod tests {
             errors: Vec::new(),
             plan: None,
         };
-        let config = Config {
-            enabled: BTreeMap::new(),
-            pin: BTreeMap::new(),
-            ignore_paths: Vec::new(),
-            github_api_url: String::new(),
-            rules: Vec::new(),
-            sources: Vec::new(),
-        };
+        let config = config();
         let accept: Vec<String> = accept.iter().map(|&a| a.into()).collect();
         let docker = Docker::default();
         build(root, &report, &config, &[&docker, &GithubActions], &accept)

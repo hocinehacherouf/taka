@@ -102,7 +102,7 @@ pub fn discover(root: &Path, config: &Config, ecosystems: &[&dyn Ecosystem]) -> 
 }
 
 /// A pattern that does not compile is reported, never dropped in silence.
-fn ignore_set(patterns: &[String], errors: &mut Vec<FileError>) -> GlobSet {
+pub(crate) fn ignore_set(patterns: &[String], errors: &mut Vec<FileError>) -> GlobSet {
     let mut set = GlobSetBuilder::new();
     let mut report = |pattern: &str, error: globset::Error| {
         errors.push(FileError {

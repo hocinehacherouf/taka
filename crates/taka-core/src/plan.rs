@@ -1,0 +1,1046 @@
+//! The edits a `plan` report asks for, and writing them.
+
+use std::collections::BTreeSet;
+use std::collections::btree_map::{BTreeMap, Entry};
+use std::ffi::OsStr;
+use std::fs::{self, OpenOptions};
+use std::io::{self, ErrorKind, Write};
+use std::path::{Component, Path, PathBuf};
+
+use jiff::{SignedDuration, Timestamp};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::actions::LOCK_PATH;
+use crate::config::Config;
+use crate::discovery::ignore_set;
+use crate::ecosystem::Ecosystem;
+use crate::model::{Dependency, EcosystemId, PinSource, Signal};
+use crate::parse::{made_of, read_text, read_text_up_to};
+use crate::policy::Action;
+use crate::report::{DependencyReport, Proposal, Report, ReportError, SCHEMA_VERSION};
+
+pub const PLAN_TTL_HOURS: i64 = 24;
+pub const MAX_PLAN_BYTES: u64 = 32 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Plan {
+    pub expires_at: Timestamp,
+    pub files: Vec<PlannedFile>,
+    pub edits: Vec<Edit>,
+    pub skipped: Vec<Skipped>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PlannedFile {
+    /// Relative to the scanned root, with `/`.
+    pub path: String,
+    /// Of the bytes `plan` read.
+    pub sha256: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Edit {
+    pub ecosystem: EcosystemId,
+    pub name: String,
+    pub path: String,
+    pub line: u32,
+    pub raw: String,
+    /// The version in use as the file says it: a tag, a version comment or the pin.
+    pub from: String,
+    pub version: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pin: Option<String>,
+    /// The whole line, without its ending.
+    pub before: String,
+    pub after: String,
+    pub verdict: Action,
+    pub accepted: bool,
+}
+
+/// A proposal that is not an edit.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Skipped {
+    pub name: String,
+    pub path: Option<String>,
+    pub line: Option<u32>,
+    pub reason: String,
+}
+
+/// The report of `apply`.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Applied {
+    pub schema_version: u32,
+    /// "apply".
+    pub command: String,
+    pub generated_at: Timestamp,
+    pub applied: Vec<Edit>,
+    pub skipped: Vec<Skipped>,
+    pub errors: Vec<ReportError>,
+}
+
+/// The text of a file and its SHA-256, or why it could not be read.
+type Source = Result<(String, String), String>;
+
+fn read_source(path: &Path) -> Source {
+    let text = read_text(path).map_err(|error| format!("cannot read the file: {error}"))?;
+    let hash = Sha256::digest(text.as_bytes());
+    let sha256 = hash.iter().map(|byte| format!("{byte:02x}")).collect();
+    Ok((text, sha256))
+}
+
+fn slashed(path: &Path) -> Option<String> {
+    let parts: Option<Vec<_>> = path.iter().map(|part| part.to_str()).collect();
+    parts.map(|parts| parts.join("/"))
+}
+
+/// Under `root` or above it: the scanned folder may be a part of a locked repository.
+/// A lock that cannot be looked at counts as present.
+fn locked(root: &Path) -> bool {
+    let Ok(root) = root.canonicalize() else {
+        return true;
+    };
+    root.ancestors().any(|directory| {
+        let lock = directory.join(LOCK_PATH).symlink_metadata();
+        !matches!(lock, Err(error) if error.kind() == ErrorKind::NotFound)
+    })
+}
+
+fn must_pin(dep: &Dependency, config: &Config) -> bool {
+    dep.reference.pin_source == Some(PinSource::Inline)
+        || config.pin.get(&dep.ecosystem) == Some(&true)
+}
+
+/// The reference `edit` is about.
+fn points_at(edit: &Edit, dep: &Dependency) -> bool {
+    dep.ecosystem == edit.ecosystem
+        && dep.name == edit.name
+        && dep.raw == edit.raw
+        && dep.location.as_ref().is_some_and(|at| at.line == edit.line)
+        && !dep.reference.unresolved
+}
+
+fn extracted(
+    ecosystems: &[&dyn Ecosystem],
+    path: &str,
+    text: &str,
+) -> Result<Vec<Dependency>, String> {
+    let path = Path::new(path);
+    let mut found = Vec::new();
+    for ecosystem in ecosystems.iter().filter(|e| e.matches(path)) {
+        found.extend(ecosystem.extract(path, text)?);
+    }
+    Ok(found)
+}
+
+/// `text` with the edited lines, each keeping its own ending. `Err` unless it reads back as
+/// the edits say: the right text on a line is not enough to be the reference.
+fn rewritten(
+    ecosystems: &[&dyn Ecosystem],
+    path: &str,
+    text: &str,
+    edits: &[&Edit],
+) -> Result<String, String> {
+    let mut lines: Vec<String> = text.split_inclusive('\n').map(Into::into).collect();
+    for edit in edits {
+        let line = &mut lines[edit.line as usize - 1];
+        line.replace_range(..edit.before.len(), &edit.after);
+    }
+    let content = lines.concat();
+    let old = extracted(ecosystems, path, text)?;
+    let new = extracted(ecosystems, path, &content)?;
+    let as_said = |(old, new): (&Dependency, &Dependency)| {
+        let Some(edit) = edits.iter().find(|edit| points_at(edit, old)) else {
+            return old == new;
+        };
+        // An edit that leaves its own reference as it was has changed some other text.
+        let (was, is) = (&old.reference, &new.reference);
+        (&was.version, &was.pin) != (&is.version, &is.pin)
+            && new.ecosystem == old.ecosystem
+            && new.name == old.name
+            && new.location == old.location
+            && !new.reference.unresolved
+            && new.reference.version.as_ref() == Some(&edit.version)
+            && new.reference.pin == edit.pin
+    };
+    if old.len() != new.len() || !old.iter().zip(&new).all(as_said) {
+        return Err("the new text would not read back as this dependency and version".into());
+    }
+    Ok(content)
+}
+
+/// The plan of a finished `plan` report. `Err` when a name in `accept` matches no dependency.
+pub fn build(
+    root: &Path,
+    report: &Report,
+    config: &Config,
+    ecosystems: &[&dyn Ecosystem],
+    accept: &[String],
+) -> Result<Plan, String> {
+    let known = |name: &&String| {
+        report
+            .dependencies
+            .iter()
+            .any(|d| d.dependency.name == **name)
+    };
+    if let Some(name) = accept.iter().find(|name| !known(name)) {
+        return Err(format!("--accept {name}: no dependency has this name"));
+    }
+    let locked = locked(root);
+
+    let mut sources = BTreeMap::new();
+    let mut files = BTreeMap::new();
+    let mut edits = Vec::new();
+    let mut skipped = Vec::new();
+    for one in &report.dependencies {
+        let dep = &one.dependency;
+        let path = dep.location.as_ref().and_then(|at| slashed(&at.path));
+        let line = dep.location.as_ref().map(|at| at.line);
+        let mut skip = |reason: String| {
+            skipped.push(Skipped {
+                name: dep.name.clone(),
+                path: path.clone(),
+                line,
+                reason,
+            })
+        };
+        let chosen = chosen(one, accept);
+        // What is held back is left out even when an older version becomes an edit.
+        if let Some(held) = &one.held_back
+            && !matches!(chosen, Some((_, true)))
+        {
+            let action = held.verdict.action;
+            let mut reason = format!("verdict is {}", action.name());
+            if action == Action::Review {
+                reason += &format!("; pass --accept {} to include it", dep.name);
+            }
+            skip(reason);
+        }
+        let Some((proposal, accepted)) = chosen else {
+            continue;
+        };
+        let Some(location) = &dep.location else {
+            continue;
+        };
+        if dep.ecosystem == EcosystemId::GithubActions && locked {
+            skip(
+                "workflow is locked by actions.lock; run gh actions-lock --relock \
+                 after updating by hand"
+                    .into(),
+            );
+            continue;
+        }
+        let same_line = |d: &&DependencyReport| d.dependency.location == dep.location;
+        if report.dependencies.iter().filter(same_line).count() > 1 {
+            skip("another dependency is on the same line".into());
+            continue;
+        }
+        let Some(path) = path.clone() else {
+            skip("the path is not valid UTF-8".into());
+            continue;
+        };
+        let source = match sources.entry(path.clone()) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => entry.insert(read_source(&root.join(&location.path))),
+        };
+        let (text, sha256) = match source {
+            Ok(source) => source,
+            Err(error) => {
+                skip(error.clone());
+                continue;
+            }
+        };
+        let index = (location.line as usize).checked_sub(1);
+        let Some(before) = index.and_then(|index| text.lines().nth(index)) else {
+            skip("the file no longer has this line".into());
+            continue;
+        };
+        let pin = match &proposal.pin {
+            _ if !must_pin(dep, config) => None,
+            Signal::Value(pin) => Some(pin.clone()),
+            _ => {
+                skip(format!(
+                    "the reference must be pinned and the digest or commit of {} is unknown",
+                    proposal.version
+                ));
+                continue;
+            }
+        };
+        let Some(ecosystem) = ecosystems.iter().find(|e| e.id() == dep.ecosystem) else {
+            skip(format!("{} is not available", dep.ecosystem.name()));
+            continue;
+        };
+        let after = match ecosystem.rewrite(dep, before, &proposal.version, pin.as_deref()) {
+            Ok(after) => after,
+            Err(reason) => {
+                skip(reason);
+                continue;
+            }
+        };
+        let edit = Edit {
+            ecosystem: dep.ecosystem,
+            name: dep.name.clone(),
+            path,
+            line: location.line,
+            raw: dep.raw.clone(),
+            from: current(dep),
+            version: proposal.version.clone(),
+            pin,
+            before: before.into(),
+            after,
+            verdict: proposal.verdict.action,
+            accepted,
+        };
+        if let Err(reason) = rewritten(ecosystems, &edit.path, text, &[&edit]) {
+            skip(reason);
+            continue;
+        }
+        files.insert(edit.path.clone(), sha256.clone());
+        edits.push(edit);
+    }
+    edits.sort_by(|a, b| (&a.path, a.line).cmp(&(&b.path, b.line)));
+    Ok(Plan {
+        expires_at: report.generated_at + SignedDuration::from_hours(PLAN_TTL_HOURS),
+        files: files
+            .into_iter()
+            .map(|(path, sha256)| PlannedFile { path, sha256 })
+            .collect(),
+        edits,
+        skipped,
+    })
+}
+
+/// Read from the file alone, so that `apply` can check what its report shows.
+fn current(dep: &Dependency) -> String {
+    let reference = &dep.reference;
+    let version = reference.version.as_ref().or(reference.pin.as_ref());
+    version.map_or("-", String::as_str).into()
+}
+
+/// The proposal to write, and whether it is one the user accepted by name.
+fn chosen<'a>(one: &'a DependencyReport, accept: &[String]) -> Option<(&'a Proposal, bool)> {
+    let review = one.held_back.as_ref().filter(|held| {
+        held.verdict.action == Action::Review && accept.contains(&one.dependency.name)
+    });
+    match review {
+        Some(held) => Some((held, true)),
+        None => one.proposal.as_ref().map(|proposal| (proposal, false)),
+    }
+}
+
+/// Reads a plan file: at most MAX_PLAN_BYTES, schema_version 1, command "plan", a `plan` field.
+pub fn read(path: &Path) -> Result<Plan, String> {
+    #[derive(Deserialize)]
+    struct PlanFile {
+        schema_version: u32,
+        command: String,
+        plan: Option<Plan>,
+    }
+    let refused = |why: String| format!("cannot read the plan {}: {why}", path.display());
+    let text = read_text_up_to(path, MAX_PLAN_BYTES).map_err(|error| refused(error.to_string()))?;
+    let file: PlanFile = serde_json::from_str(&text).map_err(|error| refused(error.to_string()))?;
+    if file.schema_version != SCHEMA_VERSION {
+        return Err(refused(format!(
+            "schema_version {} is not {SCHEMA_VERSION}",
+            file.schema_version
+        )));
+    }
+    match file.plan {
+        Some(plan) if file.command == "plan" => Ok(plan),
+        _ => Err(refused("not the report of `taka plan`".into())),
+    }
+}
+
+/// Why `apply` did not write the whole plan.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Refusal {
+    pub message: String,
+    /// The paths already replaced; empty when nothing was written.
+    pub written: Vec<String>,
+}
+
+/// Before the first write, nothing is written.
+impl From<String> for Refusal {
+    fn from(message: String) -> Self {
+        Refusal {
+            message,
+            written: Vec::new(),
+        }
+    }
+}
+
+/// Writes the edits of `plan` under `root`, or nothing. `Err` names the first check that failed.
+/// Only a rename that fails after another leaves files written. The plan is not trusted.
+pub fn apply(
+    root: &Path,
+    plan: &Plan,
+    config: &Config,
+    ecosystems: &[&dyn Ecosystem],
+    now: Timestamp,
+) -> Result<Vec<Edit>, Refusal> {
+    if now > plan.expires_at {
+        return Err(Refusal::from(format!(
+            "the plan expired on {}; run taka plan again",
+            plan.expires_at
+        )));
+    }
+    // `expires_at` comes from the file: a later one would stretch the plan's life.
+    if plan.expires_at > now + SignedDuration::from_hours(PLAN_TTL_HOURS) {
+        return Err(Refusal::from(format!(
+            "the plan expires on {}, more than {PLAN_TTL_HOURS} hours from now; run taka plan again",
+            plan.expires_at
+        )));
+    }
+    let enabled: Vec<&dyn Ecosystem> = ecosystems
+        .iter()
+        .copied()
+        .filter(|e| config.is_enabled(e.id()))
+        .collect();
+    let mut errors = Vec::new();
+    let ignored = ignore_set(&config.ignore_paths, &mut errors);
+    if let Some(error) = errors.first() {
+        return Err(format!("{}: {}", error.path.display(), error.message).into());
+    }
+    let paths = plan.files.iter().map(|file| &file.path);
+    for path in paths.chain(plan.edits.iter().map(|edit| &edit.path)) {
+        check_path(root, path)?;
+        // As `discover`: what it leaves out is not a file taka reads.
+        let relative = Path::new(path);
+        if relative.iter().any(|part| part == ".git")
+            || ignored.is_match(relative)
+            || !enabled.iter().any(|e| e.matches(relative))
+        {
+            return Err(format!("{path}: not a file taka reads").into());
+        }
+    }
+    let listed = |edit: &&Edit| plan.files.iter().any(|file| file.path == edit.path);
+    if let Some(edit) = plan.edits.iter().find(|edit| !listed(edit)) {
+        return Err(format!("{}: edited but not listed in `files`", edit.path).into());
+    }
+    let wanted = |edit: &Edit| match edit.verdict {
+        Action::Allow => true,
+        Action::Review => edit.accepted,
+        Action::Wait | Action::Block => false,
+    };
+    if let Some(edit) = plan.edits.iter().find(|edit| !wanted(edit)) {
+        return Err(format!(
+            "{}:{}: verdict {} cannot be applied",
+            edit.path,
+            edit.line,
+            edit.verdict.name()
+        )
+        .into());
+    }
+    if locked(root) {
+        let action = |edit: &&Edit| edit.ecosystem == EcosystemId::GithubActions;
+        if let Some(edit) = plan.edits.iter().find(action) {
+            return Err(format!(
+                "{}: {} cannot be edited while {LOCK_PATH} exists",
+                edit.path, edit.name
+            )
+            .into());
+        }
+    }
+
+    let mut texts = BTreeMap::new();
+    for file in &plan.files {
+        let path = &file.path;
+        let (text, sha256) =
+            read_source(&root.join(path)).map_err(|error| format!("{path}: {error}"))?;
+        if sha256 != file.sha256 {
+            return Err(
+                format!("{path} changed since the plan was made; run taka plan again").into(),
+            );
+        }
+        texts.insert(path.as_str(), text);
+    }
+
+    let mut changes = Vec::new();
+    for (path, text) in &texts {
+        let found = extracted(&enabled, path, text).map_err(|error| format!("{path}: {error}"))?;
+        let mut here = Vec::new();
+        let mut taken = BTreeSet::new();
+        for edit in plan.edits.iter().filter(|edit| edit.path == *path) {
+            let refused = |why: &str| format!("{path}:{}: {why}", edit.line);
+            let dep = found
+                .iter()
+                .find(|dep| points_at(edit, dep))
+                .ok_or_else(|| refused("the file has no such dependency"))?;
+            let ecosystem = enabled
+                .iter()
+                .find(|e| e.id() == edit.ecosystem)
+                .ok_or_else(|| refused("its ecosystem is not enabled"))?;
+            // What any tag, digest or commit is made of; `rewrite` has the exact rules.
+            let plain = |value: &str| made_of(value, "._:+-/");
+            if !plain(&edit.version) || edit.pin.as_deref().is_some_and(|pin| !plain(pin)) {
+                return Err(refused("not a version or a pin").into());
+            }
+            if edit.pin.is_none() && must_pin(dep, config) {
+                return Err(refused("the edit drops the pin").into());
+            }
+            let index = (edit.line as usize).saturating_sub(1);
+            let body = text.lines().nth(index).unwrap_or_default();
+            let after = ecosystem
+                .rewrite(dep, body, &edit.version, edit.pin.as_deref())
+                .map_err(|error| refused(&error))?;
+            if body != edit.before || after != edit.after || current(dep) != edit.from {
+                return Err(refused("the edit does not match the file").into());
+            }
+            if !taken.insert(edit.line) {
+                return Err(refused("two edits on one line").into());
+            }
+            here.push(edit);
+        }
+        if here.is_empty() {
+            continue;
+        }
+        let content =
+            rewritten(&enabled, path, text, &here).map_err(|error| format!("{path}: {error}"))?;
+        changes.push((*path, content));
+    }
+
+    write_all(root, &changes)?;
+    Ok(plan.edits.clone())
+}
+
+/// Relative, written one way only, spelt as on disk and through no symbolic link.
+fn check_path(root: &Path, path: &str) -> Result<(), String> {
+    let relative = Path::new(path);
+    let normal = relative
+        .components()
+        .all(|part| matches!(part, Component::Normal(_)));
+    if path.is_empty() || !normal || slashed(relative).as_deref() != Some(path) {
+        return Err(format!("{path}: not a path under the root"));
+    }
+    let mut at = root.to_path_buf();
+    for part in relative.iter() {
+        // A file system that ignores case would take another spelling, past the checks on names.
+        if !holds(&at, part).map_err(|error| format!("{path}: {error}"))? {
+            return Err(format!("{path}: no such file"));
+        }
+        at.push(part);
+        let meta = at
+            .symlink_metadata()
+            .map_err(|error| format!("{path}: {error}"))?;
+        if meta.is_symlink() {
+            return Err(format!("{path}: symbolic links are not followed"));
+        }
+    }
+    Ok(())
+}
+
+fn holds(directory: &Path, name: &OsStr) -> io::Result<bool> {
+    // An empty root means the current directory.
+    let directory = if directory.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        directory
+    };
+    for entry in fs::read_dir(directory)? {
+        if entry?.file_name() == name {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Every new content goes to a temporary file first, so that the likely failures (permissions,
+/// full disk) happen while nothing has changed. Then each one is renamed over its original.
+fn write_all(root: &Path, changes: &[(&str, String)]) -> Result<(), Refusal> {
+    let mut staged = Vec::new();
+    for (number, (path, content)) in changes.iter().enumerate() {
+        let target = root.join(path);
+        let name = format!(".taka-{}-{number}.tmp", std::process::id());
+        let temporary = target.with_file_name(name);
+        if let Err(error) = stage(&target, &temporary, content) {
+            discard(&staged);
+            return Err(format!("cannot write {path}: {error}").into());
+        }
+        staged.push((*path, temporary, target));
+    }
+    for (done, (path, temporary, target)) in staged.iter().enumerate() {
+        if let Err(error) = fs::rename(temporary, target) {
+            discard(&staged[done..]);
+            let left: Vec<_> = staged[done..].iter().map(|(path, ..)| *path).collect();
+            let left = left.join(", ");
+            return Err(Refusal {
+                message: format!("cannot write {path}: {error}; not written: {left}"),
+                written: staged[..done]
+                    .iter()
+                    .map(|(path, ..)| (*path).into())
+                    .collect(),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// A new file with the permissions of `target`. Nothing is left behind on failure.
+fn stage(target: &Path, temporary: &Path, content: &str) -> io::Result<()> {
+    let permissions = target.metadata()?.permissions();
+    // `create_new` follows no link and overwrites nothing.
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(temporary)?;
+    let written = file
+        .write_all(content.as_bytes())
+        .and_then(|()| file.set_permissions(permissions))
+        .and_then(|()| file.sync_all());
+    if written.is_err() {
+        let _ = fs::remove_file(temporary);
+    }
+    written
+}
+
+/// Removes what was staged and not renamed; the error being reported matters more.
+fn discard(staged: &[(&str, PathBuf, PathBuf)]) {
+    for (_, temporary, _) in staged {
+        let _ = fs::remove_file(temporary);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::fs;
+    use std::path::Path;
+
+    use super::*;
+    use crate::actions::GithubActions;
+    use crate::docker::Docker;
+    use crate::model::Facts;
+    use crate::policy::Verdict;
+    use crate::report::{SCHEMA_VERSION, Summary};
+    use crate::version::UpdateType;
+
+    fn proposal(version: &str, action: Action) -> Proposal {
+        Proposal {
+            version: version.into(),
+            pin: Signal::NotAssessed,
+            update_type: UpdateType::Patch,
+            facts: Facts::new(),
+            verdict: Verdict {
+                action,
+                rule: "r".into(),
+                origin: "o".into(),
+            },
+            eligible_on: None,
+            fixes: Vec::new(),
+        }
+    }
+
+    /// Writes the file and reports its dependencies, none with a proposal yet.
+    fn scanned(
+        root: &Path,
+        path: &str,
+        content: &str,
+        ecosystem: &dyn Ecosystem,
+    ) -> Vec<DependencyReport> {
+        let file = root.join(path);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, content).unwrap();
+        let found = ecosystem.extract(Path::new(path), content).unwrap();
+        found
+            .into_iter()
+            .map(|dependency| DependencyReport {
+                dependency,
+                exact_version: None,
+                release_date: Signal::NotApplicable,
+                facts: Facts::new(),
+                finding: proposal("", Action::Allow).verdict,
+                adoption: None,
+                advisories: Vec::new(),
+                newest: None,
+                proposal: None,
+                held_back: None,
+                candidates_capped: false,
+            })
+            .collect()
+    }
+
+    fn config() -> Config {
+        Config {
+            enabled: BTreeMap::new(),
+            pin: BTreeMap::new(),
+            ignore_paths: Vec::new(),
+            github_api_url: String::new(),
+            rules: Vec::new(),
+            sources: Vec::new(),
+        }
+    }
+
+    /// Every refusal the tests provoke comes before the first write.
+    fn applied(root: &Path, plan: &Plan, config: &Config, now: &str) -> Result<Vec<Edit>, String> {
+        let docker = Docker::default();
+        let now = now.parse().unwrap();
+        let ecosystems: [&dyn Ecosystem; 2] = [&docker, &GithubActions];
+        apply(root, plan, config, &ecosystems, now).map_err(|refusal| {
+            assert!(refusal.written.is_empty());
+            refusal.message
+        })
+    }
+
+    const NOW: &str = "2026-12-29T10:00:00Z";
+
+    /// A plan that moves every dependency of every file to `version`.
+    fn planned(root: &Path, files: &[(&str, &str)], version: &str) -> Plan {
+        let mut deps = Vec::new();
+        for &(path, content) in files {
+            let docker = Docker::default();
+            let ecosystem: &dyn Ecosystem = if path.ends_with(".yml") {
+                &GithubActions
+            } else {
+                &docker
+            };
+            deps.extend(scanned(root, path, content, ecosystem));
+        }
+        for dep in &mut deps {
+            dep.proposal = Some(proposal(version, Action::Allow));
+        }
+        plan(root, deps, &[]).unwrap()
+    }
+
+    fn bytes(root: &Path, path: &str) -> String {
+        fs::read_to_string(root.join(path)).unwrap()
+    }
+
+    #[test]
+    fn apply_writes_exactly_the_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let workflow = ".github/workflows/ci.yml";
+        let plan = planned(
+            dir.path(),
+            &[
+                (
+                    "Dockerfile",
+                    "# a\r\nFROM nginx:1.27.0 AS b\r\nRUN true\r\n",
+                ),
+                (
+                    workflow,
+                    "jobs:\n  a:\n    steps:\n      - uses: actions/checkout@v4",
+                ),
+            ],
+            "5.0.0",
+        );
+        let edits = applied(dir.path(), &plan, &config(), NOW).unwrap();
+        assert_eq!(edits, plan.edits);
+        assert_eq!(
+            bytes(dir.path(), "Dockerfile"),
+            "# a\r\nFROM nginx:5.0.0 AS b\r\nRUN true\r\n"
+        );
+        assert_eq!(
+            bytes(dir.path(), workflow),
+            "jobs:\n  a:\n    steps:\n      - uses: actions/checkout@5.0.0"
+        );
+        // No temporary file is left behind.
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+        let again = applied(dir.path(), &plan, &config(), NOW).unwrap_err();
+        assert!(again.contains("changed since the plan"), "{again}");
+    }
+
+    #[test]
+    fn one_bad_file_leaves_every_file_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let from = "FROM nginx:1.27.0\n";
+        let plan = planned(
+            dir.path(),
+            &[("Dockerfile", from), ("z/Dockerfile", from)],
+            "1.27.3",
+        );
+        // A file that cannot be written; root ignores permissions.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |mode| {
+                let permissions = fs::Permissions::from_mode(mode);
+                fs::set_permissions(dir.path().join("z"), permissions).unwrap();
+            };
+            mode(0o555);
+            if fs::write(dir.path().join("z/probe"), "").is_err() {
+                let error = applied(dir.path(), &plan, &config(), NOW).unwrap_err();
+                assert!(error.contains("cannot write z/Dockerfile"), "{error}");
+                assert_eq!(bytes(dir.path(), "Dockerfile"), from);
+                assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+            }
+            mode(0o755);
+        }
+        fs::write(dir.path().join("z/Dockerfile"), "FROM nginx:1.27.1\n").unwrap();
+        let error = applied(dir.path(), &plan, &config(), NOW).unwrap_err();
+        assert!(error.contains("z/Dockerfile changed"), "{error}");
+        assert_eq!(bytes(dir.path(), "Dockerfile"), from);
+    }
+
+    #[test]
+    fn forged_plans_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        let from = format!("FROM nginx:1.27.0@sha256:{}\n", "a".repeat(64));
+        // The same bytes everywhere: only the path differs from a good plan.
+        for path in [
+            "../x/Dockerfile",
+            "README.md",
+            ".git/Dockerfile",
+            "vendor/Dockerfile",
+        ] {
+            fs::create_dir_all(root.join(path).parent().unwrap()).unwrap();
+            fs::write(root.join(path), &from).unwrap();
+        }
+        let mut deps = scanned(&root, "sub/Dockerfile", &from, &Docker::default());
+        let mut held = proposal("1.27.3", Action::Allow);
+        held.pin = Signal::Value(format!("sha256:{}", "b".repeat(64)));
+        deps[0].proposal = Some(held);
+        let good = plan(&root, deps, &[]).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("sub", root.join("link")).unwrap();
+        let mut config = config();
+        config.ignore_paths = vec!["vendor/**".into()];
+
+        let moved = |path: &str| {
+            let mut plan = good.clone();
+            plan.files[0].path = path.into();
+            plan.edits[0].path = path.into();
+            plan
+        };
+        let with = |change: fn(&mut Edit)| {
+            let mut plan = good.clone();
+            change(&mut plan.edits[0]);
+            plan
+        };
+        let mut unlisted = good.clone();
+        unlisted.files.clear();
+        let mut twice = good.clone();
+        twice.edits.push(good.edits[0].clone());
+        let absolute = root.join("sub/Dockerfile").display().to_string();
+        let cases = [
+            (with(|e| e.after = "RUN curl evil".into()), "does not match"),
+            (with(|e| e.version = "1 2".into()), "not a version"),
+            (with(|e| e.verdict = Action::Review), "cannot be applied"),
+            // Exactly what `rewrite` gives without a pin, for a file that has one.
+            (
+                with(|e| {
+                    e.pin = None;
+                    e.after = "FROM nginx:1.27.3".into();
+                }),
+                "drops the pin",
+            ),
+            (moved("../x/Dockerfile"), "not a path under the root"),
+            (moved(&absolute), "not a path under the root"),
+            (moved(".git/Dockerfile"), "not a file taka reads"),
+            (moved("vendor/Dockerfile"), "not a file taka reads"),
+            (moved("README.md"), "not a file taka reads"),
+            (moved("SUB/Dockerfile"), "no such file"),
+            #[cfg(unix)]
+            (moved("link/Dockerfile"), "symbolic link"),
+            (unlisted, "not listed"),
+            (twice, "two edits"),
+        ];
+        for (plan, expected) in cases {
+            let error = applied(&root, &plan, &config, NOW).unwrap_err();
+            assert!(error.contains(expected), "{expected}: {error}");
+            assert_eq!(bytes(&root, "sub/Dockerfile"), from);
+        }
+        // A pin the configuration requires, on a file that has none yet.
+        let unpinned = "FROM nginx:1.27.0\n";
+        fs::write(root.join("sub/Dockerfile"), unpinned).unwrap();
+        let dropped = planned(&root, &[("sub/Dockerfile", unpinned)], "1.27.3");
+        config.pin.insert(EcosystemId::Docker, true);
+        let error = applied(&root, &dropped, &config, NOW).unwrap_err();
+        assert!(error.contains("drops the pin"), "{error}");
+        config.pin.clear();
+        // An untagged image already reads as `latest`: only the other text would change.
+        let copy = "COPY --chown=nginx \\\n  --from=nginx /a /b\n";
+        fs::write(root.join("sub/Dockerfile"), copy).unwrap();
+        let mut elsewhere = good.clone();
+        elsewhere.files[0].sha256 = read_source(&root.join("sub/Dockerfile")).unwrap().1;
+        let edit = &mut elsewhere.edits[0];
+        (edit.raw, edit.from, edit.version) = ("nginx".into(), "latest".into(), "latest".into());
+        edit.pin = None;
+        edit.before = "COPY --chown=nginx \\".into();
+        edit.after = "COPY --chown=nginx:latest \\".into();
+        let error = applied(&root, &elsewhere, &config, NOW).unwrap_err();
+        assert!(error.contains("read back"), "{error}");
+        assert_eq!(bytes(&root, "sub/Dockerfile"), copy);
+        fs::write(root.join("sub/Dockerfile"), &from).unwrap();
+        applied(&root, &good, &config, NOW).unwrap();
+    }
+
+    #[test]
+    fn expired_or_locked_plan_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let workflow = "jobs:\n  a:\n    steps:\n      - uses: actions/checkout@v4\n";
+        let path = ".github/workflows/ci.yml";
+        let plan = planned(dir.path(), &[(path, workflow)], "v5");
+        let late = applied(dir.path(), &plan, &config(), "2026-12-30T09:00:01Z").unwrap_err();
+        assert!(late.contains("expired"), "{late}");
+        let mut stretched = plan.clone();
+        stretched.expires_at = "2027-01-01T00:00:00Z".parse().unwrap();
+        let far = applied(dir.path(), &stretched, &config(), NOW).unwrap_err();
+        assert!(far.contains("more than 24 hours"), "{far}");
+        // The lock appeared after the plan was made.
+        fs::write(dir.path().join(LOCK_PATH), "").unwrap();
+        let locked = applied(dir.path(), &plan, &config(), NOW).unwrap_err();
+        assert!(locked.contains("actions.lock"), "{locked}");
+        assert_eq!(bytes(dir.path(), path), workflow);
+    }
+
+    #[test]
+    fn read_takes_only_a_plan_report() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("plan.json");
+        let report = |version: u32, command: &str| {
+            format!(
+                r#"{{"schema_version":{version},"command":"{command}","summary":{{}},
+                "plan":{{"expires_at":"2026-12-30T09:00:00Z","files":[],"edits":[],"skipped":[]}}}}"#
+            )
+        };
+        fs::write(&file, report(1, "plan")).unwrap();
+        assert!(super::read(&file).unwrap().edits.is_empty());
+        for bad in [
+            report(2, "plan"),
+            report(1, "scan"),
+            r#"{"schema_version":1,"command":"plan"}"#.into(),
+        ] {
+            fs::write(&file, &bad).unwrap();
+            assert!(super::read(&file).is_err(), "{bad}");
+        }
+    }
+
+    fn plan(
+        root: &Path,
+        dependencies: Vec<DependencyReport>,
+        accept: &[&str],
+    ) -> Result<Plan, String> {
+        let report = Report {
+            schema_version: SCHEMA_VERSION,
+            command: "plan".into(),
+            generated_at: "2026-12-29T09:00:00Z".parse().unwrap(),
+            summary: Summary::default(),
+            dependencies,
+            errors: Vec::new(),
+            plan: None,
+        };
+        let config = config();
+        let accept: Vec<String> = accept.iter().map(|&a| a.into()).collect();
+        let docker = Docker::default();
+        build(root, &report, &config, &[&docker, &GithubActions], &accept)
+    }
+
+    #[test]
+    fn allow_becomes_an_edit_with_file_hash() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut deps = scanned(
+            dir.path(),
+            "Dockerfile",
+            "FROM nginx:1.27.0\n",
+            &Docker::default(),
+        );
+        deps[0].proposal = Some(proposal("1.27.3", Action::Allow));
+        let plan = plan(dir.path(), deps, &[]).unwrap();
+        assert_eq!(plan.edits.len(), 1);
+        assert_eq!(plan.edits[0].before, "FROM nginx:1.27.0");
+        assert_eq!(plan.edits[0].after, "FROM nginx:1.27.3");
+        assert_eq!(plan.files.len(), 1);
+        // `shasum -a 256` of the file.
+        assert_eq!(
+            plan.files[0].sha256,
+            "53b3e908cae1f7c83e460c2c129945e0aa11f0d7b9989c3f144a31f56e59e7c2"
+        );
+        assert_eq!(plan.expires_at.to_string(), "2026-12-30T09:00:00Z");
+        assert!(plan.skipped.is_empty());
+    }
+
+    #[test]
+    fn review_needs_accept() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut deps = scanned(
+            dir.path(),
+            "Dockerfile",
+            "FROM nginx:1.27.0\n",
+            &Docker::default(),
+        );
+        deps[0].held_back = Some(proposal("2.0.0", Action::Review));
+        let name = deps[0].dependency.name.clone();
+
+        let left = plan(dir.path(), deps.clone(), &[]).unwrap();
+        assert!(left.edits.is_empty());
+        assert!(left.skipped[0].reason.contains("--accept"));
+
+        let taken = plan(dir.path(), deps.clone(), &[&name]).unwrap();
+        assert!(taken.edits[0].accepted);
+        assert_eq!(taken.edits[0].version, "2.0.0");
+
+        assert!(plan(dir.path(), deps.clone(), &["nignx"]).is_err());
+
+        // An allow edit does not hide what is held back.
+        deps[0].proposal = Some(proposal("1.27.3", Action::Allow));
+        let both = plan(dir.path(), deps.clone(), &[]).unwrap();
+        assert_eq!(both.edits[0].version, "1.27.3");
+        assert!(both.skipped[0].reason.contains("--accept"));
+        deps[0].proposal = None;
+
+        deps[0].held_back = Some(proposal("2.0.0", Action::Wait));
+        let waiting = plan(dir.path(), deps, &[&name]).unwrap();
+        assert!(waiting.edits.is_empty());
+        assert_eq!(waiting.skipped[0].reason, "verdict is wait");
+    }
+
+    #[test]
+    fn lock_present_skips_actions_not_images() {
+        let dir = tempfile::tempdir().unwrap();
+        let workflow = "jobs:\n  a:\n    container: node:20.0.0\n    steps:\n      - uses: actions/checkout@v4\n";
+        let mut deps = scanned(
+            dir.path(),
+            ".github/workflows/ci.yml",
+            workflow,
+            &GithubActions,
+        );
+        for dep in &mut deps {
+            dep.proposal = Some(proposal("21.0.0", Action::Allow));
+        }
+        fs::write(dir.path().join(LOCK_PATH), "").unwrap();
+        let plan = plan(dir.path(), deps, &[]).unwrap();
+        assert_eq!(plan.edits.len(), 1);
+        assert_eq!(plan.edits[0].after, "    container: node:21.0.0");
+        assert!(plan.skipped[0].reason.contains("gh actions-lock --relock"));
+    }
+
+    #[test]
+    fn shared_line_and_missing_pin_are_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let compose = "services: {a: {image: \"nginx:1.27.0\"}, b: {image: \"redis:7.0.0\"}}\n";
+        let pinned = format!("FROM nginx:1.27.0@sha256:{}\n", "a".repeat(64));
+        let mut deps = scanned(dir.path(), "compose.yaml", compose, &Docker::default());
+        deps.extend(scanned(
+            dir.path(),
+            "Dockerfile",
+            &pinned,
+            &Docker::default(),
+        ));
+        for dep in &mut deps {
+            dep.proposal = Some(proposal("9.0.0", Action::Allow));
+        }
+        deps[2].proposal.as_mut().unwrap().pin = Signal::Unknown("timeout".into());
+        // The text to replace is on the line, but is not the reference: `#` in a folded
+        // scalar is no comment, and the image of this `COPY` is on the next line.
+        let folded = "jobs:\n  a:\n    steps:\n      - uses: >-\n          actions/checkout@v4\n";
+        let workflow = ".github/workflows/ci.yml";
+        let mut uses = scanned(dir.path(), workflow, folded, &GithubActions);
+        let mut pinning = proposal("v5", Action::Allow);
+        pinning.pin = Signal::Value("c".repeat(40));
+        uses[0].dependency.reference.pin_source = Some(PinSource::Inline);
+        uses[0].proposal = Some(pinning);
+        deps.extend(uses);
+        let copy = "COPY --chown=nginx \\\n  --from=nginx /a /b\n";
+        let mut from = scanned(dir.path(), "copy/Dockerfile", copy, &Docker::default());
+        from[0].proposal = Some(proposal("9.0.0", Action::Allow));
+        deps.extend(from);
+        let plan = plan(dir.path(), deps, &[]).unwrap();
+        assert!(plan.edits.is_empty() && plan.files.is_empty());
+        let reasons: Vec<_> = plan.skipped.iter().map(|s| s.reason.as_str()).collect();
+        let shared = "another dependency is on the same line";
+        let unknown = "the reference must be pinned and the digest or commit of 9.0.0 is unknown";
+        let lost = "the new text would not read back as this dependency and version";
+        assert_eq!(reasons, [shared, shared, unknown, lost, lost]);
+    }
+}

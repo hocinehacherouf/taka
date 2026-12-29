@@ -16,3 +16,11 @@ Stage 1: scan and plan, without changing any file.
 - Policy as ordered rules, with the `balanced` and `strict` presets, in `.taka.yaml`.
 - `taka config show`, `validate` and `schema`.
 - On-disk cache, offline mode, logs on stderr and in a file.
+
+Stage 2: apply.
+
+- `taka plan --out <FILE>` writes a plan file, and `--accept <NAME>` adds a `review`
+  update to it.
+- `taka apply <PLAN>` writes the edits of a plan, all of them or none, without network.
+- The JSON report of `plan` has a new `plan` field (`schema_version` stays `1`), and its
+  terminal report ends with what is planned and left out.

@@ -3,7 +3,7 @@
 ## What taka is
 
 taka is a security-first dependency updater written in Rust: it finds the Docker images and
-GitHub Actions a repository uses and judges them with ordered rules, without changing any file.
+GitHub Actions a repository uses and judges them with ordered rules. Only `apply` changes files.
 It is a work in progress, so expect breaking changes until 1.0.
 
 ## Guarantees that code must never break
@@ -14,6 +14,8 @@ It is a work in progress, so expect breaking changes until 1.0.
 - Never download a dependency's content (no image layer, no action source): read registry
   metadata only.
 - Use HTTPS only.
+- `apply` writes only dependency references, only in files taka reads, only under the given
+  path.
 - Send a token only to its own host. It never appears in a report, a log or the cache.
 - Never report a check that could not be done as clean: it is `unknown` or `not_assessed`.
 - Everything user-facing is in English: commands, messages, reports, configuration keys,
@@ -34,6 +36,7 @@ It is a work in progress, so expect breaking changes until 1.0.
 - `fetch`: the only door to the network.
 - `model`: the data every part exchanges.
 - `parse`: reading files and text that are not trusted.
+- `plan`: the edits a `plan` report asks for, the plan file, and `apply`.
 - `policy`: ordered rules that map facts to a verdict; the first match wins.
 - `report`: the result every renderer reads.
 - `version`: version tags, parsing and comparison.

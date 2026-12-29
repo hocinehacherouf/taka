@@ -6,6 +6,7 @@ use serde::Serialize;
 
 use crate::advisories::Advisory;
 use crate::model::{Dated, Dependency, EcosystemId, Facts, Signal};
+use crate::plan::Plan;
 use crate::policy::{Action, Verdict};
 use crate::version::UpdateType;
 
@@ -20,6 +21,9 @@ pub struct Report {
     pub summary: Summary,
     pub dependencies: Vec<DependencyReport>,
     pub errors: Vec<ReportError>,
+    /// Only `plan` writes one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plan: Option<Plan>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]

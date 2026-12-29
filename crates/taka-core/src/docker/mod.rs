@@ -83,6 +83,16 @@ impl Ecosystem for Docker {
         }
     }
 
+    fn rewrite(
+        &self,
+        dep: &Dependency,
+        line: &str,
+        version: &str,
+        pin: Option<&str>,
+    ) -> Result<String, String> {
+        image_ref::rewrite_image(&dep.raw, line, version, pin)
+    }
+
     fn current_facts(&self, dep: &Dependency, _: &[Release], net: &Net) -> Facts {
         let eol = match image_of(dep) {
             Ok(image) => {

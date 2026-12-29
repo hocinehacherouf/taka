@@ -269,12 +269,92 @@ fn copy(from: &Path, to: &Path) {
 fn plan_changes_no_file() {
     let dir = tempfile::tempdir().unwrap();
     copy(&fixtures("repos/mixed"), dir.path());
-    let snapshot = || {
-        let mut found = BTreeMap::new();
-        files(dir.path(), &mut found);
-        found
-    };
-    let before = snapshot();
+    let before = tree(dir.path());
     assert_eq!(code(&run(&["plan", path(&dir)])), 0);
-    assert_eq!(snapshot(), before);
+    assert_eq!(tree(dir.path()), before);
+}
+
+fn tree(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    let mut found = BTreeMap::new();
+    files(dir, &mut found);
+    found
+}
+
+/// A copy of `mixed` and, outside it, the plan of its updates.
+fn planned() -> (tempfile::TempDir, tempfile::TempDir, String, Output) {
+    let dir = tempfile::tempdir().unwrap();
+    copy(&fixtures("repos/mixed"), dir.path());
+    let out = tempfile::tempdir().unwrap();
+    let plan = format!("{}/plan.json", path(&out));
+    let args = ["plan", path(&dir), "--out", &plan, "--format", "json"];
+    let output = run(&args);
+    assert_eq!(code(&output), 0, "{}", text(&output.stderr));
+    (dir, out, plan, output)
+}
+
+#[test]
+fn plan_out_then_apply_updates_the_files() {
+    let (dir, _out, plan, output) = planned();
+    let nginx = "\n  Dockerfile:1                  docker.io/library/nginx 1.26 -> 1.27\n";
+    let shown = run(&["plan", path(&dir)]);
+    assert!(
+        text(&shown.stdout).contains(nginx),
+        "{}",
+        text(&shown.stdout)
+    );
+    assert_eq!(fs::read(&plan).unwrap(), output.stdout);
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let edits = report["plan"]["edits"].as_array().unwrap();
+    let before = tree(dir.path());
+
+    let applied = run(&["apply", &plan, path(&dir)]);
+    let stdout = text(&applied.stdout);
+    assert_eq!(code(&applied), 0, "{stdout}{}", text(&applied.stderr));
+    assert!(stdout.starts_with("Applied "), "{stdout}");
+    assert!(stdout.contains(nginx), "{stdout}");
+
+    let after = tree(dir.path());
+    let changed: Vec<_> = after
+        .keys()
+        .filter(|k| before.get(*k) != after.get(*k))
+        .collect();
+    let listed = report["plan"]["files"].as_array().unwrap();
+    let listed: Vec<_> = listed
+        .iter()
+        .map(|file| dir.path().join(file["path"].as_str().unwrap()))
+        .collect();
+    assert!(!edits.is_empty());
+    assert_eq!(changed, listed.iter().collect::<Vec<_>>());
+    for edit in edits {
+        let content = &after[&dir.path().join(edit["path"].as_str().unwrap())];
+        let line = edit["line"].as_u64().unwrap() as usize - 1;
+        assert_eq!(text(content).lines().nth(line), edit["after"].as_str());
+    }
+}
+
+#[test]
+fn apply_refuses_a_stale_plan() {
+    let (dir, _out, plan, output) = planned();
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let stale = dir
+        .path()
+        .join(report["plan"]["files"][0]["path"].as_str().unwrap());
+    fs::write(&stale, fs::read_to_string(&stale).unwrap() + "\n").unwrap();
+    let before = tree(dir.path());
+
+    let refused = run(&["apply", &plan, path(&dir)]);
+    let stdout = text(&refused.stdout);
+    assert_eq!(code(&refused), 1, "{stdout}");
+    assert!(
+        stdout.contains("changed since the plan was made"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("Nothing was written."), "{stdout}");
+
+    let refused = run(&["apply", &plan, path(&dir), "--format", "json"]);
+    let applied: Value = serde_json::from_slice(&refused.stdout).unwrap();
+    assert_eq!(code(&refused), 1);
+    assert_eq!(applied["errors"][0]["scope"], "plan");
+    assert_eq!(applied["applied"], Value::Array(Vec::new()));
+    assert_eq!(tree(dir.path()), before);
 }

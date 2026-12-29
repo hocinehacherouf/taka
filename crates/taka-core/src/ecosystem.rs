@@ -47,4 +47,22 @@ pub trait Ecosystem: Sync {
     /// pinned, moved_tag, eol, archived.
     fn current_facts(&self, dep: &Dependency, versions: &[Release], net: &Net) -> Facts;
     fn advisories(&self, dep: &Dependency, net: &Net) -> Signal<Vec<Advisory>>;
+    /// The line with `dep`'s reference replaced by `version` and, when given, `pin`.
+    /// Pure text. `Err` says why the line cannot be rewritten.
+    fn rewrite(
+        &self,
+        dep: &Dependency,
+        line: &str,
+        version: &str,
+        pin: Option<&str>,
+    ) -> Result<String, String>;
+}
+
+/// What is before and after the one occurrence of `raw` on `line`.
+pub(crate) fn around<'a>(line: &'a str, raw: &str) -> Result<(&'a str, &'a str), String> {
+    match line.split_once(raw) {
+        Some((before, after)) if !after.contains(raw) => Ok((before, after)),
+        Some(_) => Err(format!("`{raw}` is on the line more than once")),
+        None => Err(format!("`{raw}` is not on the line")),
+    }
 }

@@ -8,6 +8,11 @@ pub(crate) const MAX_BYTES: u64 = 1024 * 1024;
 
 /// A text file of at most 1 MiB. What is refused is an `InvalidData` error.
 pub(crate) fn read_text(path: &Path) -> io::Result<String> {
+    read_text_up_to(path, MAX_BYTES)
+}
+
+/// `read_text` with another cap.
+pub(crate) fn read_text_up_to(path: &Path, max: u64) -> io::Result<String> {
     let refused = |text: &str| Err(io::Error::new(io::ErrorKind::InvalidData, text));
     let meta = path.symlink_metadata()?;
     if meta.is_symlink() {
@@ -18,11 +23,9 @@ pub(crate) fn read_text(path: &Path) -> io::Result<String> {
         return refused("not a regular file");
     }
     let mut bytes = Vec::new();
-    File::open(path)?
-        .take(MAX_BYTES + 1)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > MAX_BYTES {
-        return refused("file larger than 1 MiB");
+    File::open(path)?.take(max + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max {
+        return refused(&format!("file larger than {} MiB", max >> 20));
     }
     String::from_utf8(bytes).or_else(|_| refused("not valid UTF-8"))
 }

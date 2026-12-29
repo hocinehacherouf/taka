@@ -6,7 +6,8 @@ taka is a security-first dependency updater, written in Rust.
 It finds the Docker images and GitHub Actions a repository uses.
 It judges the version in use, and each newer one, with ordered rules you can read and change.
 It weighs known and exploited vulnerabilities, age, pinning, moved tags and end of life.
-It reports what it could not check, and changes no file.
+It reports what it could not check.
+Only `apply` changes files, and only the dependency references a plan lists.
 
 ## Install
 
@@ -21,6 +22,7 @@ cargo install --path crates/taka
 ```sh
 taka scan [PATH]              # the dependencies and a verdict on each version in use
 taka plan [PATH]              # the same, with proposed updates
+taka apply <PLAN> [PATH]      # write the updates of a plan
 taka check <ECOSYSTEM> <REF>  # may I download this one?
 taka config show [PATH]       # the merged configuration
 taka config validate [PATH]   # check it
@@ -44,6 +46,22 @@ tj-actions/changed-files  v45.0.0  .github/workflows/ci.yml:7
 For `scan` and `plan`, exit code `1` means an error, including a source that could not
 be reached. Otherwise it is `0`, unless `--exit-code` is given: `3` when a version in use
 is `review` or `block`, else `2` when `plan` shows an update, else `0`.
+
+## Apply updates
+
+```sh
+taka plan --out plan.json     # read it, or its report
+taka apply plan.json          # write exactly that
+```
+
+`plan --out` writes the JSON report, with each line it would change and each update it
+leaves out. Only `allow` updates are edits; `--accept <NAME>` adds the `review` one of a
+dependency. `apply` uses no network, writes everything or nothing and commits nothing. A
+plan expires after 24 hours. Run both from the repository root.
+[What `apply` refuses](docs/configuration.md#plan-and-apply).
+
+`apply` exits with `0` when every edit was written (also when there is none), and `1` when
+it refuses.
 
 Set `GITHUB_TOKEN` to avoid GitHub's low anonymous rate limit.
 [Configuration, credentials and known limits](docs/configuration.md).

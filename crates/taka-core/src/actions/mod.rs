@@ -75,6 +75,16 @@ impl Ecosystem for GithubActions {
         }
     }
 
+    fn rewrite(
+        &self,
+        dep: &Dependency,
+        line: &str,
+        version: &str,
+        pin: Option<&str>,
+    ) -> Result<String, String> {
+        files::rewrite_action(&dep.raw, line, version, pin)
+    }
+
     fn current_facts(&self, dep: &Dependency, versions: &[Release], net: &Net) -> Facts {
         let archived = match repo_of(dep).and_then(|repo| github::archived(repo, net)) {
             Ok(archived) => Fact::Bool(archived),

@@ -55,6 +55,13 @@
         "update: minor"
       ],
       "automerge": true
+    },
+    {
+      "description": "GitHub Actions run with the release credentials: a person merges every update, digest changes included.",
+      "matchManagers": [
+        "github-actions"
+      ],
+      "automerge": false
     }
   ],
   "ignorePaths": [

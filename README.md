@@ -123,6 +123,8 @@ only.
 
 ## Contributing
 
+Outside contributions are closed for now: only project members can open issues and pull requests. Security reports stay open, see [SECURITY.md](SECURITY.md).
+
 The rules for contributors, people and AI agents alike, are in [AGENTS.md](AGENTS.md).
 
 ## Licence

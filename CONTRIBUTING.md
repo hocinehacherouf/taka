@@ -2,8 +2,6 @@
 
 Thanks for your interest. taka is a work in progress and is maintained by one person in their spare time, so please keep changes small and focused.
 
-> **Outside contributions are closed for now.** taka is too young: only project members can open issues and pull requests. Security reports stay open, see [SECURITY.md](SECURITY.md).
-
 ## Before you start
 
 - **Bugs and ideas:** open an issue first. For a larger change, wait for a reply before writing code.

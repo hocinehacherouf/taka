@@ -348,12 +348,7 @@ impl Ecosystem for Cargo {
             let lock = lock::Lock::read(content)?;
             let old = dep.reference.version.as_deref().unwrap_or_default();
             let old = lock.entry(&dep.name, old)?;
-            let (new, computed) =
-                lock.updated(&old, version, pin, &change.added, &change.dropped)?;
-            if computed != *change {
-                return Err("the change is not the one this lock file gives".into());
-            }
-            Ok(new.text())
+            Ok(lock.updated(&old, version, pin, change)?.text())
         };
         written().map_err(|why| with_command(dep, version, why))
     }

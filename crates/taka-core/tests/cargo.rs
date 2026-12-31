@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use taka_core::cargo::Cargo;
 use taka_core::config;
 use taka_core::discovery::discover;
-use taka_core::ecosystem::{Ecosystem, Env, LockChange, Net};
+use taka_core::ecosystem::{Ecosystem, EntryChange, Env, LockChange, Net};
 use taka_core::engine::{self, Mode};
 use taka_core::fetch::FixtureFetch;
 use taka_core::model::{Declared, Dependency, Facts, LockEntry, Signal};
@@ -423,26 +423,29 @@ fn relock_refuses() {
     assert!(new.contains("version = \"1.0.15\"\r\n"));
 }
 
+/// A lock file entry: `app` is the project's own, each other one is from crates.io.
+fn block(name: &str, version: &str, checksum: &str, dependencies: &[&str]) -> String {
+    let mut block = format!("\n[[package]]\nname = \"{name}\"\nversion = \"{version}\"\n");
+    if name != "app" {
+        block += &format!(
+            "source = \"{IO}\"\nchecksum = \"{}\"\n",
+            checksum.repeat(64)
+        );
+    }
+    if !dependencies.is_empty() {
+        let list: String = dependencies
+            .iter()
+            .map(|d| format!(" \"{d}\",\n"))
+            .collect();
+        block += &format!("dependencies = [\n{list}]\n");
+    }
+    block
+}
+
 /// `p` 1.1.0 names `e`, no longer `d` 1.0.0, which alone needed `x`.
 #[test]
 fn relock_follows_the_edges() {
-    let package = |name: &str, version: &str, checksum: &str, dependencies: &[&str]| {
-        let mut block = format!("\n[[package]]\nname = \"{name}\"\nversion = \"{version}\"\n");
-        if name != "app" {
-            block += &format!(
-                "source = \"{IO}\"\nchecksum = \"{}\"\n",
-                checksum.repeat(64)
-            );
-        }
-        if !dependencies.is_empty() {
-            let list: String = dependencies
-                .iter()
-                .map(|d| format!(" \"{d}\",\n"))
-                .collect();
-            block += &format!("dependencies = [\n{list}]\n");
-        }
-        block
-    };
+    let package = block;
     let app = package("app", "0.1.0", "", &["p", "q"]);
     let e = package("e", "1.0.0", "a", &[]);
     let lock = lock_file(&[
@@ -466,6 +469,7 @@ fn relock_follows_the_edges() {
         added: names(&["e 1.0.0"]),
         dropped: names(&["d 1.0.0"]),
         removed: names(&["d 1.0.0", "x 1.0.0"]),
+        ..LockChange::default()
     };
     let dep = locked(&lock, "p", "1.0.0");
     let pin = "b".repeat(64);
@@ -484,6 +488,108 @@ fn relock_follows_the_edges() {
         let mut forged = change.clone();
         tamper(&mut forged);
         assert!(relock(&forged).is_err(), "{forged:?}");
+    }
+}
+
+/// `p` goes to 1.1.0, `d` with it, `e` comes in and `q` lets `y` go.
+#[test]
+fn relock_changes_other_entries() {
+    let app = block("app", "0.1.0", "", &["p", "q"]);
+    let q = |deps: &[&str]| block("q", "1.0.0", "a", deps);
+    let x = block("x", "1.0.0", "a", &[]);
+    let lock = lock_file(&[
+        app.clone(),
+        block("d", "1.0.0", "a", &[]),
+        block("p", "1.0.0", "a", &["d"]),
+        q(&["d", "y"]),
+        x.clone(),
+        block("y", "1.0.0", "a", &["x"]),
+    ]);
+    let after = lock_file(&[
+        app,
+        block("d", "1.1.0", "e", &["x"]),
+        block("e", "1.0.0", "e", &["d"]),
+        block("p", "1.1.0", "b", &["d", "e"]),
+        q(&["d"]),
+        x,
+    ]);
+
+    let names = |all: &[&str]| all.iter().map(|&one| one.to_string()).collect::<Vec<_>>();
+    fn entry(name: &str, from: Option<&str>, version: &str) -> EntryChange {
+        EntryChange {
+            name: name.into(),
+            from: from.map(Into::into),
+            version: version.into(),
+            checksum: (from != Some(version)).then(|| "e".repeat(64)),
+            ..EntryChange::default()
+        }
+    }
+    let change = LockChange {
+        added: names(&["e 1.0.0"]),
+        entries: vec![
+            EntryChange {
+                added: names(&["x 1.0.0"]),
+                ..entry("d", Some("1.0.0"), "1.1.0")
+            },
+            EntryChange {
+                added: names(&["d 1.1.0"]),
+                ..entry("e", None, "1.0.0")
+            },
+            EntryChange {
+                dropped: names(&["y 1.0.0"]),
+                ..entry("q", Some("1.0.0"), "1.0.0")
+            },
+        ],
+        removed: names(&["y 1.0.0"]),
+        ..LockChange::default()
+    };
+    let dep = locked(&lock, "p", "1.0.0");
+    let pin = "b".repeat(64);
+    let relock =
+        |change: &LockChange| Cargo::default().relock(&dep, &lock, "1.1.0", Some(&pin), change);
+    assert_eq!(relock(&change), Ok(after));
+
+    type Case = (&'static str, fn(&mut LockChange));
+    let cases: [Case; 12] = [
+        ("not a crate name", |c| {
+            c.entries[1].name = "e\"\n[[package]]".into()
+        }),
+        ("64 lowercase hexadecimal", |c| {
+            c.entries[1].checksum = Some("E".repeat(64))
+        }),
+        ("64 lowercase hexadecimal", |c| c.entries[0].checksum = None),
+        ("is not newer than", |c| {
+            c.entries[0].version = "0.9.0".into()
+        }),
+        ("is not in the range of", |c| {
+            c.entries[0].version = "2.0.0".into()
+        }),
+        ("is not locked exactly once", |c| {
+            c.entries[0].from = Some("1.0.1".into())
+        }),
+        ("not from crates.io", |c| {
+            c.entries[2] = EntryChange {
+                dropped: vec!["q 1.0.0".into()],
+                ..entry("app", Some("0.1.0"), "0.1.0")
+            }
+        }),
+        ("in the range of", |c| {
+            c.entries.push(entry("d", None, "1.2.0"))
+        }),
+        ("is not a dependency of", |c| {
+            c.entries[2].dropped = vec!["x 1.0.0".into()]
+        }),
+        ("nothing needs", |c| c.added.clear()),
+        ("the change is not the one", |c| c.removed.clear()),
+        ("the change is not the one", |c| {
+            c.entries.push(entry("x", Some("1.0.0"), "1.0.0"))
+        }),
+    ];
+    for (why, tamper) in cases {
+        let mut forged = change.clone();
+        tamper(&mut forged);
+        let error = relock(&forged).expect_err(why);
+        assert!(error.contains(why), "{error}, not {why}");
     }
 }
 

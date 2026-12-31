@@ -574,9 +574,14 @@ pub(super) fn change(
     };
     let added = labels(&takes, &entry.dependencies);
     let dropped = labels(&entry.dependencies, &takes);
-    let (lock, change) = lock.updated(old, version, Some(checksum), &added, &dropped)?;
-    check(&lock, packages)?;
-    Ok(change)
+    let change = LockChange {
+        added,
+        dropped,
+        ..LockChange::default()
+    };
+    let (after, moves) = lock.applied(old, version, Some(checksum), &change)?;
+    check(&after, packages)?;
+    Ok(lock.changes(&after, old, &moves))
 }
 
 #[cfg(test)]
@@ -1029,6 +1034,7 @@ mod tests {
                         added: texts(added),
                         dropped: texts(dropped),
                         removed: texts(removed),
+                        ..LockChange::default()
                     };
                     assert_eq!(found, expected, "{lines}");
                 }

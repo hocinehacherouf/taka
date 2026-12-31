@@ -16,7 +16,7 @@ use crate::cargo;
 use crate::config::Config;
 use crate::discovery::ignore_set;
 use crate::ecosystem::{Ecosystem, LockChange, Net, max_bytes};
-use crate::model::{Dependency, EcosystemId, Location, PinSource, Signal};
+use crate::model::{Dependency, EcosystemId, Location, PinSource, Reference, Signal};
 use crate::parse::{made_of, read_text_up_to};
 use crate::policy::Action;
 use crate::report::{DependencyReport, Proposal, Report, ReportError, SCHEMA_VERSION};
@@ -179,8 +179,8 @@ fn rewritten(
     Ok(content)
 }
 
-/// Whether the lock file `new` holds the packages of `old`, less those `edit` removes, with the
-/// one it updates at its version and pin.
+/// Whether the lock file `new` holds the packages of `old`, less those `edit` removes, with those
+/// it moves at their version and pin and those it adds.
 fn reads_back(
     ecosystems: &[&dyn Ecosystem],
     old: &str,
@@ -194,13 +194,44 @@ fn reads_back(
         let version = dep.reference.version.as_deref().unwrap_or_default();
         !removed.contains(format!("{} {version}", dep.name).as_str())
     });
+    let entries = || edit.lock.iter().flat_map(|change| &change.entries);
     for dep in &mut want {
-        if dep.name == edit.name && dep.reference.version.as_ref() == Some(&edit.from) {
-            dep.raw = edit.version.clone();
-            dep.reference.version = Some(edit.version.clone());
-            dep.reference.pin = edit.pin.clone();
+        let old = dep.reference.version.as_deref();
+        let moved = if dep.name == edit.name && old == Some(&edit.from) {
+            Some((&edit.version, &edit.pin))
+        } else {
+            entries()
+                .find(|one| {
+                    one.name == dep.name && one.from.as_deref() == old && one.checksum.is_some()
+                })
+                .map(|one| (&one.version, &one.checksum))
+        };
+        if let Some((version, pin)) = moved {
+            dep.raw = version.clone();
+            dep.reference.version = Some(version.clone());
+            dep.reference.pin = pin.clone();
         }
     }
+    want.extend(
+        entries()
+            .filter(|one| one.from.is_none())
+            .map(|one| Dependency {
+                ecosystem: edit.ecosystem,
+                name: one.name.clone(),
+                reference: Reference {
+                    version: Some(one.version.clone()),
+                    pin: one.checksum.clone(),
+                    pin_source: Some(PinSource::Lockfile),
+                    unresolved: false,
+                },
+                location: None,
+                raw: one.version.clone(),
+                transitive: true,
+                unresolved_reason: None,
+                foreign: None,
+                locked: None,
+            }),
+    );
     let mut got = extracted(ecosystems, &edit.path, new)?;
     // Lines move, and so may the updated entry among those of its name.
     for all in [&mut want, &mut got] {

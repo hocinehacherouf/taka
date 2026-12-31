@@ -2,8 +2,9 @@
 
 ## What taka is
 
-taka is a security-first dependency updater written in Rust: it finds the Docker images and
-GitHub Actions a repository uses and judges them with ordered rules. Only `apply` changes files.
+taka is a security-first dependency updater written in Rust: it finds the Docker images,
+GitHub Actions and Cargo, npm, pnpm, pip and uv packages a repository uses and judges them
+with ordered rules. Only `apply` changes files.
 It is a work in progress, so expect breaking changes until 1.0.
 
 ## Guarantees that code must never break
@@ -11,8 +12,8 @@ It is a work in progress, so expect breaking changes until 1.0.
 - Never spawn a process. `clippy.toml` bans `std::process::Command::new`; the only
   exception is the CLI test that runs the `taka` binary.
 - Never execute third-party code.
-- Never download a dependency's content (no image layer, no action source): read registry
-  metadata only.
+- Never download a dependency's content (no image layer, no action source, no package
+  archive): read registry metadata only.
 - Use HTTPS only.
 - `apply` writes only dependency references, only in files taka reads, only under the given
   path.
@@ -28,6 +29,7 @@ It is a work in progress, so expect breaking changes until 1.0.
 
 - `actions`: actions and reusable workflows used by GitHub Actions.
 - `advisories`: vulnerability and end-of-life data.
+- `cargo`: Rust crates.
 - `config`: loads `.taka.yaml` and merges it with its presets.
 - `discovery`: walks a repository and hands each file to the ecosystems.
 - `docker`: container images.
@@ -35,9 +37,12 @@ It is a work in progress, so expect breaking changes until 1.0.
 - `engine`: discovery, sources, facts and policy put together into a report.
 - `fetch`: the only door to the network.
 - `model`: the data every part exchanges.
+- `npm`: JavaScript packages (npm and pnpm).
 - `parse`: reading files and text that are not trusted.
 - `plan`: the edits a `plan` report asks for, the plan file, and `apply`.
+- `pep440`: Python version order.
 - `policy`: ordered rules that map facts to a verdict; the first match wins.
+- `pypi`: Python packages (pip and uv).
 - `report`: the result every renderer reads.
 - `version`: version tags, parsing and comparison.
 
@@ -66,7 +71,7 @@ you meant to make, read the diff and accept it with `cargo insta accept`
    It does not report the `== EcosystemId::` comparisons: search for them.
 3. Add it to the list of default ecosystems in `config.rs` (`Loader::new`). The compiler
    does not report this one.
-4. Register it in `crates/taka/src/main.rs`, where Docker and Actions are: the list passed
+4. Register it in `crates/taka/src/main.rs`, where the others are: the list passed
    to `engine::run`, and `Kind` for `taka check`.
 5. Put test files under `crates/taka-core/tests/fixtures/`.
 6. Regenerate the schema:

@@ -358,3 +358,26 @@ fn apply_refuses_a_stale_plan() {
     assert_eq!(applied["applied"], Value::Array(Vec::new()));
     assert_eq!(tree(dir.path()), before);
 }
+
+#[test]
+fn package_managers_are_scanned_and_checked() {
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["cargo-workspace", "npm-locked", "uv-app"] {
+        copy(&fixtures("repos").join(name), &dir.path().join(name));
+    }
+    let output = run(&["scan", path(&dir), "--offline", "--format", "json"]);
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let found = report["dependencies"].as_array().unwrap();
+    for ecosystem in ["cargo", "npm", "pypi"] {
+        assert!(
+            found
+                .iter()
+                .any(|d| d["dependency"]["ecosystem"] == ecosystem),
+            "{ecosystem}: {report}"
+        );
+    }
+    let refused = run(&["check", "cargo", "serde"]);
+    assert_eq!(code(&refused), 1);
+    let stderr = text(&refused.stderr);
+    assert!(stderr.contains("expected a crate"), "{stderr}");
+}

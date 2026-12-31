@@ -575,6 +575,21 @@ fn check_follows_the_settings_of_the_root() {
     }
 }
 
+/// A scan does not go through a linked directory, so `check` cannot say what it holds.
+#[test]
+fn check_does_not_trust_a_linked_settings_directory() {
+    let root = tempfile::tempdir().unwrap();
+    fs::create_dir(root.path().join("elsewhere")).unwrap();
+    fs::write(
+        root.path().join("elsewhere/config.toml"),
+        "[source.crates-io]\nreplace-with = \"m\"\n",
+    )
+    .unwrap();
+    std::os::unix::fs::symlink("elsewhere", root.path().join(".cargo")).unwrap();
+    let dep = Cargo.parse_arg("acme@1.0.0").unwrap();
+    assert!(engine::foreign_by_settings(&dep, &Cargo, root.path()).is_some());
+}
+
 /// pip takes the options of the files a `requirements.txt` includes for all it installs.
 #[test]
 fn check_follows_the_requirements_of_the_root() {

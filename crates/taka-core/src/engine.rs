@@ -151,11 +151,9 @@ pub fn foreign_by_settings(
         let path = path.as_path();
         // A scan does not go through a linked directory: such a file stays not read.
         let linked = |above: &Path| !above.as_os_str().is_empty() && root.join(above).is_symlink();
-        if path.ancestors().skip(1).any(linked) {
-            continue;
-        }
         let content = match read_text_up_to(&root.join(path), ecosystem.max_bytes(path)) {
             Err(error) if error.kind() == ErrorKind::NotFound => continue,
+            _ if path.ancestors().skip(1).any(linked) => Err("symlinks are not followed".into()),
             read => read.map_err(|error| error.to_string()),
         };
         let file = extracted(path, content);

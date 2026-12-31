@@ -70,18 +70,24 @@ fn without_commit(source: &str) -> &str {
     source.split_once('#').map_or(source, |(url, _)| url)
 }
 
-/// Every package with a source. Those without one are the project's own, and what they
-/// name is direct.
-pub(super) fn lockfile(path: &Path, content: &str) -> Result<Vec<Dependency>, String> {
+/// Every package with a source, and those `outside` names: without a source they are locked
+/// from a path, here one that leaves the scanned root. The others without a source are the
+/// project's own, and what they name is direct.
+pub(super) fn lockfile(
+    path: &Path,
+    content: &str,
+    outside: &BTreeSet<String>,
+) -> Result<Vec<Dependency>, String> {
     let lock: Lock = toml_document(content)?;
     match lock.version {
         Some(3 | 4) => {}
         Some(other) => return Err(format!("lockfile version {other} is not read")),
         None => return Err("a lockfile without `version` (1 or 2) is not read".into()),
     }
+    let own = |p: &&Locked| p.source.is_none() && !outside.contains(p.name.get_ref());
     // Written `name`, `name version` or `name version (source)`, as short as is unambiguous.
     let mut direct = BTreeSet::new();
-    for package in lock.package.iter().filter(|p| p.source.is_none()) {
+    for package in lock.package.iter().filter(own) {
         for named in &package.dependencies {
             let mut parts = named.split(' ');
             let name = parts.next().unwrap_or_default();
@@ -91,7 +97,11 @@ pub(super) fn lockfile(path: &Path, content: &str) -> Result<Vec<Dependency>, St
         }
     }
     let found = lock.package.iter().filter_map(|package| {
-        let source = package.source.as_deref()?;
+        if own(&package) {
+            return None;
+        }
+        // Empty for a path.
+        let source = package.source.as_deref().unwrap_or_default();
         let name = package.name.get_ref().as_str();
         let version = package.version.as_str();
         let line = line_at(content, package.name.span().start);
@@ -147,6 +157,71 @@ fn inside(dir: &Path, relative: &str) -> bool {
     })
 }
 
+fn from_registry_or_git(spec: &Value) -> bool {
+    let elsewhere = ["git", "registry", "registry-index"];
+    elsewhere.iter().any(|field| spec.get(field).is_some())
+}
+
+fn leaves_root(dir: &Path, spec: &Value) -> bool {
+    let path = spec.get("path").and_then(Value::as_str);
+    path.is_some_and(|path| !inside(dir, path))
+}
+
+/// The entries of a table that may not be there.
+fn entries(table: Option<&Value>) -> impl Iterator<Item = (&String, &Value)> {
+    table.and_then(Value::as_table).into_iter().flatten()
+}
+
+/// Names a manifest or configuration takes from somewhere taka cannot judge, each with the
+/// directory it says so from.
+#[derive(Default)]
+struct Elsewhere {
+    /// By `[patch]` or `[replace]`: declarations of these names are foreign.
+    patched: Vec<(PathBuf, String)>,
+    /// By a path that leaves the scanned root: a lock file has no source for these.
+    outside: Vec<(PathBuf, String)>,
+}
+
+impl Elsewhere {
+    /// Adds what `content`, a manifest or configuration, says for the directory `dir`.
+    fn read(&mut self, dir: &Path, content: &str) {
+        let Ok(file) = toml_document::<toml::Table>(content) else {
+            return;
+        };
+        let name_of = |key: &str, spec: &Value| {
+            let renamed = spec.get("package").and_then(Value::as_str);
+            // A `[replace]` key is `name:version`, maybe after a `url#`.
+            let key = key.rsplit('#').next().unwrap_or(key);
+            let key = key.split([':', '@']).next().unwrap_or(key);
+            renamed.unwrap_or(key).to_string()
+        };
+
+        let tables = entries(file.get("target")).map(|(_, target)| target.as_table());
+        let workspace = file.get("workspace").and_then(Value::as_table);
+        for table in tables.chain([Some(&file), workspace]).flatten() {
+            for kind in ["dependencies", "dev-dependencies", "build-dependencies"] {
+                for (key, spec) in entries(table.get(kind)) {
+                    if !from_registry_or_git(spec) && leaves_root(dir, spec) {
+                        self.outside.push((dir.into(), name_of(key, spec)));
+                    }
+                }
+            }
+        }
+
+        let patches = entries(file.get("patch"));
+        let patches = patches.flat_map(|(_, of)| entries(Some(of)));
+        for (key, spec) in patches.chain(entries(file.get("replace"))) {
+            let outside = leaves_root(dir, spec);
+            if outside {
+                self.outside.push((dir.into(), name_of(key, spec)));
+            }
+            if outside || from_registry_or_git(spec) {
+                self.patched.push((dir.into(), name_of(key, spec)));
+            }
+        }
+    }
+}
+
 /// Every declaration but those of the project's own code. A version is known only when the
 /// requirement is exact.
 pub(super) fn manifest(path: &Path, content: &str) -> Result<Vec<Dependency>, String> {
@@ -160,10 +235,9 @@ pub(super) fn manifest(path: &Path, content: &str) -> Result<Vec<Dependency>, St
         .flatten()
         .filter_map(|(key, spec)| {
             let text = |field: &str| spec.get(field).and_then(Value::as_str);
-            let elsewhere = ["git", "registry", "registry-index"];
-            let mut foreign = elsewhere.iter().any(|f| spec.get(f).is_some());
-            if let Some(local) = text("path").filter(|_| !foreign) {
-                if inside(dir, local) {
+            let mut foreign = from_registry_or_git(&spec);
+            if !foreign && text("path").is_some() {
+                if !leaves_root(dir, &spec) {
                     return None;
                 }
                 foreign = true;
@@ -240,21 +314,36 @@ fn locked_as(declared: &Dependency, locked: &[Dependency]) -> Vec<usize> {
 
 /// The lock file of a manifest's own directory, else of a workspace above that lists it,
 /// gives its direct dependencies their manifest line; the declarations it covers are then
-/// left out. Under a replaced crates.io, what no lock file covers is foreign.
+/// left out. Under a replaced crates.io, what no lock file covers is foreign; so is a patched
+/// declaration, under the directory of the patch.
 pub(super) fn pair(files: &mut [ExtractedFile]) {
     // The first manifest to declare a dependency gives its place.
     files.sort_by(|a, b| a.path.cmp(&b.path));
     let dir_of = |path: &Path| path.parent().map(PathBuf::from).unwrap_or_default();
     let mut locks = BTreeMap::new();
     let mut replaced = Vec::new();
+    let mut elsewhere = Elsewhere::default();
     for (index, file) in files.iter().enumerate() {
         if file.path.ends_with(LOCK) && file.dependencies.is_ok() {
             locks.insert(dir_of(&file.path), (index, members(&file.content)));
+        } else if file.path.ends_with(MANIFEST) {
+            elsewhere.read(&dir_of(&file.path), &file.content);
         } else if is_config(&file.path) {
+            // Its paths start beside `.cargo`.
+            let dir = dir_of(&dir_of(&file.path));
+            elsewhere.read(&dir, &file.content);
             // One that cannot be read may replace it too.
             if replaces_crates_io(&file.content).unwrap_or(true) || file.dependencies.is_err() {
-                replaced.push(dir_of(&dir_of(&file.path)));
+                replaced.push(dir);
             }
+        }
+    }
+    for (dir, (index, _)) in &locks {
+        let under = elsewhere.outside.iter().filter(|(d, _)| d.starts_with(dir));
+        let outside: BTreeSet<String> = under.map(|(_, name)| name.clone()).collect();
+        if !outside.is_empty() {
+            let file = &mut files[*index];
+            file.dependencies = lockfile(&file.path, &file.content, &outside);
         }
     }
     for index in 0..files.len() {
@@ -276,6 +365,11 @@ pub(super) fn pair(files: &mut [ExtractedFile]) {
         let under_replaced = replaced.iter().any(|r| dir.starts_with(r));
         let mut left = Vec::new();
         for mut dep in declared {
+            let patched = elsewhere.patched.iter();
+            let mut patched = patched.filter(|(d, _)| dir.starts_with(d));
+            if patched.any(|(_, name)| same_crate(name, &dep.name)) {
+                dep.foreign = Some(FOREIGN.into());
+            }
             if let Some(lock) = lock {
                 let lock_path = files[lock].path.clone();
                 if let Ok(locked) = &mut files[lock].dependencies {

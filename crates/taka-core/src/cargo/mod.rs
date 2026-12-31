@@ -82,7 +82,7 @@ impl Ecosystem for Cargo {
             files::replaces_crates_io(content)?;
             Ok(Vec::new())
         } else if path.ends_with(files::LOCK) {
-            files::lockfile(path, content)
+            files::lockfile(path, content, &Default::default())
         } else {
             files::manifest(path, content)
         }

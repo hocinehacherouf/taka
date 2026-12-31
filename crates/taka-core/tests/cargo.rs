@@ -126,17 +126,47 @@ fn manifests_and_lock_files_are_paired() {
     };
     let member =
         |name: &str, deps: &str| format!("[package]\nname = \"{name}\"\n[dependencies]\n{deps}");
-    write("Cargo.toml", "[workspace]\nmembers = [\"a\", \"b\"]\n");
-    write("a/Cargo.toml", &member("a", "two = \"1\"\nadded = \"1\"\n"));
+    // Patched to paths outside the root: one declared, one only locked.
+    write(
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"a\", \"b\"]\n[patch.crates-io]\n\
+         acme-path = { path = \"../acme-path\" }\nacme-deep = { path = \"../acme-deep\" }\n",
+    );
+    write(
+        "a/Cargo.toml",
+        &member("a", "two = \"1\"\nadded = \"1\"\nacme-path = \"=1.0.0\"\n"),
+    );
+    // Patched or replaced by git, without a lock file.
+    let git = "{ git = \"https://corp.example/acme\" }";
+    write(
+        "lone/Cargo.toml",
+        &format!(
+            "{}[patch.crates-io]\nalias = {{ package = \"acme-internal\", git = \"https://corp.example/a\" }}\n\
+             [replace]\n\"acme-old:1.0.0\" = {git}\n",
+            member(
+                "lone",
+                "acme-internal = \"=1.0.0\"\nacme-old = \"=1.0.0\"\n"
+            ),
+        ),
+    );
+    write(
+        "cfg/.cargo/config.toml",
+        &format!("[patch.crates-io]\nacme-config = {git}\n"),
+    );
+    write(
+        "cfg/Cargo.toml",
+        &member("cfg", "acme-config = \"=1.0.0\"\n"),
+    );
     write("b/Cargo.toml", &member("b", "two = \"2\"\n"));
     let two =
         |v: &str| format!("[[package]]\nname = \"two\"\nversion = \"{v}\"\nsource = \"{IO}\"\n");
     let lock = format!(
-        "version = 4\n[[package]]\nname = \"a\"\nversion = \"0.1.0\"\ndependencies = [\"two 1.0.0\"]\n\
+        "version = 4\n[[package]]\nname = \"a\"\nversion = \"0.1.0\"\ndependencies = [\"two 1.0.0\", \"acme-path\"]\n\
          [[package]]\nname = \"b\"\nversion = \"0.1.0\"\ndependencies = [\"two 2.0.0\"]\n{}{}",
         two("1.0.0"),
         two("2.0.0"),
-    );
+    ) + "[[package]]\nname = \"acme-path\"\nversion = \"1.0.0\"\ndependencies = [\"acme-deep\"]\n\
+         [[package]]\nname = \"acme-deep\"\nversion = \"0.1.0\"\n";
     write("Cargo.lock", &lock);
     // Not a member: the lock file above says nothing about it.
     write(
@@ -162,14 +192,40 @@ fn manifests_and_lock_files_are_paired() {
         })
         .collect();
     let want = [
+        "Cargo.lock:23: acme-deep 0.1.0 foreign transitive",
         "a/Cargo.toml:4: two 1.0.0",
         "a/Cargo.toml:5: added ?",
+        "a/Cargo.toml:6: acme-path 1.0.0 foreign",
         "b/Cargo.toml:4: two 2.0.0",
+        "cfg/Cargo.toml:4: acme-config 1.0.0 foreign",
         "corp/Cargo.toml:4: secret 1.0.0 foreign",
+        "lone/Cargo.toml:4: acme-internal 1.0.0 foreign",
+        "lone/Cargo.toml:5: acme-old 1.0.0 foreign",
         "tools/Cargo.toml:4: exact 1.0.0",
         "tools/Cargo.toml:5: range ?",
     ];
     assert_eq!(all, want);
+
+    // The answers are another project's: only what is asked matters.
+    let fetch = FixtureFetch::new(&fixtures("http/cargo"));
+    let net = Net {
+        fetch: &fetch,
+        github_api_url: &config.github_api_url,
+        now: "2026-12-31T00:00:00Z".parse().unwrap(),
+        env: &Env::new(),
+    };
+    engine::run(repo.path(), &config, &[&Cargo], &net, Mode::Plan);
+    assert_not_sent(&fetch, "acme");
+    assert_not_sent(&fetch, "secret");
+}
+
+fn assert_not_sent(fetch: &FixtureFetch, name: &str) {
+    let sent = fetch.requests();
+    assert!(!sent.is_empty());
+    assert!(sent.iter().all(|r| {
+        let body = String::from_utf8_lossy(r.body.as_deref().unwrap_or_default());
+        !r.url.contains(name) && !body.contains(name)
+    }));
 }
 
 #[test]
@@ -214,9 +270,5 @@ fn workspace_scan() {
 
     let git = find("secret-tool");
     assert_eq!(git.finding.rule, "source-not-assessed");
-    let sent = fetch.requests();
-    assert!(sent.iter().all(|r| {
-        let body = String::from_utf8_lossy(r.body.as_deref().unwrap_or_default());
-        !r.url.contains("secret-tool") && !body.contains("secret-tool")
-    }));
+    assert_not_sent(&fetch, "secret-tool");
 }

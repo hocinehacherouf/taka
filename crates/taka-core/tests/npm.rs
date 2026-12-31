@@ -356,6 +356,26 @@ fn settings_beside_a_lockfile_reach_the_manifests_below() {
     }
 }
 
+/// Even a scope that another file sends to npm may be private there.
+#[test]
+fn unread_settings_keep_every_name_home() {
+    let found = read(&[
+        (
+            "pnpm-workspace.yaml",
+            "registries:\n  '@acme': https://registry.npmjs.org/\n",
+        ),
+        ("app/pnpm-workspace.yaml", "["),
+        (
+            "app/package.json",
+            r#"{"dependencies": {"@acme/private": "1.0.0"}}"#,
+        ),
+    ]);
+    assert_eq!(
+        found.dependencies.iter().map(line).collect::<Vec<_>>(),
+        ["app/package.json:1 @acme/private 1.0.0 foreign"]
+    );
+}
+
 /// A bundled package is no more public than what bundles it.
 #[test]
 fn bundled_packages_follow_their_parent() {

@@ -179,6 +179,7 @@ fn apply_registries<'a>(
     dependencies: impl IntoIterator<Item = &'a mut Dependency>,
 ) {
     let (mut npmrc, mut workspace) = (Registries::new(), Registries::new());
+    let mut unread = false;
     // The nearest comes last, so that it wins.
     let dirs: Vec<&Path> = dir.ancestors().collect();
     for dir in dirs.into_iter().rev() {
@@ -194,10 +195,7 @@ fn apply_registries<'a>(
                 } else {
                     read_workspace(&file.content, &mut workspace).is_ok()
                 };
-            // It may name a private registry: no name is sent.
-            if !read {
-                workspace.insert(String::new(), false);
-            }
+            unread |= !read;
         }
     }
     for dep in dependencies {
@@ -206,7 +204,8 @@ fn apply_registries<'a>(
             let scoped = scope.and_then(|scope| registries.get(scope));
             scoped.or_else(|| registries.get("")) == Some(&false)
         });
-        if elsewhere {
+        // An unread file may name a private registry for any name: none is sent.
+        if unread || elsewhere {
             dep.foreign = Some(NOT_NPM.into());
         }
     }

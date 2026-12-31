@@ -527,8 +527,12 @@ fn check_follows_the_settings_of_the_root() {
     for (path, content) in [
         (".npmrc", "@acme:registry=https://npm.acme.example/\n"),
         (
+            "requirements.txt",
+            "acme-line @ git+https://example.com/l\n",
+        ),
+        (
             "Cargo.toml",
-            "[dependencies]\nacme-path = { path = \"crates/a\" }\n[patch.crates-io]\nacme_internal = { git = \"https://example.com/a\" }\nacme-patch = { path = \"vendor/p\" }\n",
+            "[dependencies]\nacme-git = { git = \"https://example.com/g\" }\nacme-path = { path = \"crates/a\" }\n[patch.crates-io]\nacme_internal = { git = \"https://example.com/a\" }\nacme-patch = { path = \"vendor/p\" }\n",
         ),
         (
             "pyproject.toml",
@@ -545,7 +549,7 @@ fn check_follows_the_settings_of_the_root() {
     .unwrap();
     let config = config::load(root.path(), None).unwrap();
     let npm = Npm::default();
-    let cases: [(&dyn Ecosystem, &str, bool); 13] = [
+    let cases: [(&dyn Ecosystem, &str, bool); 15] = [
         (&npm, "gitted@1.0.0", true),
         (&npm, "aliased@1.0.0", true),
         (&npm, "own@1.0.0", true),
@@ -553,11 +557,13 @@ fn check_follows_the_settings_of_the_root() {
         (&npm, "@acme/secret@1.0.0", true),
         (&npm, "left-pad@1.0.0", false),
         (&Cargo, "acme_internal@1.0.0", true),
+        (&Cargo, "acme_git@1.0.0", true),
         (&Cargo, "acme_path@1.0.0", true),
         (&Cargo, "acme-patch@1.0.0", true),
         (&Cargo, "serde@1.0.0", false),
         (&Pypi, "private-thing==1.0.0", true),
         (&Pypi, "sibling==1.0.0", true),
+        (&Pypi, "acme-line==1.0.0", true),
         (&Pypi, "requests==2.32.0", false),
     ];
     for (ecosystem, arg, foreign) in cases {

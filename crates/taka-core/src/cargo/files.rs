@@ -204,27 +204,27 @@ pub(super) fn around(content: &str, name: &str, version: &str) -> Result<Around,
     })
 }
 
-type Table = BTreeMap<Spanned<String>, Value>;
+pub(super) type Table = BTreeMap<Spanned<String>, Value>;
 
 #[derive(Deserialize)]
-struct Tables {
+pub(super) struct Tables {
     #[serde(default)]
-    dependencies: Table,
+    pub(super) dependencies: Table,
     #[serde(default, rename = "dev-dependencies", alias = "dev_dependencies")]
-    dev: Table,
+    pub(super) dev: Table,
     #[serde(default, rename = "build-dependencies", alias = "build_dependencies")]
-    build: Table,
+    pub(super) build: Table,
 }
 
 /// The rest of a manifest. `serde(flatten)` would lose the places `Spanned` gives.
 #[derive(Deserialize)]
-struct Manifest {
+pub(super) struct Manifest {
     #[serde(default)]
-    target: BTreeMap<String, Tables>,
-    workspace: Option<Tables>,
+    pub(super) target: BTreeMap<String, Tables>,
+    pub(super) workspace: Option<Tables>,
 }
 
-fn from_registry_or_git(spec: &Value) -> bool {
+pub(super) fn from_registry_or_git(spec: &Value) -> bool {
     // `crates-io` is the name cargo gives crates.io itself.
     let registry = spec.get("registry");
     registry.is_some_and(|name| name.as_str() != Some("crates-io"))

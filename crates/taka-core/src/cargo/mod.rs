@@ -1,6 +1,8 @@
 //! Rust crates used by Cargo.
 
 mod files;
+#[cfg_attr(not(test), expect(dead_code))]
+mod graph;
 mod lock;
 
 use std::collections::BTreeMap;
@@ -51,8 +53,8 @@ struct IndexDep {
     kind: Option<String>,
     #[serde(default)]
     optional: bool,
-    #[serde(default)]
-    default_features: bool,
+    /// On when left out.
+    default_features: Option<bool>,
     #[serde(default)]
     features: Vec<String>,
     target: Option<String>,

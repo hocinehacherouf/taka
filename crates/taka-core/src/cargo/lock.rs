@@ -16,7 +16,7 @@ pub(super) struct Id {
 
 impl Id {
     /// `name version`, as a [`LockChange`] names a package.
-    fn label(&self) -> String {
+    pub fn label(&self) -> String {
         format!("{} {}", self.name, self.version)
     }
 }
@@ -35,12 +35,12 @@ pub(super) struct Lock {
     ending: &'static str,
 }
 
-fn version_of(text: &str) -> Result<semver::Version, String> {
+pub(super) fn version_of(text: &str) -> Result<semver::Version, String> {
     semver::Version::parse(text).map_err(|_| format!("`{text}` is not a version"))
 }
 
 /// Cargo locks one version of a crate per range: a major, or under 0 a minor or a patch.
-fn range(version: &semver::Version) -> (u64, u64, u64) {
+pub(super) fn range(version: &semver::Version) -> (u64, u64, u64) {
     match (version.major, version.minor) {
         (0, 0) => (0, 0, version.patch),
         (0, minor) => (0, minor, 0),

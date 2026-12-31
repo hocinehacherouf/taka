@@ -204,6 +204,18 @@ fn manifests_and_lock_files_are_paired() {
 
     // A `paths` override builds a local checkout under the registry's identity.
     write("over/.cargo/config.toml", "paths = [\"../../acme-over\"]\n");
+    // Settings taka does not see in full, by inclusion or unreadable, may override too.
+    for (dir, settings) in [("inc", "include = [\"more.toml\"]\n"), ("bad", "=\n")] {
+        write(&format!("{dir}/.cargo/config.toml"), settings);
+        write(&format!("{dir}/Cargo.toml"), &member(dir, ""));
+        write(
+            &format!("{dir}/Cargo.lock"),
+            &format!(
+                "version = 4\n[[package]]\nname = \"{dir}\"\nversion = \"0.1.0\"\n\
+                 [[package]]\nname = \"acme-{dir}\"\nversion = \"1.0.0\"\nsource = \"{IO}\"\n"
+            ),
+        );
+    }
     write("over/Cargo.toml", &member("over", "bar = \"1\"\n"));
     write(
         "over/Cargo.lock",
@@ -215,7 +227,8 @@ fn manifests_and_lock_files_are_paired() {
 
     let config = config::load(repo.path(), None).unwrap();
     let found = discover(repo.path(), &config, &[&Cargo]);
-    assert!(found.errors.is_empty(), "{:?}", found.errors);
+    // Only the unreadable configuration.
+    assert_eq!(found.errors.len(), 1, "{:?}", found.errors);
     let all: Vec<_> = found
         .dependencies
         .iter()
@@ -231,8 +244,10 @@ fn manifests_and_lock_files_are_paired() {
         "a/Cargo.toml:5: added ?",
         "a/Cargo.toml:6: acme-path 1.0.0 foreign",
         "b/Cargo.toml:4: two 2.0.0",
+        "bad/Cargo.lock:6: acme-bad 1.0.0 foreign transitive",
         "cfg/Cargo.toml:4: acme-config 1.0.0 foreign",
         "corp/Cargo.toml:4: secret 1.0.0 foreign",
+        "inc/Cargo.lock:6: acme-inc 1.0.0 foreign transitive",
         "lone/Cargo.toml:4: acme-internal 1.0.0 foreign",
         "lone/Cargo.toml:5: acme-old 1.0.0 foreign",
         "over/Cargo.toml:4: bar 1.0.0 foreign",

@@ -48,8 +48,9 @@ private registries.
   taka does not read them. Inside the scanned directory, `.npmrc`, `pnpm-workspace.yaml`,
   `.cargo/config.toml`, `uv.toml`, `pip.conf` and `pip.ini` hold for all below them, and the
   index options of a `pyproject.toml` for the requirements files below it. When one
-  of them, an included requirements file or a manifest above cannot be read, the packages that
-  depend on it are `source-not-assessed` and their names are not sent.
+  of them, an included requirements file or a manifest above cannot be read, or a
+  `.cargo/config.toml` uses `include`, the packages that depend on it are
+  `source-not-assessed` and their names are not sent.
 - A package from git, a URL, a path outside the scanned directory or another registry, or
   under a Cargo `paths` override, is not judged: it is `review` (`source-not-assessed`).
 - Code of the project itself (workspace members, local paths inside it) is not judged.

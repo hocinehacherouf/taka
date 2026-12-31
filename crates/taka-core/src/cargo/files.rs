@@ -248,9 +248,11 @@ pub(super) fn manifest(path: &Path, content: &str) -> Result<Vec<Dependency>, St
     Ok(found.collect())
 }
 
-/// Whether a configuration builds packages from local directories in place of the locked ones.
-fn overrides_paths(content: &str) -> bool {
-    toml_document::<toml::Table>(content).is_ok_and(|config| config.contains_key("paths"))
+/// Whether a configuration may build other code than the locked one: it overrides paths, or
+/// includes a file, which taka does not read and which could.
+fn may_override(content: &str) -> bool {
+    let config = toml_document::<toml::Table>(content);
+    config.is_ok_and(|c| c.contains_key("paths") || c.contains_key("include"))
 }
 
 /// Whether a configuration takes crates.io elsewhere, overrides paths, or includes a file, which taka does not
@@ -352,7 +354,8 @@ pub(super) fn pair(files: &mut [ExtractedFile]) {
             if replaces_crates_io(&file.content).unwrap_or(true) || file.dependencies.is_err() {
                 replaced.push(dir.clone());
             }
-            if overrides_paths(&file.content) {
+            // One that cannot be read may override too.
+            if file.dependencies.is_err() || may_override(&file.content) {
                 overridden.push(dir);
             }
         }
@@ -367,7 +370,7 @@ pub(super) fn pair(files: &mut [ExtractedFile]) {
             let file = &mut files[*index];
             file.dependencies = lockfile(&file.path, &file.content, &outside);
         }
-        // The lock file keeps the registry's source for what `paths` replaces.
+        // The lock file keeps the registry's source for what a configuration overrides.
         if overridden.iter().any(|o| dir.starts_with(o))
             && let Ok(locked) = &mut files[*index].dependencies
         {

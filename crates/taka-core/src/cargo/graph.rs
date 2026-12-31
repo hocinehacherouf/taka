@@ -954,6 +954,7 @@ mod tests {
         let ds = "\nd 1.0.0\nd 2.0.0\nd 2.1.0\nd 3.0.0";
         let feature = r#"{"deps":[{"name":"d","req":"^1","features":["f"]}]}"#;
         let d_feature = "\nd 1.0.0 {\"deps\":[{\"name\":\"o\",\"req\":\"^1\",\"optional\":true}],\"features\":{\"f\":[\"o\"]}}\no 1.0.0";
+        let o_slash_g = r#"{"deps":[{"name":"o","req":"^1","optional":true},{"name":"z","req":"^1","optional":true}],"features":{"f":["o/g"],"o":["dep:o","k"],"k":["dep:z"]}}"#;
         type Lists<'a> = [&'a [&'a str]; 3];
         let rows: Vec<(&str, &str, String, Result<Lists, &str>)> = vec![
             (p, with_d, from_to(needs_d, needs_d, d), Ok([&[], &[], &[]])),
@@ -1004,6 +1005,17 @@ mod tests {
                 with_d,
                 from_to("{}", "{}", d),
                 Err("taka does not resolve this lock file as cargo does: the dependencies of p"),
+            ),
+            // `o/g` turns on the feature `o` too, which takes `z`.
+            (
+                "p = { version = \"1\", features = [\"f\"] }",
+                "*app 0.1.0:p\no 1.0.0:\np 1.0.0:o,z\nz 1.0.0:",
+                from_to(
+                    o_slash_g,
+                    o_slash_g,
+                    "\no 1.0.0 {\"features\":{\"g\":[]}}\nz 1.0.0",
+                ),
+                Ok([&[], &[], &[]]),
             ),
         ];
         for (dependencies, lock, lines, expected) in rows {

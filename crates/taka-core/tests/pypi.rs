@@ -100,6 +100,10 @@ under==6.0 # via requests
     assert!(!format!("{deps:?}").contains("token"));
     assert_eq!(deps[1].reference.pin_source, Some(PinSource::Inline));
 
+    // A comment line ends a continuation, so the option after it holds.
+    let content = "a==1.0 \\\n# note \\\n--index-url https://example.com/simple\n";
+    assert_eq!(said("requirements.txt", content), ["1 a 1.0 foreign"]);
+
     // Another index anywhere in the file: no name of it is told to PyPI.
     for option in [
         "--index-url https://example.com/simple",

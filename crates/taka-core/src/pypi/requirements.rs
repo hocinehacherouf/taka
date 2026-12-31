@@ -98,13 +98,18 @@ fn logical_lines(content: &str) -> impl Iterator<Item = (u32, String)> {
     let mut lines = (1..).zip(content.trim_start_matches('\u{feff}').lines());
     std::iter::from_fn(move || {
         let (number, first) = lines.next()?;
+        let comment = |line: &str| line.trim_start().starts_with('#');
         let mut text = first.to_string();
-        while !text.trim_start().starts_with('#') && text.ends_with('\\') {
+        let mut last = first;
+        // As pip joins them: a comment line ends a continuation, after a space of its own.
+        while !comment(last) && last.ends_with('\\') {
             text.pop();
-            match lines.next() {
-                Some((_, next)) => text.push_str(next),
-                None => break,
+            let Some((_, next)) = lines.next() else { break };
+            if comment(next) {
+                text.push(' ');
             }
+            text.push_str(next);
+            last = next;
         }
         Some((number, text))
     })

@@ -507,7 +507,7 @@ fn world() -> World {
 fn relocks_refuses() {
     type Case = (&'static str, fn(&mut World));
     // What the reason names, or nothing when the update is still accepted.
-    let cases: [Case; 26] = [
+    let cases: [Case; 27] = [
         ("", |_| {}),
         // Neither a dev-dependency nor an order is a difference.
         ("", |w| {
@@ -533,6 +533,14 @@ fn relocks_refuses() {
             w.e["deps"][0]["package"] = json!("p");
         }),
         ("not from crates.io", |w| w.foreign = true),
+        ("more than 1,000 dependents", |w| {
+            for n in 0..1000 {
+                w.lock += &format!(
+                    "[[package]]\nname = \"e{n}\"\nversion = \"1.0.0\"\nsource = \"{IO}\"\n\
+                     dependencies = [\"p\"]\n\n"
+                );
+            }
+        }),
         ("unread manifest", |w| w.declared = Err("unread manifest")),
         ("`=1.0.0`, which does not admit 1.0.1", |w| {
             w.declared = Ok(vec!["=1.0.0"])

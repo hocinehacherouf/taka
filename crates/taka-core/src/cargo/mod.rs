@@ -144,6 +144,12 @@ fn unchanged(dep: &Dependency, lock: &str, version: &str, net: &Net) -> Result<(
         return Err(files::FOREIGN.into());
     }
     let around = files::around(lock, name, old)?;
+    // Each dependent is one index fetch, and a crafted lock file can list thousands.
+    //
+    // shortcut: at most 1,000 dependents. Raise it if a real workspace locks more.
+    if around.dependents.len() > 1000 {
+        return Err(format!("more than 1,000 dependents of {name} {old}"));
+    }
 
     let fetched = |name: &str| index(name, net).map_err(|e| format!("{name}: {e}"));
     let lines = fetched(name)?;

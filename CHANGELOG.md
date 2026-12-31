@@ -8,12 +8,13 @@ Each breaking change is listed here.
 - `scan`, `plan` and `check` read Cargo, npm, pnpm, pip and uv projects. The ecosystems
   `cargo`, `npm` and `pypi` are enabled by default. Locked transitive packages are checked
   against advisories only. `apply` does not write the files of npm, pnpm, pip or uv yet.
-- `plan` and `apply` write `Cargo.lock` for updates that the requirement already allows and
-  that move no other package: the updated entry may gain or lose dependencies, and packages that
-  nothing needs any more are removed. The whole lock file is checked against the manifests and
-  the crates.io index. A plan edit of a lock file has `lock`, the packages the entry now names
-  and no longer does, and those removed. A Cargo dependency paired with a lock file has `locked`
-  in the JSON report.
+- `plan` and `apply` write `Cargo.lock` for updates that the requirement already allows. Packages
+  may move within their range, be added (at most 20 in all for one update) or be removed. Only a
+  version that `check` allows enters, whatever `--accept` says. The whole lock file is checked
+  against the manifests and the crates.io index. A plan edit of a lock file has `lock`: the
+  dependencies the updated entry gains and loses, the other entries that change and the packages
+  removed. The report lists the entering versions in `entering`, and a Cargo dependency paired with
+  a lock file has `locked`.
 - New fact `withdrawn` (yanked or deprecated). The presets send it to `review`.
 - The JSON report summary has `advisories_only`, and a report can show the rule
   `source-not-assessed`.

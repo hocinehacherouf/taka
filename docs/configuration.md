@@ -132,7 +132,25 @@ The plan is the `plan` field of the JSON report: `files` (with their SHA-256), `
 (the line `before` and `after`) and `skipped`. An update of `Cargo.lock` is at the
 entry's `name` line, which does not change. Its `lock` names, as `name version`, the packages the
 entry depends on from now on (`added`), those it no longer does (`dropped`) and the entries that go
-(`removed`); `files` then has every manifest the lock file covers too. In the report, a Cargo dependency paired with a
+(`removed`); `files` then has every manifest the lock file covers too.
+
+The other entries that change are in `lock.entries`, sorted by name and version, each with:
+
+- `name` and `version`, the version locked from now on;
+- `from`, the version locked before, absent for a package that is added;
+- `checksum`, absent when the version stays;
+- `added` and `dropped`, the dependencies it gains and loses. What names a package that moves
+  follows it, so these list only what changes beyond that.
+
+The report also has `entering`, next to `dependencies` and absent when empty: each version that
+the edits bring into a lock file beside the updated package, judged as `taka check` judges it.
+Such a version is judged by the `on: current` rules and by the `on: candidate` rules on its `age`,
+`vulnerabilities`, `malicious` and `exploited`, so rules on `update_type`,
+`introduces_vulnerability` and `fixes.exploited` do not apply to it. Only an `allow` one enters,
+`--accept` or not. A plan file can be edited to pick another version in range, which `apply` cannot
+judge: trust it as you would a pull request.
+
+In the report, a Cargo dependency paired with a
 lock file has `locked`: where the lock file names it (`at`) and what declares it
 (`declared`, or why that is not known). Read it like a diff: whoever can edit it
 can point an edit at another version. `--out` does not write through a symbolic link.
@@ -160,7 +178,8 @@ The reasons include:
   a requirement in `Cargo.toml` keeps the version out, the file and requirement to change first
   (see [Writing `Cargo.lock`](../README.md#writing-cargolock)), and one of a dependency
   without a lock file;
-- an update of a lock file that an earlier one removes, or no longer leaves possible;
+- an update of a lock file that an earlier one has already made ("moves it to" a version) or
+  removes, or no longer leaves possible;
 - any update of an npm, pnpm, pip or uv dependency: taka does not write these files yet;
 - an action to pin whose version does not start with `v`: taka only reads `# v…`
   comments, so the next scan would lose the version.
@@ -182,6 +201,11 @@ It also refuses:
 - an update of a lock file whose `lock` is not what taka computes from the file, that
   is of a transitive package, or `lock` on another kind of edit, or line edits and lock file
   updates in one file;
+- an entry of `lock.entries` that names no crate or no version written in full, is listed twice,
+  moves to an older version or out of its range, has a checksum that is not 64 lowercase
+  hexadecimal characters (or one while its version stays), adds a version already locked or a
+  second one of a range, adds a package that nothing needs, or does not give back the same
+  `lock` once applied;
 - an edit that does not match its file, is not a plain version and pin, would drop a
   pin written in the file or required by `pin`, or gives a file that does not read back
   as the plan says;

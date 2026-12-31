@@ -61,8 +61,8 @@ cargo deny check advisories licenses sources  # taka's own dependencies, see den
 
 CI also runs the referee, `scripts/referee-cargo.sh <taka binary>`: taka must change the
 `Cargo.lock` of `crates/taka-core/tests/fixtures/referee/cargo`, removing a package that nothing
-needs any more, and real cargo must accept the result and leave it byte for byte (it needs the
-network and `jq`).
+needs any more, and moving one and adding another that an update brings in, and real cargo must
+accept the result and leave it byte for byte (it needs the network and `jq`).
 
 A report snapshot lives in `crates/taka-core/tests/snapshots/`. When a test shows a change
 you meant to make, read the diff and accept it with `cargo insta accept`

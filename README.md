@@ -15,7 +15,7 @@ Only `apply` changes files, and only the dependency references a plan lists.
 | --- | --- | --- | --- | --- |
 | Docker | `Dockerfile`, Compose files, images named in workflows and actions | the registry of each image | yes | yes |
 | GitHub Actions | workflows, `action.yml`, `actions.lock` | GitHub | yes | yes, not while there is an `actions.lock` |
-| Cargo | `Cargo.toml`, `Cargo.lock` (versions 3 and 4), `.cargo/config.toml` | crates.io | yes | `Cargo.lock` only, for [updates that move no other package](#writing-cargolock) |
+| Cargo | `Cargo.toml`, `Cargo.lock` (versions 3 and 4), `.cargo/config.toml` | crates.io | yes | `Cargo.lock` only, for [updates that `Cargo.toml` already allows](#writing-cargolock) |
 | npm | `package.json`, `package-lock.json` and `npm-shrinkwrap.json` (lockfileVersion 2 and 3), `.npmrc` | registry.npmjs.org | yes | not yet |
 | pnpm | `package.json`, `pnpm-lock.yaml` (lockfileVersion 6.x, 9.x and 13.0), `pnpm-workspace.yaml`, `.npmrc` | registry.npmjs.org | yes | not yet |
 | pip | `requirements*.txt`, `requirements/*.txt`, `constraints*.txt`, `pip.conf` and `pip.ini` (these three for their index options only) | pypi.org | yes | not yet |
@@ -38,17 +38,30 @@ private registries.
 ### Writing `Cargo.lock`
 
 taka writes `Cargo.lock`, without running cargo, for updates that the requirement in
-`Cargo.toml` already allows and that move no other package. It writes the version, the checksum,
-the list of what the updated package depends on and the lines that name it, and removes the
-packages that nothing needs any more. No other package changes version and none is added. Before
-writing, taka checks the whole lock file, before and after the update, against the manifests and the
-crates.io index. About 40% of in-range updates pass today. The next step, packages that move with
-the update and packages that are added, is what brings most of the rest.
+`Cargo.toml` already allows. It writes the version, the checksum, the list of what the updated
+package depends on and the lines that name it, and removes the packages that nothing needs any
+more. It also moves the packages that have to move with the update, each within its own range
+(the same major version; under 1.0, the same minor or patch) and never to an older version, and
+adds those the update needs: at most 20 in all for one update. Before writing, taka checks the
+whole lock file, before and after the update, against the manifests and the crates.io index.
+About 9 in 10 of the updates whose own version the policy allows are written.
 
-An update that needs one of those is skipped with the reason and, in most cases, the cargo command
-that does it. When a requirement in `Cargo.toml` is what keeps the version out, change it first:
-`Cargo.toml` is never written, and the newest allowed version that its requirement admits is
-proposed. When there is none, the newest allowed one is reported and left out.
+Every version that enters a lock file beside the updated package is judged like the package
+itself, as [`taka check`](#before-you-download) does, and only an allowed one enters. It is the
+newest such version that fits, among the 20 newest that do, and need not be the one
+`cargo update` takes. With the presets,
+a version with any known advisory never enters, even when the locked one has the same advisory,
+nor does one younger than the cooldown. Neither does a yanked one, or one that needs a newer Rust
+than the `rust-version` the project declares. `--accept` does not reach the entering versions. A
+policy that extends no preset and has no `on: current` rule that allows them lets nothing enter.
+
+An update is skipped, with the reason, when no allowed version fits, when more than 20 packages
+would have to move or be added, or when a package that does not move holds another back. The
+reason comes with the cargo command that does the update when there is one to propose: not when
+the policy or `rust-version` is why. When a requirement in `Cargo.toml` is what keeps the version
+out, change it first: `Cargo.toml` is never written, and the newest allowed version that its
+requirement admits is proposed. When there is none, the newest allowed one is reported and left
+out.
 
 No `Cargo.lock` is written, for any of its packages, when:
 
@@ -66,15 +79,20 @@ No `Cargo.lock` is written, for any of its packages, when:
 An update is also left out when the new version is yanked, or needs a newer Rust than the
 `rust-version` the project declares.
 
-`plan` prints under each lock edit the dependencies the package gains or loses and the packages
-removed. To prove an update it reads the index file of every crates.io package in the lock file:
-their names go to index.crates.io, as they already go to OSV at `scan`. Nothing is downloaded. On a
-first run with a large lock file this takes up to about 20 seconds.
+`plan` prints under each lock edit the dependencies the package gains or loses, the packages that
+move, are added or are removed, and lists each entering version with its verdict. To prove an
+update it reads the index file of every crates.io package in the lock file, and of those that
+would enter: their names go to index.crates.io and to OSV, as those of the locked packages already
+go to OSV at `scan`. Nothing is downloaded. Entering versions are judged one after the other: on
+the largest lock file measured, of 877 packages, `plan` takes about 40 seconds on a first run and
+about 7 from the cache.
 
-`apply` uses no network and recomputes the lock file only, so trust a plan file as you would a pull
-request: one that wrongly removes a package makes cargo add it again at its newest version, which
-nobody judged. Read the removals. `apply` also cannot know that the new version was yanked after
-the plan was made.
+`apply` uses no network and recomputes the lock file only, so trust a plan file as you would a
+pull request. Read the packages that move, are added and are removed, which `apply` prints. A
+hand-edited plan can pick another version in range, which `apply` cannot judge offline (cargo
+refuses a wrong checksum and drops a package that nothing needs), and one that wrongly removes a
+package makes cargo add it again at its newest version, which nobody judged. `apply` also cannot
+know that a new version was yanked after the plan was made.
 
 ### Limits of the package managers
 

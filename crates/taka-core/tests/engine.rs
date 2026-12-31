@@ -451,7 +451,7 @@ fn run_stub(lock: &str, fetch: &dyn Fetch) -> (Report, Vec<String>) {
         env: &Env::new(),
     };
     let report = engine::run(repo.path(), &config, &[&Stub], &net, Mode::Plan);
-    let plan = plan::build(repo.path(), &report, &config, &[&Stub], &[]).unwrap();
+    let plan = plan::build(repo.path(), &report, &config, &[&Stub], &[], &net).unwrap();
     (report, plan.skipped.into_iter().map(|s| s.reason).collect())
 }
 

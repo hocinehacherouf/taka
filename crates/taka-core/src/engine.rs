@@ -742,7 +742,10 @@ impl Judge<'_> {
     }
 
     fn pin(&mut self, release: &Release) -> Signal<String> {
-        if !self.pinning() && self.dep.reference.pin_source != Some(PinSource::Inline) {
+        let pinned = self.dep.reference.pin_source == Some(PinSource::Inline)
+            // An update of a lock file entry is written with its checksum.
+            || self.dep.locked.is_some();
+        if !self.pinning() && !pinned {
             return Signal::NotApplicable;
         }
         match &release.pin {

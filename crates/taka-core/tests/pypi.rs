@@ -216,7 +216,7 @@ fn plan_of(repo: &str) -> (Report, FixtureFetch, Vec<String>) {
     };
     let report = engine::run(&root, &config, &[&Pypi], &net, Mode::Plan);
     assert!(report.errors.is_empty(), "{:?}", report.errors);
-    let plan = plan::build(&root, &report, &config, &[&Pypi], &[]).unwrap();
+    let plan = plan::build(&root, &report, &config, &[&Pypi], &[], &net).unwrap();
     let skipped = plan.skipped.into_iter().map(|s| s.reason).collect();
     (report, fetch, skipped)
 }

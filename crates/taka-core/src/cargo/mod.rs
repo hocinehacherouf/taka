@@ -239,6 +239,18 @@ fn unchanged(dep: &Dependency, lock: &str, version: &str, net: &Net) -> Result<(
     Ok(())
 }
 
+/// `why` taka does not write the update, and the command that does it.
+fn with_command(dep: &Dependency, version: &str, why: String) -> String {
+    let old = dep.reference.version.as_deref().unwrap_or_default();
+    // No command from a name or version that could be more than that in a shell.
+    let is_version = |v: &str| semver::Version::parse(v).is_ok();
+    if !is_crate_name(&dep.name) || !is_version(old) || !is_version(version) {
+        return why;
+    }
+    let name = &dep.name;
+    format!("{why}; run cargo update -p {name}@{old} --precise {version}")
+}
+
 fn is_crate_name(name: &str) -> bool {
     made_of(name, "-_")
 }
@@ -408,7 +420,7 @@ impl Ecosystem for Cargo {
         version: &str,
         pin: Option<&str>,
     ) -> Result<Vec<Change>, String> {
-        files::relock(dep, lock, version, pin)
+        files::relock(dep, lock, version, pin).map_err(|why| with_command(dep, version, why))
     }
 
     fn relocks(
@@ -418,15 +430,6 @@ impl Ecosystem for Cargo {
         version: &str,
         net: &Net,
     ) -> Result<(), String> {
-        unchanged(dep, lock, version, net).map_err(|why| {
-            let old = dep.reference.version.as_deref().unwrap_or_default();
-            // No command from a name or version that could be more than that in a shell.
-            let is_version = |v: &str| semver::Version::parse(v).is_ok();
-            if !is_crate_name(&dep.name) || !is_version(old) || !is_version(version) {
-                return why;
-            }
-            let name = &dep.name;
-            format!("{why}; run cargo update -p {name}@{old} --precise {version}")
-        })
+        unchanged(dep, lock, version, net).map_err(|why| with_command(dep, version, why))
     }
 }

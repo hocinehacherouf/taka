@@ -663,7 +663,7 @@ fn planned(repo: &str, lockfile: &str, foreign: &[&str]) {
         }
     }
 
-    let plan = plan::build(&root, &report, &config, &[&Npm::default()], &[]).unwrap();
+    let plan = plan::build(&root, &report, &config, &[&Npm::default()], &[], &net).unwrap();
     assert!(plan.edits.is_empty());
     let reason = format!("taka does not write {lockfile} yet");
     assert!(

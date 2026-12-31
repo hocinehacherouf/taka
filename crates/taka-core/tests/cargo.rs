@@ -10,9 +10,11 @@ use taka_core::discovery::discover;
 use taka_core::ecosystem::{Change, Ecosystem, Env, Net};
 use taka_core::engine::{self, Mode};
 use taka_core::fetch::FixtureFetch;
-use taka_core::model::{Declared, Dependency, LockEntry, Signal};
-use taka_core::policy::Action;
-use taka_core::report::DependencyReport;
+use taka_core::model::{Declared, Dependency, Facts, LockEntry, Signal};
+use taka_core::plan::{self, Plan};
+use taka_core::policy::{Action, Verdict};
+use taka_core::report::{DependencyReport, Proposal, Report, SCHEMA_VERSION, Summary};
+use taka_core::version::UpdateType;
 
 const IO: &str = "registry+https://github.com/rust-lang/crates.io-index";
 
@@ -923,4 +925,209 @@ fn nothing_is_looked_up_under_a_refused_lockfile() {
         }
         assert!(fetch.requests().is_empty());
     }
+}
+
+/// The plan of `root`, on the day the fixtures were recorded.
+fn planned(root: &Path, fetch: &FixtureFetch, report: Option<Report>) -> Plan {
+    let config = config::load(root, None).unwrap();
+    let env = Env::new();
+    let net = Net {
+        fetch,
+        github_api_url: &config.github_api_url,
+        now: "2026-12-31T00:00:00Z".parse().unwrap(),
+        env: &env,
+    };
+    let report = report.unwrap_or_else(|| engine::run(root, &config, &[&Cargo], &net, Mode::Plan));
+    plan::build(root, &report, &config, &[&Cargo], &[], &net).unwrap()
+}
+
+fn written(root: &Path, plan: &Plan) -> Result<Vec<plan::Edit>, String> {
+    let config = config::load(root, None).unwrap();
+    let now = "2026-12-31T01:00:00Z".parse().unwrap();
+    plan::apply(root, plan, &config, &[&Cargo], now).map_err(|refusal| {
+        assert!(refusal.written.is_empty());
+        refusal.message
+    })
+}
+
+/// The recorded answers, after OSV's for two packages of the golden case: nothing known.
+fn clean_answers() -> FixtureFetch {
+    let dir = fixtures("http/cargo");
+    let text = fs::read(dir.join("index.json")).unwrap();
+    let mut index: Vec<Value> = serde_json::from_slice(&text).unwrap();
+    for entry in &mut index {
+        if let Some(file) = entry["body_file"].as_str() {
+            entry["body_file"] = json!(dir.join(file));
+        }
+    }
+    for name in ["itoa", "serde_json"] {
+        index.push(
+            json!({"method": "POST", "url": "https://api.osv.dev/v1/query",
+            "body_contains": format!("\"{name}\""), "status": 200, "body": "{}"}),
+        );
+    }
+    // The index is read once, by `new`.
+    let temp = tempfile::tempdir().unwrap();
+    fs::write(temp.path().join("index.json"), json!(index).to_string()).unwrap();
+    FixtureFetch::new(temp.path())
+}
+
+/// The golden case where dependents spell the version, and the plan for it.
+fn golden() -> (tempfile::TempDir, Plan) {
+    let repo = tempfile::tempdir().unwrap();
+    for name in ["Cargo.toml", "Cargo.lock"] {
+        let from = fixtures("relock/two-versions/before").join(name);
+        fs::copy(from, repo.path().join(name)).unwrap();
+    }
+    let plan = planned(repo.path(), &clean_answers(), None);
+    // As `apply` gets it: from a file.
+    let plan = serde_json::from_str(&serde_json::to_string(&plan).unwrap()).unwrap();
+    (repo, plan)
+}
+
+fn read(root: &Path, name: &str) -> String {
+    fs::read_to_string(root.join(name)).unwrap()
+}
+
+#[test]
+fn plan_and_apply_write_the_lock_file() {
+    let (repo, plan) = golden();
+    let manifest = read(repo.path(), "Cargo.toml");
+    let files: Vec<_> = plan.files.iter().map(|f| f.path.as_str()).collect();
+    assert_eq!(files, ["Cargo.lock", "Cargo.toml"], "{:?}", plan.skipped);
+
+    assert_eq!(written(repo.path(), &plan).unwrap().len(), 1);
+    let after = read(&fixtures("relock/two-versions"), "after.lock");
+    assert_eq!(read(repo.path(), "Cargo.lock"), after);
+    assert_eq!(read(repo.path(), "Cargo.toml"), manifest);
+}
+
+#[test]
+fn apply_refuses_a_lock_edit_it_would_not_compute() {
+    let (repo, good) = golden();
+    let lock = read(repo.path(), "Cargo.lock");
+    let manifest = read(repo.path(), "Cargo.toml");
+    type Case = (&'static str, fn(&mut plan::Edit));
+    let cases: [Case; 5] = [
+        ("does not match", |e| {
+            e.also[0].after = "version = \"9.9.9\"".into()
+        }),
+        // A dependent's line.
+        ("does not match", |e| drop(e.also.pop())),
+        ("is not newer", |e| e.version = "1.0.13".into()),
+        ("is not newer", |e| {
+            e.version = "1.0.14".into();
+            e.pin = Some("0".repeat(64));
+        }),
+        ("transitive", |e| {
+            (e.name, e.line) = ("memchr".into(), 27);
+            (e.raw, e.from) = ("2.8.4".into(), "2.8.4".into());
+            e.before = "name = \"memchr\"".into();
+            e.after = e.before.clone();
+        }),
+    ];
+    for (why, tamper) in cases {
+        let mut plan = good.clone();
+        tamper(&mut plan.edits[0]);
+        let error = written(repo.path(), &plan).unwrap_err();
+        assert!(error.contains(why), "{error}, not {why}");
+        assert_eq!(read(repo.path(), "Cargo.lock"), lock);
+    }
+    // A requirement changed since the plan.
+    fs::write(repo.path().join("Cargo.toml"), manifest + "# edited\n").unwrap();
+    let error = written(repo.path(), &good).unwrap_err();
+    assert!(error.contains("Cargo.toml changed"), "{error}");
+    assert_eq!(read(repo.path(), "Cargo.lock"), lock);
+}
+
+/// `p` and `q` 1.0.0 to 1.0.1, each safe alone; `q` 1.0.1 asks for the old `p`.
+#[test]
+fn a_second_update_sees_the_first() {
+    let package = |name: &str, deps: &str| {
+        format!(
+            "[[package]]\nname = \"{name}\"\nversion = \"1.0.0\"\nsource = \"{IO}\"\n\
+             checksum = \"{}\"\n{deps}\n",
+            "a".repeat(64)
+        )
+    };
+    let lock = String::from("version = 4\n\n")
+        + "[[package]]\nname = \"app\"\nversion = \"0.1.0\"\n\
+           dependencies = [\n \"p\",\n \"q\",\n]\n\n"
+        + &package("p", "")
+        + &package("q", "dependencies = [\n \"p\",\n]\n");
+    let repo = tempfile::tempdir().unwrap();
+    let manifest = "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n\
+                    [dependencies]\np = \"1\"\nq = \"1\"\n";
+    fs::write(repo.path().join("Cargo.toml"), manifest).unwrap();
+    fs::write(repo.path().join("Cargo.lock"), &lock).unwrap();
+
+    let line = |name: &str, version: &str, deps: Value| {
+        json!({"name": name, "vers": version, "cksum": "b".repeat(64), "deps": deps}).to_string()
+    };
+    let on_p = |req: &str| json!([{"name": "p", "req": req, "kind": "normal"}]);
+    let answer = |name: &str, lines: [String; 2]| {
+        json!({"method": "GET", "url": format!("https://index.crates.io/1/{name}"),
+            "status": 200, "body": lines.join("\n")})
+    };
+    let http = tempfile::tempdir().unwrap();
+    let index = json!([
+        answer("p", ["1.0.0", "1.0.1"].map(|v| line("p", v, json!([])))),
+        answer(
+            "q",
+            [
+                line("q", "1.0.0", on_p("^1")),
+                line("q", "1.0.1", on_p("=1.0.0"))
+            ]
+        ),
+    ]);
+    fs::write(http.path().join("index.json"), index.to_string()).unwrap();
+
+    let config = config::load(repo.path(), None).unwrap();
+    let found = discover(repo.path(), &config, &[&Cargo]).dependencies;
+    let verdict = Verdict {
+        action: Action::Allow,
+        rule: "r".into(),
+        origin: "o".into(),
+    };
+    let dependencies = found.into_iter().map(|dependency| DependencyReport {
+        dependency,
+        exact_version: None,
+        release_date: Signal::NotApplicable,
+        facts: Facts::new(),
+        finding: verdict.clone(),
+        adoption: None,
+        advisories: Vec::new(),
+        newest: None,
+        proposal: Some(Proposal {
+            version: "1.0.1".into(),
+            pin: Signal::Value("b".repeat(64)),
+            update_type: UpdateType::Patch,
+            facts: Facts::new(),
+            verdict: verdict.clone(),
+            eligible_on: None,
+            fixes: Vec::new(),
+        }),
+        held_back: None,
+        candidates_capped: false,
+    });
+    let report = Report {
+        schema_version: SCHEMA_VERSION,
+        command: "plan".into(),
+        generated_at: "2026-12-31T00:00:00Z".parse().unwrap(),
+        summary: Summary::default(),
+        dependencies: dependencies.collect(),
+        errors: Vec::new(),
+        plan: None,
+    };
+    let plan = planned(repo.path(), &FixtureFetch::new(http.path()), Some(report));
+
+    let names: Vec<_> = plan.edits.iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(names, ["p"], "{:?}", plan.skipped);
+    let [skipped] = &plan.skipped[..] else {
+        panic!("{:?}", plan.skipped);
+    };
+    assert_eq!(skipped.name, "q");
+    let why = &skipped.reason;
+    assert!(why.contains("admits other locked versions"), "{why}");
+    assert!(why.ends_with("; run cargo update -p q@1.0.0 --precise 1.0.1"));
 }

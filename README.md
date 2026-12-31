@@ -69,7 +69,7 @@ An update is also left out when the new version is yanked, or needs a newer Rust
 `plan` prints under each lock edit the dependencies the package gains or loses and the packages
 removed. To prove an update it reads the index file of every crates.io package in the lock file:
 their names go to index.crates.io, as they already go to OSV at `scan`. Nothing is downloaded. On a
-first run with a large lock file this takes a few seconds.
+first run with a large lock file this takes up to about 20 seconds.
 
 `apply` uses no network and recomputes the lock file only, so trust a plan file as you would a pull
 request: one that wrongly removes a package makes cargo add it again at its newest version, which

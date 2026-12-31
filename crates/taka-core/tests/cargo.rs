@@ -126,7 +126,8 @@ fn manifests_and_lock_files_are_paired() {
     };
     let member =
         |name: &str, deps: &str| format!("[package]\nname = \"{name}\"\n[dependencies]\n{deps}");
-    // Patched to paths outside the root: one declared, one only locked.
+    // Patched to paths outside the root: one declared, one only locked, and what that one
+    // takes from a path no manifest here names.
     write(
         "Cargo.toml",
         "[workspace]\nmembers = [\"a\", \"b\"]\n[patch.crates-io]\n\
@@ -166,7 +167,8 @@ fn manifests_and_lock_files_are_paired() {
         two("1.0.0"),
         two("2.0.0"),
     ) + "[[package]]\nname = \"acme-path\"\nversion = \"1.0.0\"\ndependencies = [\"acme-deep\"]\n\
-         [[package]]\nname = \"acme-deep\"\nversion = \"0.1.0\"\n";
+         [[package]]\nname = \"acme-deep\"\nversion = \"0.1.0\"\ndependencies = [\"acme-far\"]\n\
+         [[package]]\nname = \"acme-far\"\nversion = \"0.1.0\"\n";
     write("Cargo.lock", &lock);
     // Not a member: the lock file above says nothing about it.
     write(
@@ -208,6 +210,7 @@ fn manifests_and_lock_files_are_paired() {
         .collect();
     let want = [
         "Cargo.lock:23: acme-deep 0.1.0 foreign transitive",
+        "Cargo.lock:27: acme-far 0.1.0 foreign transitive",
         "a/Cargo.toml:4: two 1.0.0",
         "a/Cargo.toml:5: added ?",
         "a/Cargo.toml:6: acme-path 1.0.0 foreign",

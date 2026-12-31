@@ -320,6 +320,7 @@ pub(super) fn pair(files: &mut [ExtractedFile]) {
     let mut refused = Vec::new();
     let mut replaced = Vec::new();
     let mut elsewhere = Elsewhere::default();
+    let mut packages = BTreeSet::new();
     // Those of `elsewhere.outside` a configuration says: Cargo also reads it from above.
     let mut configured = Vec::new();
     for (index, file) in files.iter().enumerate() {
@@ -333,6 +334,7 @@ pub(super) fn pair(files: &mut [ExtractedFile]) {
         } else if file.path.ends_with(MANIFEST) {
             let dir = dir_of(&file.path);
             elsewhere.read(&dir, &file.content);
+            packages.extend(package_name(&file.content));
             if file.dependencies.is_err() {
                 replaced.push(dir);
             }
@@ -348,10 +350,12 @@ pub(super) fn pair(files: &mut [ExtractedFile]) {
             }
         }
     }
-    for (dir, (index, _)) in &locks {
+    for (dir, (index, members)) in &locks {
         let under = elsewhere.outside.iter().filter(|(d, _)| d.starts_with(dir));
         let under = under.chain(configured.iter().filter(|(d, _)| dir.starts_with(d)));
-        let outside: BTreeSet<String> = under.map(|(_, name)| name.clone()).collect();
+        let mut outside: BTreeSet<String> = under.map(|(_, name)| name.clone()).collect();
+        // No manifest here names it: it is not the project's code.
+        outside.extend(members.difference(&packages).cloned());
         if !outside.is_empty() {
             let file = &mut files[*index];
             file.dependencies = lockfile(&file.path, &file.content, &outside);

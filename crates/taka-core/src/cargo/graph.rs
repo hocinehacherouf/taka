@@ -393,6 +393,11 @@ pub(super) fn listed(line: &IndexLine) -> Result<Package, String> {
         all.extend_from_slice(on);
     }
     let mut package = Package::new(dependencies, features, line.links.clone());
+    // shortcut: at most 2,500 features, as each one asked for starts the package again. web-sys
+    // has 1,727. Raise it if a real crate has more.
+    if package.features.len() > 2500 {
+        return Err("it has more than 2,500 features".into());
+    }
     package.valid()?;
     package.dependencies.retain(|d| !d.dev);
     package.checksum = Some(line.cksum.clone());
@@ -823,7 +828,9 @@ mod tests {
         };
         let valid = r#"{"f":["g","o","r/x","v/x"],"g":["f","o?/x"]}"#;
         assert!(line(valid).is_ok());
+        let many: Vec<_> = (0..2501).map(|i| format!(r#""f{i}":[]"#)).collect();
         for features in [
+            &format!("{{{}}}", many.join(",")),
             r#"{"f":["f"]}"#,
             r#"{"f":["nope"]}"#,
             r#"{"f":["r"]}"#,

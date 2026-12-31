@@ -664,6 +664,10 @@ impl Search<'_> {
         (_, _, asked): &Unmet,
         new: &Id,
     ) -> Result<Result<Vec<Enters>, String>, Stop> {
+        // P, or one that this search moved: no longer locked, or it would do.
+        if self.lock.packages.contains_key(new) {
+            return Ok(Err("is the version this update replaces".into()));
+        }
         let in_range = |id: &&Id| id.name == new.name && range(&id.version) == range(&new.version);
         let from = lock.packages.keys().find(in_range);
         if let Some(from) = from {
@@ -1227,7 +1231,7 @@ mod tests {
         parts.join(" | ").trim_start().into()
     }
 
-    /// `p` from 1.0.0 to 1.1.0, when what is listed and not locked is offered, and what was
+    /// `p` from 1.0.0 to the last one listed, when all that is listed is offered, and what was
     /// asked of `kept_out`, which answers `is wait (cooldown)` to those of `kept`.
     fn solved(
         (dependencies, lock, lines): (&str, &str, &str),
@@ -1235,15 +1239,15 @@ mod tests {
     ) -> (Result<LockChange, Stop>, Vec<String>) {
         let (lock, lines) = (locked(lock), index(lines));
         let old = lock.entry("p", "1.0.0").unwrap();
+        let new = lines.iter().rfind(|(id, _)| id.name == "p").unwrap();
         // The search has to add what it brings in.
         let mut known = packages(&app(dependencies), &lines);
-        known.retain(|id, _| lock.packages.contains_key(id) || id.label() == "p 1.1.0");
+        known.retain(|id, _| lock.packages.contains_key(id) || *id == new.0);
         let judged = std::cell::RefCell::new(Vec::new());
         let offers = Offers {
             versions: &|name| {
                 let offered = lines.iter().map(|(id, _)| id);
                 let offered = offered.filter(|id| id.name == name);
-                let offered = offered.filter(|id| !lock.packages.contains_key(id));
                 let mut offered: Vec<_> = offered.map(|id| id.version.clone()).collect();
                 offered.sort_by(|a, b| b.cmp(a));
                 Ok(offered)
@@ -1258,7 +1262,14 @@ mod tests {
                 Ok(kept.then(|| "is wait (cooldown)".into()))
             },
         };
-        let found = solve(&lock, &known, &old, "1.1.0", PIN, &offers);
+        let found = solve(
+            &lock,
+            &known,
+            &old,
+            &new.0.version.to_string(),
+            PIN,
+            &offers,
+        );
         (found, judged.into_inner())
     }
 
@@ -1452,6 +1463,14 @@ mod tests {
                 ),
                 &[],
                 Err(("d 1.1.0 has no feature `f`", true)),
+            ),
+            // `h` still needs the version that `p` leaves for another range.
+            (
+                "p = \">=1\"\nh = \"1\"",
+                "*app 0.1.0:h,p\nh 1.0.0:p\np 1.0.0:",
+                "p 1.0.0\np 2.0.0\nh 1.0.0 {\"deps\":[{\"name\":\"p\",\"req\":\"^1\"}]}".into(),
+                &[],
+                Err(("p 1.0.0 is the version this update replaces", true)),
             ),
         ];
         for (dependencies, lock, lines, kept, expected) in rows {

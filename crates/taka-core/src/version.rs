@@ -303,6 +303,7 @@ mod tests {
             (Pep440, "1.0-1", "1.0.post1", Some(Equal)),
             (Pep440, "1.0-Preview_2", "1.0rc2", Some(Equal)),
             (Pep440, "1.0a.dev1", "1.0a0.dev1", Some(Equal)),
+            (Pep440, "1.0dev_", "1.0.dev0", Some(Equal)),
             (Pep440, "1.0-final", "1.0", None),
             (Pep440, "1.*", "1.0", None),
             (Pep440, "", "1.0", None),

@@ -47,7 +47,8 @@ fn labelled<'a>(text: &'a str, names: &[&str]) -> Option<(usize, u64, &'a str)> 
     let bare = text.strip_prefix(SEPARATORS).unwrap_or(text);
     let mut all = names.iter().enumerate();
     let (index, after) = all.find_map(|(i, name)| Some((i, bare.strip_prefix(name)?)))?;
-    match digits(after.strip_prefix(SEPARATORS).unwrap_or(after)) {
+    let after = after.strip_prefix(SEPARATORS).unwrap_or(after);
+    match digits(after) {
         ("", _) => Some((index, 0, after)),
         (number, rest) => Some((index, number.parse().ok()?, rest)),
     }

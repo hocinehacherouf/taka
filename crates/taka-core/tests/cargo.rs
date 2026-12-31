@@ -769,6 +769,10 @@ fn a_paired_entry_keeps_every_declaration() {
         .collect();
     let many = member("b", &many);
     let long = member("b", &format!("two = \">=1.0{}\"\n", " ".repeat(256)));
+    // An outside `helper`, and a manifest of that name which is another package.
+    let leaving = member("a", "two = \"1.0\"\nhelper = { path = \"../../helper\" }\n");
+    let namesake = member("helper", "");
+    let helped = format!("{lock}{}", package("helper", ""));
     let other = member(
         "b",
         "two = \"=1.0.0\"\nt2 = { package = \"two\", version = \">=1.0.1, <3\" }\n",
@@ -781,7 +785,7 @@ fn a_paired_entry_keeps_every_declaration() {
     // known.
     type Asked<'a> = Result<&'a [(&'a str, &'a str)], &'a str>;
     type Case<'a> = (&'a [(&'a str, &'a str)], Asked<'a>);
-    let cases: [Case; 11] = [
+    let cases: [Case; 12] = [
         (&[], Ok(&[("a", "1.0"), ("b", ">=1.0")])),
         (
             &[
@@ -806,6 +810,14 @@ fn a_paired_entry_keeps_every_declaration() {
         (&[("b/Cargo.toml", &many)], Err("too many declarations")),
         // Each entry of the name gets a copy of it.
         (&[("b/Cargo.toml", &long)], Err("longer than 256 bytes")),
+        (
+            &[
+                ("a/Cargo.toml", &leaving),
+                ("tools/helper/Cargo.toml", &namesake),
+                ("Cargo.lock", &helped),
+            ],
+            Err("`helper` was not read"),
+        ),
     ];
     for (changed, want) in cases {
         let repo = tempfile::tempdir().unwrap();

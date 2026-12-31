@@ -609,6 +609,8 @@ pub(super) fn pair(files: &mut [ExtractedFile]) {
             }
         }
     }
+    // For each lock file, the names it locks from a path that was not scanned.
+    let mut away = BTreeMap::new();
     for (dir, (index, (members, _))) in &locks {
         let under = elsewhere.outside.iter().filter(|(d, _)| d.starts_with(dir));
         let under = under.chain(configured.iter().filter(|(d, _)| dir.starts_with(d)));
@@ -619,6 +621,7 @@ pub(super) fn pair(files: &mut [ExtractedFile]) {
             let file = &mut files[*index];
             file.dependencies = lockfile(&file.path, &file.content, &outside);
         }
+        away.insert(*index, outside);
         // The lock file keeps the registry's source for what a configuration overrides.
         if overridden.iter().any(|o| dir.starts_with(o))
             && let Ok(locked) = &mut files[*index].dependencies
@@ -721,9 +724,10 @@ pub(super) fn pair(files: &mut [ExtractedFile]) {
     // packages was read and bound to it, and nothing overrides them.
     for (dir, (index, (members, unused))) in &locks {
         let bound = covered.get(index);
-        let missing = members
-            .iter()
-            .find(|member| !bound.is_some_and(|names| names.contains(*member)));
+        // A scanned manifest of the same name as an outside package is not its manifest.
+        let missing = members.iter().find(|member| {
+            away[index].contains(*member) || !bound.is_some_and(|names| names.contains(*member))
+        });
         let incomplete = if unread.iter().any(|u| u.starts_with(dir)) {
             Some("a manifest could not be read".into())
         } else if let Some(member) = missing {

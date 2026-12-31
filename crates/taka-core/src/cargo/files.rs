@@ -533,9 +533,9 @@ fn locked_as(declared: &Dependency, locked: &[Dependency], places: &ByName) -> V
 }
 
 /// A crafted manifest can declare one package many thousand times, and each declaration is
-/// copied into every entry it names.
+/// copied into every entry of that name.
 ///
-/// shortcut: at most 100 declarations for an entry. Raise it if a real workspace has more.
+/// shortcut: at most 100 declarations of a name. Raise it if a real workspace has more.
 fn declare(declared: &mut Result<Vec<Declared>, String>, path: &Path, requirement: &str) {
     match declared {
         Ok(all) if all.len() < 100 => all.push(Declared {
@@ -634,6 +634,8 @@ pub(super) fn pair(files: &mut [ExtractedFile]) {
         .collect();
     // For each lock file, the packages whose manifest's declarations are bound to it.
     let mut covered: BTreeMap<usize, BTreeSet<String>> = BTreeMap::new();
+    // For each lock file and name, every declaration of the manifests it covers.
+    let mut asked: BTreeMap<(usize, String), Result<Vec<Declared>, String>> = BTreeMap::new();
     // For each lock file, the names of those of its declarations that no entry answers.
     let mut unbound: BTreeMap<usize, BTreeSet<String>> = BTreeMap::new();
     for index in 0..files.len() {
@@ -667,6 +669,10 @@ pub(super) fn pair(files: &mut [ExtractedFile]) {
             if patched.contains(&crate_key(&dep.name)) {
                 dep.foreign = Some(FOREIGN.into());
             }
+            if let (Some(lock), Some(at)) = (lock, &dep.location) {
+                let all = asked.entry((lock, crate_key(&dep.name)));
+                declare(all.or_insert_with(|| Ok(Vec::new())), &at.path, &dep.raw);
+            }
             if let Some(lock) = lock {
                 let lock_path = files[lock].path.clone();
                 if let Ok(locked) = &mut files[lock].dependencies {
@@ -681,9 +687,6 @@ pub(super) fn pair(files: &mut [ExtractedFile]) {
                             });
                             entry.location = dep.location.clone();
                             entry.raw = dep.raw.clone();
-                        }
-                        if let (Some(entry), Some(at)) = (&mut entry.locked, &dep.location) {
-                            declare(&mut entry.declared, &at.path, &dep.raw);
                         }
                     }
                     if !found.is_empty() {
@@ -741,9 +744,13 @@ pub(super) fn pair(files: &mut [ExtractedFile]) {
                 let missed = unbound.get(index).is_some_and(|names| names.contains(&key));
                 missed.then(|| format!("a declaration of `{}` is bound to no entry", dep.name))
             };
-            if let Some(why) = incomplete.clone().or_else(by_name) {
-                entry.declared = Err(why);
-            }
+            entry.declared = match incomplete.clone().or_else(by_name) {
+                Some(why) => Err(why),
+                None => asked
+                    .get(&(*index, key.clone()))
+                    .cloned()
+                    .unwrap_or_else(|| Ok(Vec::new())),
+            };
         }
     }
 }

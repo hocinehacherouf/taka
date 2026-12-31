@@ -125,17 +125,19 @@ fn unchanged(dep: &Dependency, lock: &str, version: &str, net: &Net) -> Result<(
     let new =
         semver::Version::parse(version).map_err(|_| format!("`{version}` is not a version"))?;
 
+    let old_version =
+        semver::Version::parse(old).map_err(|_| format!("`{old}` is not a version"))?;
+
     let entry = dep.locked.as_ref();
     let entry = entry.ok_or("what declares the entry is not known")?;
+    // Every declaration of the name: one that admits neither version is another entry's.
+    let mut admits_old = false;
     for declared in entry.declared.as_ref().map_err(String::clone)? {
-        let (path, text) = (declared.path.display(), &declared.requirement);
-        let requirement = semver::VersionReq::parse(text)
-            .map_err(|_| format!("{path}: the requirement `{text}` does not parse"))?;
-        if !requirement.matches(&new) {
-            return Err(format!(
-                "{path} requires `{text}`, which does not admit {new}"
-            ));
-        }
+        admits_old |= keeps(&declared.requirement, &old_version, &new)
+            .map_err(|why| format!("{} requires {why}", declared.path.display()))?;
+    }
+    if !admits_old {
+        return Err(format!("no declaration of {name} admits {old}"));
     }
     // Before anything is sent: the name of a package from elsewhere stays here.
     if dep.foreign.is_some() {
@@ -202,8 +204,6 @@ fn unchanged(dep: &Dependency, lock: &str, version: &str, net: &Net) -> Result<(
         }
     }
 
-    let old_version =
-        semver::Version::parse(old).map_err(|_| format!("`{old}` is not a version"))?;
     let key = files::crate_key(name);
     for (dependent, at, crates_io) in &around.dependents {
         if !crates_io {

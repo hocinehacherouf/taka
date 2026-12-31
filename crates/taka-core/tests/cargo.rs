@@ -458,7 +458,7 @@ fn relocks_accepts_the_golden_cases() {
 /// which depends on it. Every check passes.
 struct World {
     lock: String,
-    declared: Result<&'static str, &'static str>,
+    declared: Result<Vec<&'static str>, &'static str>,
     /// The index lines of `p` 1.0.0 and 1.0.1.
     p: Vec<Value>,
     e: Value,
@@ -493,7 +493,7 @@ fn world() -> World {
     let deps = json!([dep("d", "^1"), dep("o", "^1")]);
     World {
         lock,
-        declared: Ok("1"),
+        declared: Ok(vec!["1"]),
         p: vec![line("1.0.0", deps.clone()), line("1.0.1", deps)],
         e: line("1.0.0", json!([dep("p", "^1")])),
         answer: None,
@@ -504,7 +504,7 @@ fn world() -> World {
 fn relocks_refuses() {
     type Case = (&'static str, fn(&mut World));
     // What the reason names, or nothing when the update is still accepted.
-    let cases: [Case; 21] = [
+    let cases: [Case; 24] = [
         ("", |_| {}),
         // Neither a dev-dependency nor an order is a difference.
         ("", |w| {
@@ -515,11 +515,22 @@ fn relocks_refuses() {
             w.p[1]["features"] = json!({"std": ["d/a"]});
             w.p[1]["features2"] = json!({"std": ["d/std"]});
         }),
+        // Another entry's declaration: it admits neither version.
+        ("", |w| w.declared = Ok(vec!["1", "^2"])),
+        // One that another locked version satisfies, until it admits the new one.
+        ("`>=1.0.1, <3`, which admits 1.0.1 but not 1.0.0", |w| {
+            w.declared = Ok(vec!["1", ">=1.0.1, <3"])
+        }),
+        ("no declaration of p admits 1.0.0", |w| {
+            w.declared = Ok(vec!["^2"])
+        }),
         ("unread manifest", |w| w.declared = Err("unread manifest")),
         ("`=1.0.0`, which does not admit 1.0.1", |w| {
-            w.declared = Ok("=1.0.0")
+            w.declared = Ok(vec!["=1.0.0"])
         }),
-        ("`one` does not parse", |w| w.declared = Ok("one")),
+        ("`one`, which does not parse", |w| {
+            w.declared = Ok(vec!["one"])
+        }),
         ("p 1.0.1 is not in the index", |w| drop(w.p.pop())),
         ("p 1.0.1 is yanked", |w| w.p[1]["yanked"] = json!(true)),
         ("p 1.0.0 is not in the index", |w| drop(w.p.remove(0))),
@@ -594,11 +605,12 @@ fn relocks_refuses() {
         change(&mut w);
         let mut dep = locked(&w.lock, "p", "1.0.0");
         let at = dep.location.clone().unwrap();
-        let declared = w.declared.map(|requirement| {
-            vec![Declared {
+        let declared = w.declared.map(|all| {
+            let declared = |requirement: &str| Declared {
                 path: "Cargo.toml".into(),
                 requirement: requirement.into(),
-            }]
+            };
+            all.into_iter().map(declared).collect()
         });
         dep.locked = Some(LockEntry {
             at,
@@ -720,23 +732,37 @@ fn a_paired_entry_keeps_every_declaration() {
         .map(|n| format!("x{n} = {{ package = \"two\", version = \"1\" }}\n"))
         .collect();
     let many = member("b", &many);
-    // The files that differ from a sound workspace, then what `b` asks, or why the
-    // declarations are not known.
-    type Case<'a> = (&'a [(&'a str, &'a str)], Result<&'a str, &'a str>);
-    let cases: [Case; 9] = [
-        (&[], Ok(">=1.0")),
+    let other = member(
+        "b",
+        "two = \"=1.0.0\"\nt2 = { package = \"two\", version = \">=1.0.1, <3\" }\n",
+    );
+    let two_versions = format!(
+        "{}[[package]]\nname = \"two\"\nversion = \"2.0.0\"\n{io}\n",
+        lock.replace("[\"two\"]", "[\"two 1.0.0\", \"two 2.0.0\"]")
+    );
+    // The files that differ from a sound workspace, then what is declared, or why that is not
+    // known.
+    type Asked<'a> = Result<&'a [(&'a str, &'a str)], &'a str>;
+    type Case<'a> = (&'a [(&'a str, &'a str)], Asked<'a>);
+    let cases: [Case; 10] = [
+        (&[], Ok(&[("a", "1.0"), ("b", ">=1.0")])),
         (
             &[
                 ("a/Cargo.toml", &two_git),
                 ("b/Cargo.toml", &named),
                 ("Cargo.lock", &both),
             ],
-            Ok("=1.0.0"),
+            Ok(&[("a", ""), ("a", "1.0"), ("b", "=1.0.0")]),
         ),
         (&[("c/Cargo.toml", "=")], Err("could not be read")),
         (&[("Cargo.lock", &ghost)], Err("`ghost`")),
         (&[("Cargo.toml", &patched)], Err("patched")),
         (&[("Cargo.lock", &unused)], Err("unused patch")),
+        // One that another locked version of the name answers is listed too.
+        (
+            &[("b/Cargo.toml", &other), ("Cargo.lock", &two_versions)],
+            Ok(&[("a", "1.0"), ("b", ">=1.0.1, <3"), ("b", "=1.0.0")]),
+        ),
         // Its own lock file takes `b`'s declarations away from the workspace's.
         (&[("b/Cargo.lock", &lock)], Err("`b`")),
         (&[("b/Cargo.toml", &aliased)], Err("bound to no entry")),
@@ -772,10 +798,13 @@ fn a_paired_entry_keeps_every_declaration() {
             }
             Ok(asked) => {
                 let declared = entry.declared.as_ref().unwrap().iter();
-                let declared: Vec<_> = declared
-                    .map(|d| (d.path.to_str().unwrap(), d.requirement.as_str()))
-                    .collect();
-                assert_eq!(declared, [("a/Cargo.toml", "1.0"), ("b/Cargo.toml", asked)]);
+                let declared = declared.map(|d| (d.path.to_str().unwrap(), d.requirement.as_str()));
+                let asked = asked
+                    .iter()
+                    .map(|&(of, text)| (format!("{of}/Cargo.toml"), text));
+                let asked: Vec<_> = asked.collect();
+                let declared: Vec<_> = declared.map(|(p, t)| (p.to_string(), t)).collect();
+                assert_eq!(declared, asked);
             }
         }
     }

@@ -272,6 +272,7 @@ pub fn build(
     let mut edits = Vec::new();
     let mut skipped = Vec::new();
     let mut updates = Vec::new();
+    let mut held_back = BTreeSet::new();
     for one in &report.dependencies {
         let dep = &one.dependency;
         let path = dep.location.as_ref().and_then(|at| slashed(&at.path));
@@ -289,6 +290,13 @@ pub fn build(
         if let Some(held) = &one.held_back
             && !matches!(chosen, Some((_, true)))
         {
+            let version = dep.reference.version.clone().unwrap_or_default();
+            held_back.insert((
+                dep.ecosystem,
+                dep.name.clone(),
+                version,
+                held.version.clone(),
+            ));
             let action = held.verdict.action;
             let mut reason = format!("verdict is {}", action.name());
             if action == Action::Review {
@@ -401,6 +409,7 @@ pub fn build(
         net,
         sources,
         texts: BTreeMap::new(),
+        held_back,
         judged: RefCell::default(),
         entering: BTreeMap::new(),
         errors: Vec::new(),
@@ -461,6 +470,8 @@ struct Run<'a> {
     sources: BTreeMap<String, Source>,
     /// Each lock file with the accepted updates so far.
     texts: BTreeMap<String, String>,
+    /// What the report holds back of the direct dependencies: a name, the version in use, that one.
+    held_back: BTreeSet<(EcosystemId, String, String, String)>,
     judged: RefCell<BTreeMap<Named, Result<DependencyReport, ReportError>>>,
     /// The versions that the accepted updates bring in.
     entering: BTreeMap<Named, DependencyReport>,
@@ -520,6 +531,21 @@ fn overtaken(dep: &Dependency, path: &str, earlier: &[Edit], left: &[Dependency]
         }
         _ => "an earlier update of this lock file removes it".into(),
     }
+}
+
+/// The version that `name`, now at `from`, had in the lock file at `path` before the `earlier` edits.
+fn version_read<'a>(name: &str, from: &'a str, path: &str, earlier: &'a [Edit]) -> &'a str {
+    let mut at = from;
+    for edit in earlier.iter().rev().filter(|edit| edit.path == path) {
+        if edit.name == name && edit.version == at {
+            at = &edit.from;
+            continue;
+        }
+        let mut entries = edit.lock.iter().flat_map(|change| &change.entries);
+        let moved = entries.find(|one| one.name == name && one.version == at);
+        at = moved.and_then(|one| one.from.as_deref()).unwrap_or(at);
+    }
+    at
 }
 
 fn place(dep: &Dependency) -> Option<&Location> {
@@ -596,7 +622,23 @@ fn lock_edit(
     // Those with a checksum move or are added.
     let entries = change.entries.iter().filter(|one| one.checksum.is_some());
     let mut entering = Vec::new();
-    for EntryChange { name, version, .. } in entries {
+    for EntryChange {
+        name,
+        from,
+        version,
+        ..
+    } in entries
+    {
+        // As `check` judges it, it may enter; as an update of what the project declares, not.
+        if let Some(from) = from {
+            let from = version_read(name, from, &path, earlier).to_string();
+            let update = (ecosystem.id(), name.clone(), from, version.clone());
+            if run.held_back.contains(&update) {
+                return Err(format!(
+                    "the policy holds back the update of {name} to {version}, which this one needs"
+                ));
+            }
+        }
         let judged = run.judge(ecosystem, name, version).ok();
         let allowed = judged.filter(|one| one.verdict().action == Action::Allow);
         let allowed = allowed.ok_or_else(|| format!("{name} {version} is not allowed to enter"))?;

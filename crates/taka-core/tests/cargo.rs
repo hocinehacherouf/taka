@@ -1593,12 +1593,14 @@ fn what_enters_is_judged() {
         first: Vec<Value>,
         rust: &'static str,
         rules: &'static str,
+        /// The version of `d`, then a direct dependency too, that the report holds back.
+        held: Option<&'static str>,
     }
     // The versions that enter, or why `p` is left out.
     type Want = Result<&'static [&'static str], &'static str>;
     type Case = (&'static str, Want, fn(&mut World));
     const YOUNG: &str = "d 1.0.2 is wait (cooldown)";
-    let cases: [Case; 6] = [
+    let cases: [Case; 7] = [
         ("sound", Ok(&["d 1.0.1"]), |_| {}),
         ("d 1.0.1 has an advisory in OSV", Err(YOUNG), |w| {
             let known = json!({"vulns": [{"id": "RUSTSEC-1", "affected": [{
@@ -1632,6 +1634,18 @@ fn what_enters_is_judged() {
             Ok(&["d 1.0.1"]),
             |w| w.lines.push(("d", "1.0.3", json!({"v": 3}))),
         ),
+        // The update of `d` to 1.0.1 comes first: the other ones would move it on.
+        (
+            "d goes to 1.0.1, and the report holds 1.0.2 back",
+            Err("the policy holds back the update of d to 1.0.2"),
+            |w| {
+                w.held = Some("1.0.2");
+                w.lines[2].2 = json!([]);
+                for at in [5, 7] {
+                    w.lines[at].2 = json!([{"name": "d", "req": "^1.0.2", "kind": "normal"}]);
+                }
+            },
+        ),
     ];
     let on_d = |req: &str| json!([{"name": "d", "req": req, "kind": "normal"}]);
     for (case, want, change) in cases {
@@ -1649,9 +1663,15 @@ fn what_enters_is_judged() {
             first: Vec::new(),
             rust: "",
             rules: "",
+            held: None,
         };
         change(&mut w);
-        let repo = hand_made(&["p", "q"], &[("d", &[]), ("p", &["d"]), ("q", &["d"])]);
+        let declared = if w.held.is_some() {
+            &["d", "p", "q"][..]
+        } else {
+            &["p", "q"]
+        };
+        let repo = hand_made(declared, &[("d", &[]), ("p", &["d"]), ("q", &["d"])]);
         let manifest = read(repo.path(), "Cargo.toml");
         let manifest = manifest.replace("\n[dep", &format!("{}\n[dep", w.rust));
         fs::write(repo.path().join("Cargo.toml"), manifest).unwrap();
@@ -1662,6 +1682,13 @@ fn what_enters_is_judged() {
         let fetch = hand_index(&w.lines, &w.first);
         let plan_of = || {
             let mut report = all_proposed(repo.path());
+            if let Some(version) = w.held {
+                let d = &mut report.dependencies[0];
+                let mut held = d.proposal.clone().unwrap();
+                held.version = version.into();
+                held.verdict.action = Action::Block;
+                d.held_back = Some(held);
+            }
             let plan = planned(repo.path(), &fetch, Some(&mut report));
             (plan, report)
         };
@@ -1688,9 +1715,15 @@ fn what_enters_is_judged() {
                 );
             }
             Err(why) => {
-                assert!(plan.edits.is_empty() && entering.is_empty(), "{case}");
-                assert!(reasons[0].contains(why), "{case}: {reasons:?}");
-                assert!(!reasons[0].contains("run cargo"), "{case}: {reasons:?}");
+                let mut edits = plan.edits.iter().map(|edit| edit.name.as_str());
+                assert!(
+                    edits.all(|name| name == "d") && entering.is_empty(),
+                    "{case}"
+                );
+                let refused = |reason: &&str| reason.contains(why);
+                assert!(reasons.iter().any(refused), "{case}: {reasons:?}");
+                let proposes = |reason: &&str| reason.contains("run cargo");
+                assert!(!reasons.iter().any(proposes), "{case}: {reasons:?}");
                 let errors = report.errors.iter().map(|e| e.scope.as_str());
                 let failed: &[&str] = if outage { &["d"] } else { &[] };
                 assert_eq!(errors.collect::<Vec<_>>(), failed, "{case}");

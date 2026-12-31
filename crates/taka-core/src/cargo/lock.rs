@@ -273,22 +273,12 @@ impl Lock {
         let mut pins = vec![(new.clone(), pin)];
         let mut adds = Vec::new();
         let mut lists = vec![(new.clone(), &change.added, &change.dropped)];
-        let mut given = BTreeSet::from([(name, old.version.to_string()), (name, version.into())]);
         for one in &change.entries {
             let (name, text) = (one.name.as_str(), one.version.as_str());
             if !is_crate_name(name) {
                 return Err(format!("`{name}` is not a crate name"));
             }
             let to = version_of(text)?;
-            if to.to_string() != text {
-                return Err(format!("`{text}` is not written as a version is"));
-            }
-            let from = one.from.as_deref().filter(|&from| from != text);
-            if !given.insert((name, text.into()))
-                || from.is_some_and(|from| !given.insert((name, from.into())))
-            {
-                return Err(format!("`{name} {text}` is changed twice"));
-            }
             let id = match &one.from {
                 Some(from) => {
                     let was = self.entry(name, from)?;
@@ -296,11 +286,7 @@ impl Lock {
                         version: to,
                         ..was.clone()
                     };
-                    if *from == text {
-                        if one.checksum.is_some() {
-                            return Err(format!("`{name} {text}` stays, with a new checksum"));
-                        }
-                    } else {
+                    if *from != text {
                         if !id.version.cmp_precedence(&was.version).is_gt() {
                             return Err(format!("{text} is not newer than {from}"));
                         }
@@ -319,9 +305,6 @@ impl Lock {
                     let locked = |id: &Id| id.name == name && id.version == to;
                     if self.packages.keys().any(locked) {
                         return Err(format!("`{name} {text}` is already locked"));
-                    }
-                    if !one.dropped.is_empty() {
-                        return Err(format!("`{name} {text}` is added, with nothing to drop"));
                     }
                     let id = Id {
                         name: name.into(),

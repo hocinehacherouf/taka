@@ -140,6 +140,8 @@ fn options(content: &str) -> (bool, Vec<String>) {
                 _ if long.contains(&word) || word == "-r" || word == "-c" => words.next(),
                 _ => word.strip_prefix("-r").or(word.strip_prefix("-c")),
             };
+            // pip reads the line as a shell would, quotes and all.
+            let value = value.map(|path| path.trim_matches(['"', '\'']));
             included.extend(value.map(String::from));
         }
     }

@@ -124,7 +124,9 @@ fn files_read() {
         ("app/requirements-dev.txt", true),
         ("requirements/base.txt", true),
         ("requirements/sub/base.txt", false),
-        ("constraints.txt", false),
+        ("constraints.txt", true),
+        ("app/constraints-dev.txt", true),
+        ("notes.txt", false),
         ("pyproject.toml", true),
         ("app/uv.lock", true),
     ] {
@@ -308,6 +310,19 @@ fn another_index_holds_across_files() {
             "--requirement=requirements-base.txt\nsecret-d==1\n",
         ),
         ("b/requirements-base.txt", "-f ./wheels\nsecret-e==1\n"),
+        // Quoted paths, as pip reads them.
+        (
+            "c/requirements.txt",
+            "-i https://example.com\n-r \"requirements-q.txt\"\n--constraint='requirements-s.txt'\n",
+        ),
+        ("c/requirements-q.txt", "secret-h==1\n"),
+        ("c/requirements-s.txt", "secret-i==1\n"),
+        // A constraints file is read for its options alone.
+        ("d/requirements.txt", "-c constraints.txt\nsecret-j==1\n"),
+        (
+            "d/constraints.txt",
+            "--index-url https://example.com\nsecret-k==1\n",
+        ),
         // A uv workspace without a lock file.
         (
             "w/pyproject.toml",
@@ -336,7 +351,7 @@ fn another_index_holds_across_files() {
         env: &Env::new(),
     };
     let report = engine::run(root.path(), &config, &[&Pypi], &net, Mode::Plan);
-    assert_eq!(report.dependencies.len(), 7);
+    assert_eq!(report.dependencies.len(), 10);
     for one in &report.dependencies {
         assert_eq!(
             one.finding.rule, "source-not-assessed",

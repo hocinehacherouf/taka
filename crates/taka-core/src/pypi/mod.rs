@@ -25,6 +25,12 @@ fn file_name(path: &Path) -> &str {
     path.file_name().and_then(|n| n.to_str()).unwrap_or("")
 }
 
+/// Whether the file is directly under a `requirements` directory.
+fn in_requirements(path: &Path) -> bool {
+    path.parent()
+        .is_some_and(|d| file_name(d) == "requirements")
+}
+
 impl Ecosystem for Pypi {
     fn id(&self) -> EcosystemId {
         EcosystemId::Pypi
@@ -32,12 +38,10 @@ impl Ecosystem for Pypi {
 
     fn matches(&self, path: &Path) -> bool {
         let name = file_name(path);
-        let in_requirements = path
-            .parent()
-            .is_some_and(|d| file_name(d) == "requirements");
+        let listed = name.starts_with("requirements") || name.starts_with("constraints");
         name == LOCK
             || name == MANIFEST
-            || (name.ends_with(".txt") && (name.starts_with("requirements") || in_requirements))
+            || (name.ends_with(".txt") && (listed || in_requirements(path)))
     }
 
     fn max_bytes(&self, path: &Path) -> u64 {
@@ -51,6 +55,8 @@ impl Ecosystem for Pypi {
         match file_name(path) {
             LOCK => project::lock(path, content),
             MANIFEST => project::manifest(path, content),
+            // Read for its options alone, by `pair`: what it pins is not installed by it.
+            name if name.starts_with("constraints") && !in_requirements(path) => Ok(Vec::new()),
             _ => Ok(requirements::extract(path, content)),
         }
     }

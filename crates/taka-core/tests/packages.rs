@@ -58,22 +58,22 @@ fn a_private_name_stays_home_when_settings_cannot_be_read() {
     let npm = Npm::default();
     let rows: &[Row] = &[
         (
-            &Cargo,
+            &Cargo::default(),
             &[(".cargo/config.toml", LINK), ("m/Cargo.toml", crates)],
         ),
         (
-            &Cargo,
+            &Cargo::default(),
             &[(".cargo/config.toml", "a = "), ("m/Cargo.toml", crates)],
         ),
         (
-            &Cargo,
+            &Cargo::default(),
             &[
                 (".cargo/config.toml", "include = [\"corp.toml\"]"),
                 ("m/Cargo.toml", crates),
             ],
         ),
         (
-            &Cargo,
+            &Cargo::default(),
             &[
                 ("Cargo.toml", "[patch.crates-io\n"),
                 ("m/Cargo.toml", crates),
@@ -200,7 +200,13 @@ fn a_lock_file_that_is_behind_its_manifest() {
     );
     let npm = Npm::default();
     let rows: [(&dyn Ecosystem, _, _, _, &str); 4] = [
-        (&Cargo, "Cargo.toml", crates, "Cargo.lock", &crates_lock),
+        (
+            &Cargo::default(),
+            "Cargo.toml",
+            crates,
+            "Cargo.lock",
+            &crates_lock,
+        ),
         (&npm, "package.json", node, "package-lock.json", npm_lock),
         (&npm, "package.json", node, "pnpm-lock.yaml", pnpm_lock),
         (&Pypi, "pyproject.toml", python, "uv.lock", &uv_lock),

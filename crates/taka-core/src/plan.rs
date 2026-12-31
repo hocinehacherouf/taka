@@ -429,8 +429,9 @@ fn cached<'a>(
     sources.entry(path.into()).or_insert_with(read)
 }
 
-// shortcut: each update parses the whole lock file a few times, here and in `apply`: about 6 s for
-// 1,000 updates in one lock file. Parse it once per file if a real project has that many.
+// shortcut: each update parses the whole lock file a few times, here and in `apply`: with 1,000
+// updates in one lock file of 1,000 packages, about 22 s to plan and 8 s to apply. Parse it once
+// per file if a real project has that many.
 /// The edit of a lock file for `update`, and the hashes of the files it was judged on.
 /// `texts` holds each lock file with the accepted updates so far.
 fn lock_edit(
@@ -457,12 +458,15 @@ fn lock_edit(
         cargo::writable(dep, &proposal.version, &read)?;
     }
     let mut hashes = vec![(path.clone(), sha256)];
-    let declared = dep.locked.iter().flat_map(|entry| &entry.declared);
-    for declared in declared.flatten() {
-        let manifest = slashed(&declared.path).ok_or_else(not_utf8)?;
-        let (_, sha256) = cached(sources, root, &manifest, ecosystems).clone()?;
-        hashes.push((manifest, sha256));
+    // All of them decide the answer: a feature changed in any one changes it.
+    let mut manifests = Vec::new();
+    for manifest in dep.locked.iter().flat_map(|entry| &*entry.manifests) {
+        let name = slashed(manifest).ok_or_else(not_utf8)?;
+        let (text, sha256) = cached(sources, root, &name, ecosystems).clone()?;
+        hashes.push((name, sha256));
+        manifests.push((manifest.as_path(), text));
     }
+    let manifests: Vec<(&Path, &str)> = manifests.iter().map(|(p, t)| (*p, t.as_str())).collect();
     let text = texts.entry(path.clone()).or_insert_with(|| read.clone());
     let version = &dep.reference.version;
     // By name and version: an earlier update may have removed lines above it.
@@ -474,12 +478,9 @@ fn lock_edit(
     if alone.transitive {
         return Err("a transitive package is not updated".into());
     }
-    let proven = ecosystem.relocks(dep, text, &proposal.version, net);
+    let proven = ecosystem.relocks(dep, text, &proposal.version, &manifests, net);
     let change = proven.map_err(|(why, failed)| {
-        errors.extend(failed.map(|message| ReportError {
-            scope: dep.name.clone(),
-            message,
-        }));
+        errors.extend(failed);
         why
     })?;
     let pin = update.pin.as_deref();

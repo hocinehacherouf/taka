@@ -216,6 +216,15 @@ fn needs(key: &str, value: &Value, dev: bool, base: Option<&Spec>) -> Result<Nee
     })
 }
 
+/// A `rust-version`: `1` and `1.70` are allowed.
+pub(super) fn rust_version(text: &str) -> Result<semver::Version, String> {
+    let mut text = text.to_string();
+    while text.matches('.').count() < 2 {
+        text.push_str(".0");
+    }
+    version_of(&text)
+}
+
 /// `root` is the directory of the lock file; the manifests are all those it covers.
 pub(super) fn members(root: &Path, manifests: &[(&Path, &str)]) -> Result<Members, String> {
     let top = root.join(MANIFEST);
@@ -269,12 +278,8 @@ pub(super) fn members(root: &Path, manifests: &[(&Path, &str)]) -> Result<Member
         };
         let version = text(about.version, &workspace.package.version)?;
         let version = version_of(version.as_deref().unwrap_or("0.0.0")).map_err(of)?;
-        if let Some(mut least) = text(about.rust, &workspace.package.rust)? {
-            // `1` and `1.70` are allowed.
-            while least.matches('.').count() < 2 {
-                least.push_str(".0");
-            }
-            let least = version_of(&least).map_err(of)?;
+        if let Some(least) = text(about.rust, &workspace.package.rust)? {
+            let least = rust_version(&least).map_err(of)?;
             rust = Some(rust.map_or(least.clone(), |rust| rust.min(least)));
         }
 

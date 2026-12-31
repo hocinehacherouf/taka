@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde::Deserialize;
 use toml::{Spanned, Value};
@@ -170,40 +171,6 @@ pub(super) fn lockfile(
     Ok(found.collect())
 }
 
-/// What the lock file has around one of its crates.io entries.
-pub(super) struct Around {
-    /// The name and version of every package of the lock file.
-    pub locked: Vec<(String, String)>,
-    /// Those of each package with a source that names the entry, and whether it is crates.io.
-    pub dependents: Vec<(String, String, bool)>,
-}
-
-pub(super) fn around(content: &str, name: &str, version: &str) -> Result<Around, String> {
-    let lock = parsed(content)?;
-    let is_it = |p: &&Locked| p.name.get_ref() == name && p.version.get_ref() == version;
-    let entry = lock.package.iter().find(is_it);
-    let entry = entry.ok_or_else(|| format!("`{name} {version}` is not locked"))?;
-    if entry.source.as_deref() != Some(CRATES_IO[0]) {
-        return Err(FOREIGN.into());
-    }
-    let fits = |(of, at, _): Named, p: &Locked| {
-        p.name.get_ref() == of && at.is_none_or(|at| p.version.get_ref() == at)
-    };
-    let pair = |p: &Locked| (p.name.get_ref().clone(), p.version.get_ref().clone());
-    // Without a source it is the project's own: what its manifest asks is in `declared`.
-    let dependents = lock.package.iter().filter_map(|p| {
-        let source = p.source.as_deref()?;
-        let mut list = p.dependencies.iter();
-        let names_it = list.any(|text| fits(named(text.get_ref()), entry));
-        let (of, at) = pair(p);
-        names_it.then(|| (of, at, source == CRATES_IO[0]))
-    });
-    Ok(Around {
-        locked: lock.package.iter().map(pair).collect(),
-        dependents: dependents.collect(),
-    })
-}
-
 pub(super) type Table = BTreeMap<Spanned<String>, Value>;
 
 #[derive(Deserialize)]
@@ -249,8 +216,9 @@ fn entries(table: Option<&Value>) -> impl Iterator<Item = (&String, &Value)> {
 struct Elsewhere {
     /// By `[patch]` or `[replace]`: declarations of these names are foreign.
     patched: Vec<(PathBuf, String)>,
-    /// By `[patch]` or `[replace]`, wherever to: a lock file may not follow the requirements.
-    overrides: Vec<(PathBuf, String)>,
+    /// The directory of each `[patch]` or `[replace]` entry, wherever to: a lock file may not
+    /// follow the requirements.
+    overrides: Vec<PathBuf>,
     /// By a path that leaves the scanned root: a lock file has no source for these.
     outside: Vec<(PathBuf, String)>,
     /// By any path, wherever it leads: `check` sends none of these names anywhere.
@@ -296,7 +264,7 @@ impl Elsewhere {
             if outside {
                 self.outside.push((dir.into(), name_of(key, spec)));
             }
-            self.overrides.push((dir.into(), name_of(key, spec)));
+            self.overrides.push(dir.into());
             if outside || from_registry_or_git(spec) {
                 self.patched.push((dir.into(), name_of(key, spec)));
             }
@@ -522,6 +490,8 @@ pub(super) fn pair(files: &mut [ExtractedFile]) {
             (*index, by_name(locked, crate_key))
         })
         .collect();
+    // For each lock file, its manifests.
+    let mut covering: BTreeMap<usize, Vec<PathBuf>> = BTreeMap::new();
     // For each lock file, the packages whose manifest's declarations are bound to it.
     let mut covered: BTreeMap<usize, BTreeSet<String>> = BTreeMap::new();
     // For each lock file and name, every declaration of the manifests it covers.
@@ -549,6 +519,7 @@ pub(super) fn pair(files: &mut [ExtractedFile]) {
         });
         if let Some(lock) = lock {
             covered.entry(lock).or_default().extend(name.clone());
+            covering.entry(lock).or_default().push(file.path.clone());
         }
         let under_replaced = replaced.iter().any(|r| dir.starts_with(r));
         let patched = elsewhere.patched.iter();
@@ -574,6 +545,7 @@ pub(super) fn pair(files: &mut [ExtractedFile]) {
                             entry.locked = Some(LockEntry {
                                 at: at.clone(),
                                 declared: Ok(Vec::new()),
+                                manifests: Default::default(),
                             });
                             entry.location = dep.location.clone();
                             entry.raw = dep.raw.clone();
@@ -620,18 +592,19 @@ pub(super) fn pair(files: &mut [ExtractedFile]) {
         } else {
             unused.then(|| "the lock file has an unused patch".into())
         };
+        // Of any package: the graph check does not model them.
         let near = |d: &PathBuf| d.starts_with(dir) || dir.starts_with(d);
-        let overrides = elsewhere.overrides.iter().filter(|(d, _)| near(d));
-        let overrides: BTreeSet<String> = overrides.map(|(_, name)| crate_key(name)).collect();
+        let patched = elsewhere.overrides.iter().any(near);
+        let incomplete =
+            incomplete.or_else(|| patched.then(|| "a package is patched or replaced".into()));
+        let manifests: Arc<[PathBuf]> = covering.remove(index).unwrap_or_default().into();
         for dep in files[*index].dependencies.iter_mut().flatten() {
             let Some(entry) = &mut dep.locked else {
                 continue;
             };
             let key = crate_key(&dep.name);
+            entry.manifests = manifests.clone();
             let by_name = || {
-                if overrides.contains(&key) {
-                    return Some(format!("`{}` is patched or replaced", dep.name));
-                }
                 let missed = unbound.get(index).is_some_and(|names| names.contains(&key));
                 missed.then(|| format!("a declaration of `{}` is bound to no entry", dep.name))
             };

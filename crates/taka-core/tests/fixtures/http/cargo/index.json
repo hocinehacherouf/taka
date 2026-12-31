@@ -7,6 +7,54 @@
   },
   {
     "method": "GET",
+    "url": "https://index.crates.io/zm/ij/zmij",
+    "status": 200,
+    "body_file": "zmij.jsonl"
+  },
+  {
+    "method": "GET",
+    "url": "https://index.crates.io/un/ic/unicode-ident",
+    "status": 200,
+    "body_file": "unicode-ident.jsonl"
+  },
+  {
+    "method": "GET",
+    "url": "https://index.crates.io/3/s/syn",
+    "status": 200,
+    "body_file": "syn.jsonl"
+  },
+  {
+    "method": "GET",
+    "url": "https://index.crates.io/se/rd/serde_derive",
+    "status": 200,
+    "body_file": "serde_derive.jsonl"
+  },
+  {
+    "method": "GET",
+    "url": "https://index.crates.io/se/rd/serde_core",
+    "status": 200,
+    "body_file": "serde_core.jsonl"
+  },
+  {
+    "method": "GET",
+    "url": "https://index.crates.io/se/rd/serde",
+    "status": 200,
+    "body_file": "serde.jsonl"
+  },
+  {
+    "method": "GET",
+    "url": "https://index.crates.io/pr/oc/proc-macro2",
+    "status": 200,
+    "body_file": "proc-macro2.jsonl"
+  },
+  {
+    "method": "GET",
+    "url": "https://index.crates.io/me/mc/memchr",
+    "status": 200,
+    "body_file": "memchr.jsonl"
+  },
+  {
+    "method": "GET",
     "url": "https://index.crates.io/it/oa/itoa",
     "status": 200,
     "body_file": "itoa.jsonl"

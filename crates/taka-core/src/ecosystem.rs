@@ -9,6 +9,7 @@ use crate::advisories::{self, Advisory};
 use crate::fetch::{Fetch, SourceError, host_of};
 use crate::model::{Dated, Dependency, EcosystemId, Fact, Facts, Release, Signal, fact};
 use crate::parse::MAX_BYTES;
+use crate::report::ReportError;
 use crate::version::VersionOrder;
 
 /// Environment variables, passed in so tests never read the process environment.
@@ -172,15 +173,17 @@ pub trait Ecosystem: Sync {
     ) -> Result<String, String> {
         Err("taka does not write this lock file yet".into())
     }
-    /// What `relock` has to change for that update, from what the registry says.
+    /// What `relock` has to change for that update, from what the registry says and `manifests`,
+    /// each a path and its text, those of the whole lock file.
     /// `Err` says why it cannot be written and, when a source failed to answer, that failure.
     fn relocks(
         &self,
         _dep: &Dependency,
         _lock: &str,
         _version: &str,
+        _manifests: &[(&Path, &str)],
         _net: &Net,
-    ) -> Result<LockChange, (String, Option<String>)> {
+    ) -> Result<LockChange, (String, Option<ReportError>)> {
         Err(("taka does not write this lock file yet".into(), None))
     }
 }

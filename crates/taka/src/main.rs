@@ -196,8 +196,8 @@ fn repository(
     accept: &[String],
 ) -> Result<u8, Box<dyn Error>> {
     let config = load(cli, path)?;
-    let (docker, npm) = (Docker::default(), Npm::default());
-    let ecosystems: [&dyn Ecosystem; 5] = [&docker, &GithubActions, &Cargo, &npm, &Pypi];
+    let (docker, cargo, npm) = (Docker::default(), Cargo::default(), Npm::default());
+    let ecosystems: [&dyn Ecosystem; 5] = [&docker, &GithubActions, &cargo, &npm, &Pypi];
     let report = report(cli, &config, |net| {
         let mut report = engine::run(path, &config, &ecosystems, net, mode);
         if matches!(mode, Mode::Plan) {
@@ -230,8 +230,8 @@ fn repository(
 /// Writes the edits of a plan file under `path`. A refusal is a report too.
 fn apply(cli: &Cli, file: &Path, path: &Path) -> Result<u8, Box<dyn Error>> {
     let config = load(cli, path)?;
-    let (docker, npm) = (Docker::default(), Npm::default());
-    let ecosystems: [&dyn Ecosystem; 5] = [&docker, &GithubActions, &Cargo, &npm, &Pypi];
+    let (docker, cargo, npm) = (Docker::default(), Cargo::default(), Npm::default());
+    let ecosystems: [&dyn Ecosystem; 5] = [&docker, &GithubActions, &cargo, &npm, &Pypi];
     let now = now()?;
     let mut report = Applied {
         schema_version: SCHEMA_VERSION,
@@ -271,11 +271,11 @@ fn apply(cli: &Cli, file: &Path, path: &Path) -> Result<u8, Box<dyn Error>> {
 fn check(cli: &Cli, kind: Kind, reference: &str) -> Result<u8, Box<dyn Error>> {
     // The project's own policy applies.
     let config = load(cli, Path::new("."))?;
-    let (docker, npm) = (Docker::default(), Npm::default());
+    let (docker, cargo, npm) = (Docker::default(), Cargo::default(), Npm::default());
     let (ecosystem, form): (&dyn Ecosystem, _) = match kind {
         Kind::Docker => (&docker, "an image such as `nginx:1.27`"),
         Kind::GithubActions => (&GithubActions, "`owner/repo@ref`"),
-        Kind::Cargo => (&Cargo, "a crate such as `serde@1.0.200`"),
+        Kind::Cargo => (&cargo, "a crate such as `serde@1.0.200`"),
         Kind::Npm => (&npm, "a package such as `@scope/name@1.2.3`"),
         Kind::Pypi => (&Pypi, "a package such as `requests==2.32.0`"),
     };

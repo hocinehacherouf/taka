@@ -1,29 +1,87 @@
 //! Rust crates used by Cargo.
 
 mod files;
-#[cfg_attr(not(test), expect(dead_code))]
 mod graph;
 mod lock;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde::Deserialize;
 
 use crate::ecosystem::{Ecosystem, ExtractedFile, LockChange, Net};
+use crate::engine::in_parallel;
 use crate::fetch::{Method, Request, SourceError, check_status, transport_error};
 use crate::model::{
     DateOrigin, Dated, Declared, Dependency, EcosystemId, NO_RELEASE_DATE, PinSource, Reference,
     Release, Signal,
 };
 use crate::parse::{MAX_BYTES, MAX_LOCKFILE_BYTES, made_of};
+use crate::report::ReportError;
 use crate::version::VersionOrder;
 
 const INDEX_HOST: &str = "index.crates.io";
 const INDEX_TTL: Duration = Duration::from_secs(3600);
 
-pub struct Cargo;
+/// What the index said of one version.
+struct Said {
+    yanked: bool,
+    cksum: String,
+    rust_version: Option<String>,
+    package: Result<graph::Package, String>,
+}
+
+/// None for a version the index does not list; Err when the source did not answer.
+type Answer = Result<Option<Arc<Said>>, String>;
+
+/// A crate and a version.
+type Asked = (String, String);
+
+/// Keeps what the index said for the run, failures included: each update of a lock file is
+/// checked against all of it.
+#[derive(Default)]
+pub struct Cargo {
+    said: Mutex<BTreeMap<Asked, Answer>>,
+}
+
+impl Cargo {
+    /// The answer for each of `wanted`, asking once for each crate not yet known.
+    fn said(&self, wanted: &BTreeSet<Asked>, net: &Net) -> BTreeMap<Asked, Answer> {
+        let mut said = self.said.lock().unwrap();
+        let mut missing: BTreeMap<&String, Vec<&String>> = BTreeMap::new();
+        for key @ (name, version) in wanted {
+            if !said.contains_key(key) {
+                missing.entry(name).or_default().push(version);
+            }
+        }
+        let missing: Vec<_> = missing.into_iter().collect();
+        let answers = in_parallel(&missing, |(name, versions)| {
+            let lines = index(name, net).map_err(|e| e.to_string());
+            let answer = |version: &String| -> Answer {
+                let lines = lines.as_ref().map_err(String::clone)?;
+                let line = lines.iter().find(|line| line.vers == *version);
+                Ok(line.map(|line| {
+                    Arc::new(Said {
+                        yanked: line.yanked,
+                        cksum: line.cksum.clone(),
+                        rust_version: line.rust_version.clone(),
+                        package: graph::listed(line),
+                    })
+                }))
+            };
+            let answered = versions.iter();
+            let answered =
+                answered.map(|&version| ((name.to_string(), version.clone()), answer(version)));
+            answered.collect::<Vec<_>>()
+        });
+        said.extend(answers.into_iter().flatten());
+        let known = wanted.iter();
+        let known = known.filter_map(|key| Some((key.clone(), said.get(key)?.clone())));
+        known.collect()
+    }
+}
 
 /// One version of a crate, as its index file lists it.
 #[derive(Deserialize)]
@@ -33,6 +91,7 @@ struct IndexLine {
     #[serde(default)]
     yanked: bool,
     pubtime: Option<jiff::Timestamp>,
+    rust_version: Option<String>,
     /// The format of the line: cargo skips one above 2.
     v: Option<u32>,
     deps: Option<Vec<IndexDep>>,
@@ -43,9 +102,8 @@ struct IndexLine {
     links: Option<String>,
 }
 
-#[derive(Clone, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Deserialize)]
 struct IndexDep {
-    // First, so that sorted lists are sorted by name.
     name: String,
     /// The crate, when `name` renames it.
     package: Option<String>,
@@ -57,201 +115,11 @@ struct IndexDep {
     default_features: Option<bool>,
     #[serde(default)]
     features: Vec<String>,
-    target: Option<String>,
     registry: Option<String>,
-}
-
-impl IndexDep {
-    fn krate(&self) -> String {
-        files::crate_key(self.package.as_ref().unwrap_or(&self.name))
-    }
 }
 
 fn requirement(text: &str) -> Result<semver::VersionReq, String> {
     semver::VersionReq::parse(text).map_err(|_| format!("`{text}`, which does not parse"))
-}
-
-/// Whether the requirement `text` admits `old`, when it admits `new` just as it does `old`:
-/// else cargo could move an edge between locked versions.
-fn keeps(text: &str, old: &semver::Version, new: &semver::Version) -> Result<bool, String> {
-    let wanted = requirement(text)?;
-    match (wanted.matches(old), wanted.matches(new)) {
-        (true, false) => Err(format!("`{text}`, which does not admit {new}")),
-        (false, true) => Err(format!("`{text}`, which admits {new} but not {old}")),
-        (admits, _) => Ok(admits),
-    }
-}
-
-/// The line of `version`, and what it depends on but for development.
-fn listed<'a>(
-    lines: &'a [IndexLine],
-    name: &str,
-    version: &str,
-) -> Result<(&'a IndexLine, Vec<&'a IndexDep>), String> {
-    let line = lines.iter().find(|line| line.vers == version);
-    let line = line.ok_or_else(|| format!("{name} {version} is not in the index"))?;
-    if line.v.is_some_and(|v| v > 2) {
-        return Err(format!("{name} {version} is in a newer index format"));
-    }
-    let deps = line.deps.as_ref();
-    let deps =
-        deps.ok_or_else(|| format!("the index lists no dependencies for {name} {version}"))?;
-    let used = deps.iter().filter(|d| d.kind.as_deref() != Some("dev"));
-    Ok((line, used.collect()))
-}
-
-/// Each dependency without its requirement, and that requirement, in one order.
-fn shape<'a>(deps: &[&'a IndexDep]) -> Vec<(IndexDep, &'a str)> {
-    let without = |dep: &'a IndexDep| {
-        let mut rest = dep.clone();
-        rest.req.clear();
-        rest.features.sort();
-        rest.kind.take_if(|kind| kind == "normal");
-        (rest, dep.req.as_str())
-    };
-    let mut shape: Vec<_> = deps.iter().map(|&dep| without(dep)).collect();
-    shape.sort();
-    shape
-}
-
-/// Each feature and what it turns on, in one order.
-fn features(line: &IndexLine) -> BTreeMap<&str, Vec<&str>> {
-    let mut all: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-    for (name, on) in line.features.iter().chain(line.features2.iter().flatten()) {
-        all.entry(name)
-            .or_default()
-            .extend(on.iter().map(String::as_str));
-    }
-    all.values_mut().for_each(|on| on.sort());
-    all
-}
-
-/// Whether, by the index, `dep` can go to `version` and every other package stay.
-/// `failed` gets the answer the index did not give, if that is why.
-fn unchanged(
-    dep: &Dependency,
-    lock: &str,
-    version: &str,
-    net: &Net,
-    failed: &mut Option<String>,
-) -> Result<(), String> {
-    let name = dep.name.as_str();
-    let old = dep.reference.version.as_deref().unwrap_or_default();
-    let new =
-        semver::Version::parse(version).map_err(|_| format!("`{version}` is not a version"))?;
-
-    let old_version =
-        semver::Version::parse(old).map_err(|_| format!("`{old}` is not a version"))?;
-
-    let entry = dep.locked.as_ref();
-    let entry = entry.ok_or("what declares the entry is not known")?;
-    // Every declaration of the name: one that admits neither version is another entry's.
-    let mut admits_old = false;
-    for declared in entry.declared.as_ref().map_err(String::clone)? {
-        admits_old |= keeps(&declared.requirement, &old_version, &new)
-            .map_err(|why| format!("{} requires {why}", declared.path.display()))?;
-    }
-    if !admits_old {
-        return Err(format!("no declaration of {name} admits {old}"));
-    }
-    // Before anything is sent: the name of a package from elsewhere stays here.
-    if dep.foreign.is_some() {
-        return Err(files::FOREIGN.into());
-    }
-    let around = files::around(lock, name, old)?;
-    // Each dependent is one index fetch, and a crafted lock file can list thousands.
-    //
-    // shortcut: at most 1,000 dependents. Raise it if a real workspace locks more.
-    if around.dependents.len() > 1000 {
-        return Err(format!("more than 1,000 dependents of {name} {old}"));
-    }
-
-    let mut fetched = |name: &str| {
-        index(name, net).map_err(|e| {
-            *failed = Some(e.to_string());
-            format!("{name}: {e}")
-        })
-    };
-    let lines = fetched(name)?;
-    let (next, next_deps) = listed(&lines, name, version)?;
-    if next.yanked {
-        return Err(format!("{name} {version} is yanked"));
-    }
-    let (now, now_deps) = listed(&lines, name, old)?;
-    let (before, after) = (shape(&now_deps), shape(&next_deps));
-    let rests = |shape: &[(IndexDep, &str)]| -> Vec<IndexDep> {
-        shape.iter().map(|(rest, _)| rest.clone()).collect()
-    };
-    let (rest_before, rest_after) = (rests(&before), rests(&after));
-    if rest_before != rest_after {
-        let at = (0..).find(|&i| rest_before.get(i) != rest_after.get(i));
-        let differ = at.and_then(|i| {
-            let both = [rest_before.get(i), rest_after.get(i)];
-            both.into_iter().flatten().min()
-        });
-        let krate = differ.map(IndexDep::krate).unwrap_or_default();
-        return Err(format!(
-            "{name} {version} changes the dependency on `{krate}`"
-        ));
-    }
-    if features(now) != features(next) {
-        return Err(format!("{name} {version} changes the features"));
-    }
-    if now.links != next.links {
-        return Err(format!("{name} {version} changes `links`"));
-    }
-
-    // Cargo gives each requirement the lowest locked version that fits: one more or one fewer
-    // to choose from can move an edge.
-    let locked: Vec<(String, semver::Version)> = around
-        .locked
-        .iter()
-        .map(|(of, at)| {
-            let at = semver::Version::parse(at).map_err(|_| format!("`{at}` is not a version"))?;
-            Ok((files::crate_key(of), at))
-        })
-        .collect::<Result<_, String>>()?;
-    for ((_, was), (dep, wants)) in before.iter().zip(&after) {
-        if was == wants {
-            continue;
-        }
-        let krate = dep.krate();
-        let admitted = |text: &str| -> Result<Vec<&semver::Version>, String> {
-            let wanted = requirement(text)
-                .map_err(|why| format!("{name} {version} requires {krate} {why}"))?;
-            let of_crate = locked.iter().filter(|(of, _)| *of == krate);
-            let fits = of_crate.map(|(_, at)| at).filter(|at| wanted.matches(at));
-            Ok(fits.collect())
-        };
-        if admitted(was)? != admitted(wants)? {
-            return Err(format!(
-                "{name} {version} requires {krate} `{wants}`, which admits other locked versions than `{was}`"
-            ));
-        }
-    }
-
-    let key = files::crate_key(name);
-    for (dependent, at, crates_io) in &around.dependents {
-        if !crates_io {
-            return Err(format!(
-                "{dependent} {at}, not from crates.io, depends on {name} {old}"
-            ));
-        }
-        let lines = fetched(dependent)?;
-        let (_, deps) = listed(&lines, dependent, at)?;
-        // Every requirement it has on the package: it may have several, renamed or of another kind.
-        let mut admits_old = false;
-        for wanted in deps.iter().filter(|d| d.krate() == key) {
-            admits_old |= keeps(&wanted.req, &old_version, &new)
-                .map_err(|why| format!("{dependent} {at} requires {name} {why}"))?;
-        }
-        if !admits_old {
-            return Err(format!(
-                "{dependent} {at} has no requirement in the index that admits {name} {old}"
-            ));
-        }
-    }
-    Ok(())
 }
 
 /// The requirement of a manifest that keeps `dep` from `version`: no cargo command changes that.
@@ -495,14 +363,92 @@ impl Ecosystem for Cargo {
         dep: &Dependency,
         lock: &str,
         version: &str,
+        manifests: &[(&Path, &str)],
         net: &Net,
-    ) -> Result<LockChange, (String, Option<String>)> {
+    ) -> Result<LockChange, (String, Option<ReportError>)> {
         if let Some(why) = held_back_by(dep, version) {
             return Err((why, None));
         }
-        let mut failed = None;
-        unchanged(dep, lock, version, net, &mut failed)
-            .map(|()| LockChange::default())
-            .map_err(|why| (with_command(dep, version, why), failed))
+        let cargo = |why| (with_command(dep, version, why), None);
+        let entry = dep.locked.as_ref();
+        let entry = entry.ok_or_else(|| cargo("what declares the entry is not known".into()))?;
+        if let Err(why) = &entry.declared {
+            return Err(cargo(why.clone()));
+        }
+        // Before anything is sent: the name of a package from elsewhere stays here.
+        if dep.foreign.is_some() {
+            return Err(cargo(files::FOREIGN.into()));
+        }
+        let lock = lock::Lock::read(lock).map_err(cargo)?;
+        let old = dep.reference.version.as_deref().unwrap_or_default();
+        let old = lock.entry(&dep.name, old).map_err(cargo)?;
+        let root = entry.at.path.parent().unwrap_or(Path::new(""));
+        let members = graph::members(root, manifests).map_err(cargo)?;
+        let (registry, path): (Vec<_>, Vec<_>) =
+            lock.packages.keys().partition(|id| id.source.is_some());
+        let own: Result<Vec<_>, String> = path
+            .into_iter()
+            .map(|id| {
+                let found = members.packages.get(&(id.name.clone(), id.version.clone()));
+                let why = || format!("no manifest that was read is of {}", id.label());
+                Ok((id.clone(), found.ok_or_else(why)?))
+            })
+            .collect();
+        let own = own.map_err(cargo)?;
+
+        let new = lock::Id {
+            version: lock::version_of(version).map_err(cargo)?,
+            ..old.clone()
+        };
+        let registry: Vec<&lock::Id> = registry.into_iter().chain([&new]).collect();
+        let asked = |id: &lock::Id| (id.name.clone(), id.version.to_string());
+        let answers = self.said(&registry.iter().map(|id| asked(id)).collect(), net);
+        let mut said = Vec::new();
+        for id in registry {
+            match answers.get(&asked(id)) {
+                Some(Ok(Some(one))) => said.push((id, one)),
+                Some(Err(message)) => {
+                    let why = format!("{}: {message}", id.name);
+                    let failed = ReportError {
+                        scope: id.name.clone(),
+                        message: message.clone(),
+                    };
+                    return Err((with_command(dep, version, why), Some(failed)));
+                }
+                _ => return Err(cargo(format!("{} is not in the index", id.label()))),
+            }
+        }
+        let mut packages: graph::Packages = own.into_iter().collect();
+        for &(id, one) in &said {
+            let package = one.package.as_ref();
+            let package = package.map_err(|why| cargo(format!("{}: {why}", id.label())))?;
+            packages.insert(id.clone(), package);
+        }
+
+        // The new version is the last asked.
+        let (_, next) = said
+            .pop()
+            .ok_or_else(|| cargo("nothing to update".into()))?;
+        if next.yanked {
+            return Err(cargo(format!("{} is yanked", new.label())));
+        }
+        if let (Some(needs), Some(declared)) = (&next.rust_version, &members.rust) {
+            let needs = graph::rust_version(needs).map_err(cargo)?;
+            if needs > *declared {
+                let short = |v: &semver::Version| match v.patch {
+                    0 => format!("{}.{}", v.major, v.minor),
+                    _ => v.to_string(),
+                };
+                let why = format!(
+                    "{} {version} needs Rust {}, more than the {} a manifest declares",
+                    dep.name,
+                    short(&needs),
+                    short(declared)
+                );
+                // No command: cargo would lock it too.
+                return Err((why, None));
+            }
+        }
+        graph::change(&lock, &packages, &old, version, &next.cksum).map_err(cargo)
     }
 }

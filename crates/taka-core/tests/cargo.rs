@@ -766,6 +766,7 @@ fn a_paired_entry_keeps_every_declaration() {
         .map(|n| format!("x{n} = {{ package = \"two\", version = \"1\" }}\n"))
         .collect();
     let many = member("b", &many);
+    let long = member("b", &format!("two = \">=1.0{}\"\n", " ".repeat(256)));
     let other = member(
         "b",
         "two = \"=1.0.0\"\nt2 = { package = \"two\", version = \">=1.0.1, <3\" }\n",
@@ -778,7 +779,7 @@ fn a_paired_entry_keeps_every_declaration() {
     // known.
     type Asked<'a> = Result<&'a [(&'a str, &'a str)], &'a str>;
     type Case<'a> = (&'a [(&'a str, &'a str)], Asked<'a>);
-    let cases: [Case; 10] = [
+    let cases: [Case; 11] = [
         (&[], Ok(&[("a", "1.0"), ("b", ">=1.0")])),
         (
             &[
@@ -801,6 +802,8 @@ fn a_paired_entry_keeps_every_declaration() {
         (&[("b/Cargo.lock", &lock)], Err("`b`")),
         (&[("b/Cargo.toml", &aliased)], Err("bound to no entry")),
         (&[("b/Cargo.toml", &many)], Err("too many declarations")),
+        // Each entry of the name gets a copy of it.
+        (&[("b/Cargo.toml", &long)], Err("longer than 256 bytes")),
     ];
     for (changed, want) in cases {
         let repo = tempfile::tempdir().unwrap();

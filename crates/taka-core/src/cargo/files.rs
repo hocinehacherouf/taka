@@ -532,12 +532,16 @@ fn locked_as(declared: &Dependency, locked: &[Dependency], places: &ByName) -> V
     found
 }
 
-/// A crafted manifest can declare one package many thousand times, and each declaration is
-/// copied into every entry of that name.
+/// A crafted manifest can declare one package many thousand times, or with a huge requirement,
+/// and each declaration is copied into every entry of that name.
 ///
-/// shortcut: at most 100 declarations of a name. Raise it if a real workspace has more.
+/// shortcut: at most 100 declarations of a name and 256 bytes of requirement. Raise them if a
+/// real workspace has more.
 fn declare(declared: &mut Result<Vec<Declared>, String>, path: &Path, requirement: &str) {
     match declared {
+        Ok(_) if requirement.len() > 256 => {
+            *declared = Err("a requirement is longer than 256 bytes".into())
+        }
         Ok(all) if all.len() < 100 => all.push(Declared {
             path: path.into(),
             requirement: requirement.into(),

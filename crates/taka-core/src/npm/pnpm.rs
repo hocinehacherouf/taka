@@ -7,7 +7,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use serde_saphyr::Spanned;
 
-use super::{Lock, NOT_NPM, PNPM_LOCK, dependency, directory, is_public};
+use super::{Direct, Lock, NOT_NPM, PNPM_LOCK, check_directory, dependency, directory, is_public};
 use crate::model::Dependency;
 use crate::parse::{inside, yaml_documents};
 
@@ -167,6 +167,8 @@ pub(super) fn read(path: &Path, content: &str) -> Result<Lock, String> {
         }
     }
     for (importer, documents) in importers {
+        check_directory(&importer)?;
+        let mut direct = Direct::new();
         let declared = documents.iter().flat_map(|d| {
             let sections = [
                 &d.dependencies,
@@ -180,7 +182,7 @@ pub(super) fn read(path: &Path, content: &str) -> Result<Lock, String> {
             let Some(version) = resolved(name, &declared.value, &catalogs) else {
                 // Only a workspace member is the project's own: the rest is left to the manifest.
                 if specifier(&declared.value).is_some_and(|s| s.starts_with("workspace:")) {
-                    lock.direct.push((importer.clone(), name.clone(), None));
+                    direct.push((name.clone(), None));
                 }
                 continue;
             };
@@ -203,10 +205,10 @@ pub(super) fn read(path: &Path, content: &str) -> Result<Lock, String> {
             }
             // What has no entry and is not the project's own is not accounted for.
             if at.is_some() || link.is_some() || keys.iter().any(|key| own.contains(key)) {
-                lock.direct.push((importer.clone(), name.clone(), at));
+                direct.push((name.clone(), at));
             }
         }
-        lock.importers.push(importer);
+        lock.importers.push((importer, direct));
     }
     // The lock file does not record registries.
     lock.unsaid = (0..lock.dependencies.len()).collect();
@@ -214,7 +216,8 @@ pub(super) fn read(path: &Path, content: &str) -> Result<Lock, String> {
     for dep in &mut lock.dependencies {
         dep.transitive = true;
     }
-    for at in lock.direct.iter().filter_map(|&(_, _, at)| at) {
+    let direct = lock.importers.iter().flat_map(|(_, direct)| direct);
+    for at in direct.filter_map(|&(_, at)| at) {
         lock.dependencies[at].transitive = false;
     }
     Ok(lock)

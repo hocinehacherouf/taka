@@ -1,7 +1,7 @@
 //! `package.json`.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use serde::Deserialize;
@@ -14,13 +14,16 @@ const NO_LOCK: &str = "no lockfile: the version in use is not known";
 
 /// One line of a manifest's dependencies.
 pub(super) struct Declared {
+    /// The one it is installed under: an alias names another package.
     pub name: String,
-    spec: String,
-    pub line: u32,
+    pub dependency: Dependency,
+    /// Whether a lock file speaks for it.
+    pub accounted: bool,
 }
 
-/// What the manifest installs. `peerDependencies` are asked of the host, not installed.
-pub(super) fn declared(content: &str) -> Result<Vec<Declared>, String> {
+/// What the manifest installs, but the project's own code. `peerDependencies` are asked of the
+/// host, not installed.
+pub(super) fn declared(path: &Path, content: &str) -> Result<Vec<Declared>, String> {
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct Manifest<'a> {
@@ -40,27 +43,14 @@ pub(super) fn declared(content: &str) -> Result<Vec<Declared>, String> {
         manifest.dev_dependencies,
         manifest.optional_dependencies,
     ];
-    Ok(all
-        .into_iter()
-        .flatten()
-        .map(|(name, spec)| Declared {
+    let declared = all.into_iter().flatten().filter_map(|(name, spec)| {
+        Some(Declared {
             name: name.into(),
-            spec: spec.into_owned(),
-            line: lines.of(name),
+            dependency: judge(path, name, &spec, lines.of(name))?,
+            accounted: false,
         })
-        .collect())
-}
-
-/// What a manifest depends on beyond the names a lock file accounts for.
-pub(super) fn read(
-    path: &Path,
-    content: &str,
-    accounted: &BTreeSet<String>,
-) -> Result<Vec<Dependency>, String> {
-    let dir = directory(path);
-    let declared = declared(content)?.into_iter();
-    let declared = declared.filter(|d| !accounted.contains(&d.name));
-    Ok(declared.filter_map(|d| judge(path, dir, &d)).collect())
+    });
+    Ok(declared.collect())
 }
 
 enum Spec {
@@ -98,8 +88,8 @@ fn classify(dir: &Path, spec: &str) -> Spec {
     }
 }
 
-fn judge(path: &Path, dir: &Path, declared: &Declared) -> Option<Dependency> {
-    let (mut name, mut spec) = (declared.name.as_str(), declared.spec.trim());
+fn judge(path: &Path, name: &str, spec: &str, line: u32) -> Option<Dependency> {
+    let (mut name, mut spec) = (name, spec.trim());
     if let Some(alias) = spec.strip_prefix("npm:") {
         // The first `@` of a scoped name is its own.
         let at = alias.get(1..).and_then(|rest| rest.find('@'));
@@ -108,7 +98,7 @@ fn judge(path: &Path, dir: &Path, declared: &Declared) -> Option<Dependency> {
             None => (alias, ""),
         };
     }
-    let kind = classify(dir, spec);
+    let kind = classify(directory(path), spec);
     // A URL can hold a password: it is not copied into the report.
     let raw = match kind {
         Spec::Own => return None,
@@ -116,7 +106,7 @@ fn judge(path: &Path, dir: &Path, declared: &Declared) -> Option<Dependency> {
         Spec::Exact | Spec::Unknown => format!("{name}@{spec}"),
     };
     let version = matches!(kind, Spec::Exact).then(|| spec.into());
-    let mut dep = dependency(name, version, None, path, declared.line, raw);
+    let mut dep = dependency(name, version, None, path, line, raw);
     match kind {
         Spec::Elsewhere => dep.foreign = Some(NOT_NPM.into()),
         Spec::Unknown => {

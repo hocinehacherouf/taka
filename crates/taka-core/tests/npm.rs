@@ -251,6 +251,18 @@ fn unread_lockfile_versions_are_errors() {
     );
 }
 
+/// Each level of a directory is searched for each dependency: a crafted one would take hours.
+#[test]
+fn an_absurdly_deep_directory_is_an_error() {
+    let deep = "a/".repeat(101);
+    let npm = format!(r#"{{"lockfileVersion": 3, "packages": {{"{deep}a": {{}}}}}}"#);
+    let pnpm = format!("lockfileVersion: '9.0'\nimporters:\n  {deep}a: {{}}\n");
+    for (name, lock) in [("package-lock.json", npm), ("pnpm-lock.yaml", pnpm)] {
+        let error = Npm::default().extract(Path::new(name), &lock);
+        assert!(error.unwrap_err().contains("deeper than"), "{name}");
+    }
+}
+
 /// What a lock file does not account for is judged as without one; the project's own code, which
 /// it links, is accounted for and never asked by name.
 #[test]

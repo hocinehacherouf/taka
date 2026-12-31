@@ -6,7 +6,7 @@ use std::path::Path;
 use serde::Deserialize;
 use serde::de::IgnoredAny;
 
-use super::{Lock, NOT_NPM, dependency, directory, file_name, is_public};
+use super::{Direct, Lock, NOT_NPM, check_directory, dependency, directory, file_name, is_public};
 use crate::parse::{Lines, inside};
 
 const MODULES: &str = "node_modules/";
@@ -58,13 +58,15 @@ pub(super) fn read(path: &Path, content: &str) -> Result<Lock, String> {
     let (lines, dir) = (Lines::new(content), directory(path));
     let lockfile = file_name(path);
     let mut lock = Lock::default();
-    // By key: the place of a package in `lock.dependencies`, what is the project's own code, and
-    // which of that is a local archive.
+    // By directory, then by name: what its `node_modules` holds, as a place in
+    // `lock.dependencies` or none for the project's own code.
+    let mut modules: HashMap<&str, HashMap<&str, Option<usize>>> = HashMap::new();
+    // By key: the same places, and which of the project's own code is a local archive.
     let mut index = HashMap::new();
-    let mut own = HashSet::new();
     let mut archives = HashSet::new();
     let mut importers = Vec::new();
     for (&key, package) in &file.packages {
+        check_directory(key)?;
         let Some((parent, installed_as)) = installed(key) else {
             // The root, a workspace member or a directory the project depends on.
             if inside(dir, key).is_some() {
@@ -77,7 +79,10 @@ pub(super) fn read(path: &Path, content: &str) -> Result<Lock, String> {
         let mut unsaid = false;
         let public = if package.link {
             if resolved.is_some_and(|target| inside(dir, target).is_some()) {
-                own.insert(key);
+                modules
+                    .entry(parent)
+                    .or_default()
+                    .insert(installed_as, None);
                 continue;
             }
             false
@@ -86,7 +91,10 @@ pub(super) fn read(path: &Path, content: &str) -> Result<Lock, String> {
                 Some(url) if is_public(url) => true,
                 Some(url) => match url.strip_prefix("file:") {
                     Some(tarball) if inside(dir, tarball).is_some() => {
-                        own.insert(key);
+                        modules
+                            .entry(parent)
+                            .or_default()
+                            .insert(installed_as, None);
                         archives.insert(key);
                         continue;
                     }
@@ -123,7 +131,10 @@ pub(super) fn read(path: &Path, content: &str) -> Result<Lock, String> {
         if unsaid && public {
             lock.unsaid.push(lock.dependencies.len());
         }
-        index.insert(key, lock.dependencies.len());
+        let at = lock.dependencies.len();
+        index.insert(key, at);
+        let beside = modules.entry(parent).or_default();
+        beside.insert(installed_as, Some(at));
         lock.dependencies.push(dep);
     }
     for (importer, package) in importers {
@@ -132,28 +143,23 @@ pub(super) fn read(path: &Path, content: &str) -> Result<Lock, String> {
             &package.dev_dependencies,
             &package.optional_dependencies,
         ];
+        // Found as Node finds it: the nearest `node_modules` upwards.
+        let above = std::iter::successors(Some(importer), |from| {
+            let up = from.rsplit_once('/').map_or("", |(up, _)| up);
+            (!from.is_empty()).then_some(up)
+        });
+        let above: Vec<_> = above.filter_map(|from| modules.get(from)).collect();
+        let mut direct = Direct::new();
         for name in declared.into_iter().flat_map(BTreeMap::keys) {
-            // Found as Node finds it: the nearest `node_modules` upwards.
-            let mut from = importer;
-            loop {
-                let slash = if from.is_empty() { "" } else { "/" };
-                let key = format!("{from}{slash}{MODULES}{name}");
-                if own.contains(key.as_str()) {
-                    lock.direct.push((importer.into(), name.clone(), None));
-                    break;
-                }
-                if let Some(&at) = index.get(key.as_str()) {
-                    lock.dependencies[at].transitive = false;
-                    lock.direct.push((importer.into(), name.clone(), Some(at)));
-                    break;
-                }
-                if from.is_empty() {
-                    break;
-                }
-                from = from.rsplit_once('/').map_or("", |(up, _)| up);
+            let Some(&at) = above.iter().find_map(|modules| modules.get(name.as_str())) else {
+                continue;
+            };
+            if let Some(at) = at {
+                lock.dependencies[at].transitive = false;
             }
+            direct.push((name.clone(), at));
         }
-        lock.importers.push(importer.into());
+        lock.importers.push((importer.into(), direct));
     }
     Ok(lock)
 }

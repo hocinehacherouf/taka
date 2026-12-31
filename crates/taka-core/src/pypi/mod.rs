@@ -4,7 +4,7 @@ mod index;
 mod project;
 mod requirements;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::ecosystem::{Ecosystem, ExtractedFile, Net};
 use crate::fetch::SourceError;
@@ -20,8 +20,9 @@ const LOCK: &str = "uv.lock";
 const MANIFEST: &str = "pyproject.toml";
 /// Read to know where packages come from, by `pair`.
 const SETTINGS: [&str; 3] = ["uv.toml", "pip.conf", "pip.ini"];
-/// `SETTINGS`, and the manifest, whose options hold for requirements files.
-const ROOT_SETTINGS: [&str; 4] = ["uv.toml", "pip.conf", "pip.ini", MANIFEST];
+/// `SETTINGS`, and what else holds for requirements installed at the root.
+const REQUIREMENTS: &str = "requirements.txt";
+const ROOT_SETTINGS: [&str; 5] = ["uv.toml", "pip.conf", "pip.ini", MANIFEST, REQUIREMENTS];
 
 pub struct Pypi;
 
@@ -124,9 +125,22 @@ impl Ecosystem for Pypi {
         declared.find_map(|dep| dep.foreign.clone().filter(|_| dep.name == name))
     }
 
-    fn declare(&self, dep: &Dependency) -> Option<(&'static str, String)> {
+    fn includes(&self, path: &Path, content: &str) -> Vec<PathBuf> {
+        match file_name(path).ends_with(".txt") {
+            true => requirements::included(path, content),
+            false => Vec::new(),
+        }
+    }
+
+    fn declare(&self, dep: &Dependency, files: &[ExtractedFile]) -> Option<(&'static str, String)> {
         let version = dep.reference.version.as_deref()?;
-        Some(("requirements.txt", format!("{}=={version}\n", dep.name)))
+        let mut content = format!("{}=={version}\n", dep.name);
+        // Installed with the project's own, so that their options hold for it, as `pair`
+        // reads them. The declaration is one directory below the root.
+        if files.iter().any(|f| f.path == Path::new(REQUIREMENTS)) {
+            content += &format!("-r ../{REQUIREMENTS}\n");
+        }
+        Some((REQUIREMENTS, content))
     }
 
     fn parse_arg(&self, arg: &str) -> Option<Dependency> {

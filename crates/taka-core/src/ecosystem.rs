@@ -58,8 +58,13 @@ pub trait Ecosystem: Sync {
     /// judged: a lock file can speak for the manifest beside it.
     fn pair(&self, _files: &mut [ExtractedFile]) {}
     /// The files at a project root that can send a package elsewhere than its public registry.
+    /// Those they include are read too: see [`Ecosystem::includes`].
     fn settings(&self) -> &'static [&'static str] {
         &[]
+    }
+    /// The files the one at `path` reads its packages or options from.
+    fn includes(&self, _path: &Path, _content: &str) -> Vec<PathBuf> {
+        Vec::new()
     }
     /// Why `file`, one of `settings`, takes `name` from elsewhere than its public registry.
     fn routed(&self, name: &str, file: &ExtractedFile) -> Option<String> {
@@ -67,7 +72,12 @@ pub trait Ecosystem: Sync {
         declared.find_map(|dep| dep.foreign.clone().filter(|_| dep.name == name))
     }
     /// A manifest that declares `dep` alone, as its file name and content.
-    fn declare(&self, _dep: &Dependency) -> Option<(&'static str, String)> {
+    /// `files` are the `settings` that are there.
+    fn declare(
+        &self,
+        _dep: &Dependency,
+        _files: &[ExtractedFile],
+    ) -> Option<(&'static str, String)> {
         None
     }
     /// For `taka check`: the dependency has no location.

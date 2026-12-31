@@ -115,7 +115,7 @@ impl Ecosystem for Cargo {
         })
     }
 
-    fn declare(&self, dep: &Dependency) -> Option<(&'static str, String)> {
+    fn declare(&self, dep: &Dependency, _: &[ExtractedFile]) -> Option<(&'static str, String)> {
         let version = dep.reference.version.as_deref()?;
         // `parse_arg` let neither hold a quote.
         let manifest = format!("[dependencies]\n{} = \"={version}\"\n", dep.name);

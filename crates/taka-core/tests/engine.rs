@@ -537,9 +537,19 @@ fn check_follows_the_settings_of_the_root() {
     ] {
         fs::write(root.path().join(path), content).unwrap();
     }
+    fs::write(
+        root.path().join("package.json"),
+        r#"{"dependencies": {"gitted": "github:acme/gitted", "aliased": "npm:other@1.0.0",
+            "own": "workspace:*", "listed": "^1.0.0"}}"#,
+    )
+    .unwrap();
     let config = config::load(root.path(), None).unwrap();
     let npm = Npm::default();
-    let cases: [(&dyn Ecosystem, &str, bool); 7] = [
+    let cases: [(&dyn Ecosystem, &str, bool); 11] = [
+        (&npm, "gitted@1.0.0", true),
+        (&npm, "aliased@1.0.0", true),
+        (&npm, "own@1.0.0", true),
+        (&npm, "listed@1.0.0", false),
         (&npm, "@acme/secret@1.0.0", true),
         (&npm, "left-pad@1.0.0", false),
         (&Cargo, "acme_internal@1.0.0", true),
@@ -562,6 +572,23 @@ fn check_follows_the_settings_of_the_root() {
         let rule = &report.dependencies[0].finding.rule;
         assert_eq!(rule == "source-not-assessed", foreign, "{arg}");
         assert_eq!(fetch.requests().is_empty(), foreign, "{arg}");
+    }
+}
+
+/// pip takes the options of the files a `requirements.txt` includes for all it installs.
+#[test]
+fn check_follows_the_requirements_of_the_root() {
+    let requests = Pypi.parse_arg("requests==2.32.0").unwrap();
+    for (base, foreign) in [("-i https://example.com/simple\n", true), ("a==1\n", false)] {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(
+            root.path().join("requirements.txt"),
+            "-r requirements-base.txt\n",
+        )
+        .unwrap();
+        fs::write(root.path().join("requirements-base.txt"), base).unwrap();
+        let found = engine::foreign_by_settings(&requests, &Pypi, root.path());
+        assert_eq!(found.is_some(), foreign, "{base}");
     }
 }
 

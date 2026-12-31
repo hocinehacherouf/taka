@@ -21,9 +21,9 @@ pub(super) struct Declared {
     pub accounted: bool,
 }
 
-/// What the manifest installs, but the project's own code. `peerDependencies` are asked of the
+/// The name, specification and line of each dependency. `peerDependencies` are asked of the
 /// host, not installed.
-pub(super) fn declared(path: &Path, content: &str) -> Result<Vec<Declared>, String> {
+fn specs(content: &str) -> Result<Vec<(String, String, u32)>, String> {
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct Manifest<'a> {
@@ -43,14 +43,37 @@ pub(super) fn declared(path: &Path, content: &str) -> Result<Vec<Declared>, Stri
         manifest.dev_dependencies,
         manifest.optional_dependencies,
     ];
-    let declared = all.into_iter().flatten().filter_map(|(name, spec)| {
-        Some(Declared {
-            name: name.into(),
-            dependency: judge(path, name, &spec, lines.of(name))?,
-            accounted: false,
-        })
-    });
+    let specs = all.into_iter().flatten();
+    let specs = specs.map(|(name, spec)| (name.into(), spec.into_owned(), lines.of(name)));
+    Ok(specs.collect())
+}
+
+/// What the manifest installs, but the project's own code.
+pub(super) fn declared(path: &Path, content: &str) -> Result<Vec<Declared>, String> {
+    let declared = specs(content)?
+        .into_iter()
+        .filter_map(|(name, spec, line)| {
+            Some(Declared {
+                dependency: judge(path, &name, &spec, line)?,
+                name,
+                accounted: false,
+            })
+        });
     Ok(declared.collect())
+}
+
+/// Whether what is installed under `name` is not the registry package of that name: the
+/// project's own code, an alias of another, or from elsewhere.
+pub(super) fn routed(path: &Path, content: &str, name: &str) -> bool {
+    specs(content).is_ok_and(|specs| {
+        specs.iter().any(|(key, spec, line)| {
+            let found = judge(path, key, spec, *line);
+            match found {
+                Some(dep) if dep.name == name => dep.foreign.is_some(),
+                _ => key == name,
+            }
+        })
+    })
 }
 
 enum Spec {

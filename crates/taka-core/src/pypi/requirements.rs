@@ -1,7 +1,7 @@
 //! `requirements*.txt`, written by hand or compiled by `pip-compile` or `uv pip compile`.
 
 use std::collections::{BTreeSet, HashMap};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use super::{all_foreign, declared, file_name, is_name, is_vcs};
 use crate::ecosystem::ExtractedFile;
@@ -50,6 +50,16 @@ pub(super) fn extract(path: &Path, content: &str) -> Vec<Dependency> {
         all_foreign(&mut found);
     }
     found
+}
+
+/// The files under the scanned root that the file at `path` installs with `-r` and `-c`.
+pub(super) fn included(path: &Path, content: &str) -> Vec<PathBuf> {
+    let directory = path.parent().unwrap_or(Path::new(""));
+    let (_, included) = options(content);
+    included
+        .iter()
+        .filter_map(|p| inside(directory, p))
+        .collect()
 }
 
 /// pip takes the index options of a file for everything it installs, the files it includes

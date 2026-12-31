@@ -507,7 +507,7 @@ fn world() -> World {
 fn relocks_refuses() {
     type Case = (&'static str, fn(&mut World));
     // What the reason names, or nothing when the update is still accepted.
-    let cases: [Case; 27] = [
+    let cases: [Case; 28] = [
         ("", |_| {}),
         // Neither a dev-dependency nor an order is a difference.
         ("", |w| {
@@ -603,6 +603,10 @@ fn relocks_refuses() {
             let io = format!("name = \"e\"\nversion = \"1.0.0\"\nsource = \"{IO}\"");
             let git = format!("name = \"e\"\nversion = \"1.0.0\"\n{git}");
             w.lock = w.lock.replace(&io, &git);
+        }),
+        // Cargo skips a line of a newer index format than it knows.
+        ("p 1.0.1 is in a newer index format", |w| {
+            w.p[1]["v"] = json!(3)
         }),
         // An answer that says nothing of dependencies does not say there are none.
         ("lists no dependencies", |w| {

@@ -30,6 +30,8 @@ struct IndexLine {
     #[serde(default)]
     yanked: bool,
     pubtime: Option<jiff::Timestamp>,
+    /// The format of the line: cargo skips one above 2.
+    v: Option<u32>,
     deps: Option<Vec<IndexDep>>,
     #[serde(default)]
     features: BTreeMap<String, Vec<String>>,
@@ -85,6 +87,9 @@ fn listed<'a>(
 ) -> Result<(&'a IndexLine, Vec<&'a IndexDep>), String> {
     let line = lines.iter().find(|line| line.vers == version);
     let line = line.ok_or_else(|| format!("{name} {version} is not in the index"))?;
+    if line.v.is_some_and(|v| v > 2) {
+        return Err(format!("{name} {version} is in a newer index format"));
+    }
     let deps = line.deps.as_ref();
     let deps =
         deps.ok_or_else(|| format!("the index lists no dependencies for {name} {version}"))?;

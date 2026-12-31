@@ -286,6 +286,7 @@ mod tests {
             transitive: false,
             unresolved_reason: None,
             foreign: None,
+            locked: None,
         }
     }
 

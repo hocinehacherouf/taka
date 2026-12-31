@@ -127,7 +127,11 @@ Run both from the repository root: paths in a plan are relative to the scanned d
 and `.github/workflows/actions.lock` is looked up under the scanned directory and above it.
 
 The plan is the `plan` field of the JSON report: `files` (with their SHA-256), `edits`
-(the line `before` and `after`) and `skipped`. Read it like a diff: whoever can edit it
+(the line `before` and `after`) and `skipped`. An update of `Cargo.lock` is at the
+entry's `name` line, which does not change, and lists its other lines in `also`; `files` then
+has the manifests that declare the package too. In the report, a Cargo dependency paired with a
+lock file has `locked`: where the lock file names it (`at`) and what declares it
+(`declared`, or why that is not known). Read it like a diff: whoever can edit it
 can point an edit at another version. `--out` does not write through a symbolic link.
 
 Only `allow` updates become edits. `--accept <NAME>`, repeatable, also takes the newest
@@ -149,8 +153,12 @@ The reasons include:
 - the new line would not read back as this dependency and version (the text on the line
   is not the reference);
 - two dependencies share the line: neither is edited;
-- any update of a Cargo, npm, pnpm, pip or uv dependency: taka does not write these files
-  yet;
+- a Cargo update that `Cargo.lock` alone cannot take, with the cargo command to run, or, when
+  a requirement in `Cargo.toml` keeps the version out, the file and requirement to change first
+  (see [Writing `Cargo.lock`](../README.md#writing-cargolock)), and one of a dependency
+  without a lock file;
+- two updates of one lock file that are not safe together: the first is kept;
+- any update of an npm, pnpm, pip or uv dependency: taka does not write these files yet;
 - an action to pin whose version does not start with `v`: taka only reads `# v…`
   comments, so the next scan would lose the version.
 
@@ -168,6 +176,8 @@ It also refuses:
 - a path that is not relative to `PATH`, goes through a symbolic link, is under `.git`,
   is ignored by `ignore.paths`, or is not a file an enabled ecosystem reads;
 - an edit whose verdict is not `allow`, or `review` with `accepted`;
+- an update of a lock file whose lines are not the ones taka computes from the file, that
+  is of a transitive package, or `also` on another kind of edit;
 - an edit that does not match its file, is not a plain version and pin, would drop a
   pin written in the file or required by `pin`, or gives a file that does not read back
   as the plan says;

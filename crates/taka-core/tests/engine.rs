@@ -395,6 +395,7 @@ impl Ecosystem for Stub {
                 transitive: kind == "transitive",
                 unresolved_reason: None,
                 foreign: (kind == "foreign").then(|| "not from the stub registry".into()),
+                locked: None,
             })
         };
         (1..).zip(content.lines()).map(dependency).collect()
@@ -449,8 +450,8 @@ fn run_stub(lock: &str, fetch: &dyn Fetch) -> (Report, Vec<String>) {
         now: "2026-12-28T00:00:00Z".parse().unwrap(),
         env: &Env::new(),
     };
-    let report = engine::run(repo.path(), &config, &[&Stub], &net, Mode::Plan);
-    let plan = plan::build(repo.path(), &report, &config, &[&Stub], &[]).unwrap();
+    let mut report = engine::run(repo.path(), &config, &[&Stub], &net, Mode::Plan);
+    let plan = plan::build(repo.path(), &mut report, &config, &[&Stub], &[], &net).unwrap();
     (report, plan.skipped.into_iter().map(|s| s.reason).collect())
 }
 

@@ -124,7 +124,14 @@ fn edit_line(out: &mut String, edit: &Edit) {
     let pinned = if edit.pin.is_some() { " (pinned)" } else { "" };
     let accepted = if edit.accepted { " (accepted)" } else { "" };
     let change = format!("{} {} -> {}", edit.name, edit.from, edit.version);
-    line(out, &format!("  {at:<28}  {change}{pinned}{accepted}"));
+    let others = match edit.also.len() {
+        0 => String::new(),
+        n => format!(" (+{})", many(n, "line")),
+    };
+    line(
+        out,
+        &format!("  {at:<28}  {change}{pinned}{accepted}{others}"),
+    );
 }
 
 /// The report of `apply`, done or refused.

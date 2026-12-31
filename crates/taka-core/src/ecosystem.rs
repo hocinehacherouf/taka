@@ -3,6 +3,8 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
+use serde::{Deserialize, Serialize};
+
 use crate::advisories::{self, Advisory};
 use crate::fetch::{Fetch, SourceError, host_of};
 use crate::model::{Dated, Dependency, EcosystemId, Fact, Facts, Release, Signal, fact};
@@ -32,6 +34,16 @@ impl Net<'_> {
         let token = self.env.get("GITHUB_TOKEN").map(String::as_str);
         token.filter(|t| trusted && !t.is_empty())
     }
+}
+
+/// A line of a lock file that an update replaces.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Change {
+    /// 1-based.
+    pub line: u32,
+    /// The line as it is and as it becomes, without its ending.
+    pub before: String,
+    pub after: String,
 }
 
 /// A file an ecosystem matched, for [`Ecosystem::pair`].
@@ -140,6 +152,32 @@ pub trait Ecosystem: Sync {
         version: &str,
         pin: Option<&str>,
     ) -> Result<String, String>;
+    /// Whether what the project declares for `dep` admits `version`.
+    fn admits(&self, _dep: &Dependency, _version: &str) -> bool {
+        true
+    }
+    /// The lines of `lock` that take `dep`, an entry as the lock file alone reads, to
+    /// `version` without changing another package. Pure text.
+    fn relock(
+        &self,
+        _dep: &Dependency,
+        _lock: &str,
+        _version: &str,
+        _pin: Option<&str>,
+    ) -> Result<Vec<Change>, String> {
+        Err("taka does not write this lock file yet".into())
+    }
+    /// Whether, from what the registry says, `relock` can leave every other package as it is.
+    /// `Err` says why not and, when a source failed to answer, that failure.
+    fn relocks(
+        &self,
+        _dep: &Dependency,
+        _lock: &str,
+        _version: &str,
+        _net: &Net,
+    ) -> Result<(), (String, Option<String>)> {
+        Ok(())
+    }
 }
 
 /// For a manifest whose lock file could not be read: the versions in use are there, so nothing

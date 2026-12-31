@@ -619,7 +619,8 @@ struct Judge<'a> {
 }
 
 impl Judge<'_> {
-    /// The proposal, and the newest candidate when that is another.
+    /// The proposal, and the newest candidate when that is another. An allowed version that the
+    /// declarations admit is preferred to a newer one they do not.
     fn propose(
         &mut self,
         newer: &[&Release],
@@ -627,6 +628,8 @@ impl Judge<'_> {
         current_date: &Signal<Dated>,
     ) -> (Option<Proposal>, Option<Proposal>) {
         let mut held_back = None;
+        // The newest allowed candidate, when the declarations do not admit it.
+        let mut outside = None;
         for (index, release) in newer.iter().take(CANDIDATE_CAP).enumerate() {
             let date = match index {
                 0 => newest_date.clone(),
@@ -643,10 +646,17 @@ impl Judge<'_> {
             if index == 0 || allowed {
                 proposal.pin = self.pin(release);
             }
-            if allowed {
+            if allowed && self.ecosystem.admits(self.dep, &release.version) {
                 return (Some(proposal), held_back);
             }
-            held_back.get_or_insert(proposal);
+            if allowed {
+                outside.get_or_insert(proposal);
+            } else if outside.is_none() {
+                held_back.get_or_insert(proposal);
+            }
+        }
+        if outside.is_some() {
+            return (outside, held_back);
         }
         match self.same_version(current_date) {
             Some(extra) if extra.verdict.action == Action::Allow => (Some(extra), held_back),
@@ -742,7 +752,10 @@ impl Judge<'_> {
     }
 
     fn pin(&mut self, release: &Release) -> Signal<String> {
-        if !self.pinning() && self.dep.reference.pin_source != Some(PinSource::Inline) {
+        let pinned = self.dep.reference.pin_source == Some(PinSource::Inline)
+            // An update of a lock file entry is written with its checksum.
+            || self.dep.locked.is_some();
+        if !self.pinning() && !pinned {
             return Signal::NotApplicable;
         }
         match &release.pin {

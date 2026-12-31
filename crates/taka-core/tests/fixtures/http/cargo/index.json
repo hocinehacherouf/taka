@@ -6,6 +6,24 @@
     "body_file": "time.jsonl"
   },
   {
+    "method": "GET",
+    "url": "https://index.crates.io/it/oa/itoa",
+    "status": 200,
+    "body_file": "itoa.jsonl"
+  },
+  {
+    "method": "GET",
+    "url": "https://index.crates.io/qu/ot/quote",
+    "status": 200,
+    "body_file": "quote.jsonl"
+  },
+  {
+    "method": "GET",
+    "url": "https://index.crates.io/se/rd/serde_json",
+    "status": 200,
+    "body_file": "serde_json.jsonl"
+  },
+  {
     "method": "POST",
     "url": "https://api.osv.dev/v1/query",
     "body_contains": "\"time\"",

@@ -57,6 +57,7 @@ pub fn action_dependency(
         transitive: false,
         unresolved_reason: None,
         foreign: None,
+        locked: None,
     })
 }
 

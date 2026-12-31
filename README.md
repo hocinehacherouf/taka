@@ -15,7 +15,7 @@ Only `apply` changes files, and only the dependency references a plan lists.
 | --- | --- | --- | --- | --- |
 | Docker | `Dockerfile`, Compose files, images named in workflows and actions | the registry of each image | yes | yes |
 | GitHub Actions | workflows, `action.yml`, `actions.lock` | GitHub | yes | yes, not while there is an `actions.lock` |
-| Cargo | `Cargo.toml`, `Cargo.lock` (versions 3 and 4), `.cargo/config.toml` | crates.io | yes | not yet |
+| Cargo | `Cargo.toml`, `Cargo.lock` (versions 3 and 4), `.cargo/config.toml` | crates.io | yes | `Cargo.lock` only, for [updates that change no other package](#writing-cargolock) |
 | npm | `package.json`, `package-lock.json` and `npm-shrinkwrap.json` (lockfileVersion 2 and 3), `.npmrc` | registry.npmjs.org | yes | not yet |
 | pnpm | `package.json`, `pnpm-lock.yaml` (lockfileVersion 6.x, 9.x and 13.0), `pnpm-workspace.yaml`, `.npmrc` | registry.npmjs.org | yes | not yet |
 | pip | `requirements*.txt`, `requirements/*.txt`, `constraints*.txt`, `pip.conf` and `pip.ini` (these three for their index options only) | pypi.org | yes | not yet |
@@ -35,12 +35,28 @@ links are not followed: a linked file is an error, a linked directory is not ent
 Yarn, Bun, Poetry, Pipenv, pip-tools `.in` files, `setup.py`, `setup.cfg`, Go, Maven and
 private registries.
 
+### Writing `Cargo.lock`
+
+taka writes `Cargo.lock`, without running cargo, for updates that the requirement in
+`Cargo.toml` already allows and that change no other package: the version, the checksum and the
+lines that name them. About half of in-range updates pass today (measured: 47% to the newest
+version, 62% to the next). The rest is skipped with the reason. When a requirement in
+`Cargo.toml` is what keeps the version out, change it first; other skips name the cargo command.
+
+- `Cargo.toml` is never written: the newest allowed version that its requirement admits is
+  proposed. When there is none, the newest allowed one is reported and left out.
+- A new version often needs a locked dependency to move with it (`serde` with `serde_derive`,
+  `clap` with `clap_builder`): those are skipped.
+- A lock file that is already out of date with its manifests stays so.
+- `apply` uses no network and recomputes the lines only: trust a plan file as you would a pull
+  request. It cannot know that the new version was yanked after the plan was made.
+
 ### Limits of the package managers
 
 - **Transitive packages are checked against advisories only** (vulnerable, malicious,
   exploited). A yanked or deprecated one is not flagged, its age is not checked and no
   update is proposed for it.
-- **Nothing is written for Cargo, npm, pnpm, pip or uv.** `apply` leaves their updates out.
+- **Nothing is written for npm, pnpm, pip or uv.** `apply` leaves their updates out.
 - **A private package name can be sent to the public registry and to OSV** when its registry
   is set outside the scanned directory, and the lock file does not say where the package
   comes from: `~/.npmrc`, pnpm's global settings, the `pip.conf` or `uv.toml` of the user or

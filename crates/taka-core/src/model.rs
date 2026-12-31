@@ -56,6 +56,34 @@ pub struct Reference {
     pub unresolved: bool,
 }
 
+/// One manifest requirement a lock file entry answers to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Declared {
+    /// Relative to the scanned root.
+    pub path: PathBuf,
+    pub requirement: String,
+}
+
+/// The lock file entry behind a dependency that was given a manifest line.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct LockEntry {
+    /// Where the lock file names it.
+    pub at: Location,
+    /// Every declaration bound to the entry, or why they cannot all be known.
+    #[serde(serialize_with = "declarations")]
+    pub declared: Result<Vec<Declared>, String>,
+}
+
+fn declarations<S: Serializer>(
+    declared: &Result<Vec<Declared>, String>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    match declared {
+        Ok(all) => all.serialize(serializer),
+        Err(reason) => BTreeMap::from([("unknown", reason)]).serialize(serializer),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Dependency {
     pub ecosystem: EcosystemId,
@@ -71,6 +99,8 @@ pub struct Dependency {
     /// `not from crates.io`. It is then reviewed as it is, and no source is told its name.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub foreign: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub locked: Option<LockEntry>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]

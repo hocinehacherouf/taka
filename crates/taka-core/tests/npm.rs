@@ -632,7 +632,7 @@ fn planned(repo: &str, lockfile: &str, foreign: &[&str]) {
         now: "2026-12-31T00:00:00Z".parse().unwrap(),
         env: &Env::new(),
     };
-    let report = engine::run(&root, &config, &[&Npm::default()], &net, Mode::Plan);
+    let mut report = engine::run(&root, &config, &[&Npm::default()], &net, Mode::Plan);
     assert!(report.errors.is_empty(), "{:?}", report.errors);
     assert_eq!(report.dependencies.len(), 2 + foreign.len());
 
@@ -663,7 +663,7 @@ fn planned(repo: &str, lockfile: &str, foreign: &[&str]) {
         }
     }
 
-    let plan = plan::build(&root, &report, &config, &[&Npm::default()], &[]).unwrap();
+    let plan = plan::build(&root, &mut report, &config, &[&Npm::default()], &[], &net).unwrap();
     assert!(plan.edits.is_empty());
     let reason = format!("taka does not write {lockfile} yet");
     assert!(

@@ -7,7 +7,10 @@ Each breaking change is listed here.
 
 - `scan`, `plan` and `check` read Cargo, npm, pnpm, pip and uv projects. The ecosystems
   `cargo`, `npm` and `pypi` are enabled by default. Locked transitive packages are checked
-  against advisories only. `apply` does not write their files yet.
+  against advisories only. `apply` does not write the files of npm, pnpm, pip or uv yet.
+- `plan` and `apply` write `Cargo.lock` for updates that the requirement already allows and
+  that change no other package. A plan edit has `also`, the other lines it changes, and a
+  Cargo dependency paired with a lock file has `locked` in the JSON report.
 - New fact `withdrawn` (yanked or deprecated). The presets send it to `review`.
 - The JSON report summary has `advisories_only`, and a report can show the rule
   `source-not-assessed`.

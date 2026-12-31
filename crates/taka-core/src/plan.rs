@@ -1,7 +1,7 @@
 //! The edits a `plan` report asks for, and writing them.
 
 use std::collections::BTreeSet;
-use std::collections::btree_map::{BTreeMap, Entry};
+use std::collections::btree_map::BTreeMap;
 use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
 use std::io::{self, ErrorKind, Write};
@@ -12,10 +12,11 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::actions::LOCK_PATH;
+use crate::cargo;
 use crate::config::Config;
 use crate::discovery::ignore_set;
-use crate::ecosystem::{Ecosystem, max_bytes};
-use crate::model::{Dependency, EcosystemId, PinSource, Signal};
+use crate::ecosystem::{Change, Ecosystem, Net, max_bytes};
+use crate::model::{Dependency, EcosystemId, Location, PinSource, Signal};
 use crate::parse::{made_of, read_text_up_to};
 use crate::policy::Action;
 use crate::report::{DependencyReport, Proposal, Report, ReportError, SCHEMA_VERSION};
@@ -54,6 +55,9 @@ pub struct Edit {
     /// The whole line, without its ending.
     pub before: String,
     pub after: String,
+    /// The other lines of the file this update changes: those of a lock file entry.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub also: Vec<Change>,
     pub verdict: Action,
     pub accepted: bool,
 }
@@ -109,8 +113,8 @@ fn locked(root: &Path) -> bool {
 }
 
 fn must_pin(dep: &Dependency, config: &Config) -> bool {
-    dep.reference.pin_source == Some(PinSource::Inline)
-        || config.pin.get(&dep.ecosystem) == Some(&true)
+    // Each pin source is a pin to keep: the file's own, or the lock file's.
+    dep.reference.pin_source.is_some() || config.pin.get(&dep.ecosystem) == Some(&true)
 }
 
 /// The reference `edit` is about.
@@ -147,6 +151,10 @@ fn rewritten(
     for edit in edits {
         let line = &mut lines[edit.line as usize - 1];
         line.replace_range(..edit.before.len(), &edit.after);
+        for change in &edit.also {
+            let line = &mut lines[change.line as usize - 1];
+            line.replace_range(..change.before.len(), &change.after);
+        }
     }
     let content = lines.concat();
     let old = extracted(ecosystems, path, text)?;
@@ -161,6 +169,8 @@ fn rewritten(
             && new.ecosystem == old.ecosystem
             && new.name == old.name
             && new.location == old.location
+            && new.transitive == old.transitive
+            && new.foreign == old.foreign
             && !new.reference.unresolved
             && new.reference.version.as_ref() == Some(&edit.version)
             && new.reference.pin == edit.pin
@@ -171,13 +181,15 @@ fn rewritten(
     Ok(content)
 }
 
-/// The plan of a finished `plan` report. `Err` when a name in `accept` matches no dependency.
+/// The plan of a finished `plan` report, which gets the sources that failed while it was made.
+/// `Err` when a name in `accept` matches no dependency.
 pub fn build(
     root: &Path,
-    report: &Report,
+    report: &mut Report,
     config: &Config,
     ecosystems: &[&dyn Ecosystem],
     accept: &[String],
+    net: &Net,
 ) -> Result<Plan, String> {
     let known = |name: &&String| {
         report
@@ -194,6 +206,7 @@ pub fn build(
     let mut files = BTreeMap::new();
     let mut edits = Vec::new();
     let mut skipped = Vec::new();
+    let mut updates = Vec::new();
     for one in &report.dependencies {
         let dep = &one.dependency;
         let path = dep.location.as_ref().and_then(|at| slashed(&at.path));
@@ -232,31 +245,15 @@ pub fn build(
             );
             continue;
         }
-        let same_line = |d: &&DependencyReport| d.dependency.location == dep.location;
+        // An entry of a lock file is edited there, not on its manifest line.
+        let same_line = |d: &&DependencyReport| match &dep.locked {
+            Some(entry) => place(&d.dependency) == Some(&entry.at),
+            None => d.dependency.location == dep.location,
+        };
         if report.dependencies.iter().filter(same_line).count() > 1 {
             skip("another dependency is on the same line".into());
             continue;
         }
-        let Some(path) = path.clone() else {
-            skip("the path is not valid UTF-8".into());
-            continue;
-        };
-        let source = match sources.entry(path.clone()) {
-            Entry::Occupied(entry) => entry.into_mut(),
-            Entry::Vacant(entry) => entry.insert(read_source(root, &location.path, ecosystems)),
-        };
-        let (text, sha256) = match source {
-            Ok(source) => source,
-            Err(error) => {
-                skip(error.clone());
-                continue;
-            }
-        };
-        let index = (location.line as usize).checked_sub(1);
-        let Some(before) = index.and_then(|index| text.lines().nth(index)) else {
-            skip("the file no longer has this line".into());
-            continue;
-        };
         let pin = match &proposal.pin {
             _ if !must_pin(dep, config) => None,
             Signal::Value(pin) => Some(pin.clone()),
@@ -272,6 +269,33 @@ pub fn build(
         };
         let Some(ecosystem) = ecosystems.iter().find(|e| e.id() == dep.ecosystem) else {
             skip(format!("{} is not available", dep.ecosystem.name()));
+            continue;
+        };
+        if let Some(entry) = &dep.locked {
+            updates.push(Update {
+                dep,
+                at: &entry.at,
+                ecosystem: *ecosystem,
+                proposal,
+                pin,
+                accepted,
+            });
+            continue;
+        }
+        let Some(path) = path.clone() else {
+            skip("the path is not valid UTF-8".into());
+            continue;
+        };
+        let (text, sha256) = match cached(&mut sources, root, &path, ecosystems) {
+            Ok(source) => source,
+            Err(error) => {
+                skip(error.clone());
+                continue;
+            }
+        };
+        let index = (location.line as usize).checked_sub(1);
+        let Some(before) = index.and_then(|index| text.lines().nth(index)) else {
+            skip("the file no longer has this line".into());
             continue;
         };
         let after = match ecosystem.rewrite(dep, before, &proposal.version, pin.as_deref()) {
@@ -292,6 +316,7 @@ pub fn build(
             pin,
             before: before.into(),
             after,
+            also: Vec::new(),
             verdict: proposal.verdict.action,
             accepted,
         };
@@ -302,7 +327,39 @@ pub fn build(
         files.insert(edit.path.clone(), sha256.clone());
         edits.push(edit);
     }
+    // In the order `apply` takes them: each is judged on what the earlier ones leave.
+    updates.sort_by_key(|update| update.at);
+    let mut texts = BTreeMap::new();
+    let mut errors = Vec::new();
+    for update in updates {
+        let dep = update.dep;
+        match lock_edit(
+            root,
+            &update,
+            &mut sources,
+            &mut texts,
+            ecosystems,
+            net,
+            &mut errors,
+        ) {
+            Ok((edit, hashes)) => {
+                files.extend(hashes);
+                edits.push(edit);
+            }
+            Err(reason) => skipped.push(Skipped {
+                name: dep.name.clone(),
+                path: dep.location.as_ref().and_then(|at| slashed(&at.path)),
+                line: dep.location.as_ref().map(|at| at.line),
+                reason,
+            }),
+        }
+    }
     edits.sort_by(|a, b| (&a.path, a.line).cmp(&(&b.path, b.line)));
+    for error in errors {
+        if !report.errors.contains(&error) {
+            report.errors.push(error);
+        }
+    }
     Ok(Plan {
         expires_at: report.generated_at + SignedDuration::from_hours(PLAN_TTL_HOURS),
         files: files
@@ -312,6 +369,118 @@ pub fn build(
         edits,
         skipped,
     })
+}
+
+/// A chosen proposal for a dependency that a lock file holds.
+struct Update<'a> {
+    dep: &'a Dependency,
+    /// Where the lock file names it.
+    at: &'a Location,
+    ecosystem: &'a dyn Ecosystem,
+    proposal: &'a Proposal,
+    pin: Option<String>,
+    accepted: bool,
+}
+
+fn place(dep: &Dependency) -> Option<&Location> {
+    let locked = dep.locked.as_ref().map(|entry| &entry.at);
+    locked.or(dep.location.as_ref())
+}
+
+/// The lines of its file an edit changes.
+fn lines_of(edit: &Edit) -> impl Iterator<Item = u32> {
+    let also = edit.also.iter().map(|change| change.line);
+    [edit.line].into_iter().chain(also)
+}
+
+fn cached<'a>(
+    sources: &'a mut BTreeMap<String, Source>,
+    root: &Path,
+    path: &str,
+    ecosystems: &[&dyn Ecosystem],
+) -> &'a Source {
+    let read = || read_source(root, Path::new(path), ecosystems);
+    sources.entry(path.into()).or_insert_with(read)
+}
+
+// shortcut: each update parses the whole lock file a few times, here and in `apply`: about 6 s for
+// 1,000 updates in one lock file. Parse it once per file if a real project has that many.
+/// The edit of a lock file for `update`, and the hashes of the files it was judged on.
+/// `texts` holds each lock file with the accepted updates so far.
+fn lock_edit(
+    root: &Path,
+    update: &Update,
+    sources: &mut BTreeMap<String, Source>,
+    texts: &mut BTreeMap<String, String>,
+    ecosystems: &[&dyn Ecosystem],
+    net: &Net,
+    errors: &mut Vec<ReportError>,
+) -> Result<(Edit, Vec<(String, String)>), String> {
+    let Update {
+        dep,
+        at,
+        ecosystem,
+        proposal,
+        ..
+    } = *update;
+    let not_utf8 = || "the path is not valid UTF-8".to_string();
+    let path = slashed(&at.path).ok_or_else(not_utf8)?;
+    let (read, sha256) = cached(sources, root, &path, ecosystems).clone()?;
+    // Before the first parse of the whole file.
+    if dep.ecosystem == EcosystemId::Cargo {
+        cargo::writable(dep, &proposal.version, &read)?;
+    }
+    let mut hashes = vec![(path.clone(), sha256)];
+    let declared = dep.locked.iter().flat_map(|entry| &entry.declared);
+    for declared in declared.flatten() {
+        let manifest = slashed(&declared.path).ok_or_else(not_utf8)?;
+        let (_, sha256) = cached(sources, root, &manifest, ecosystems).clone()?;
+        hashes.push((manifest, sha256));
+    }
+    let text = texts.entry(path.clone()).or_insert(read);
+    let version = &dep.reference.version;
+    let alone = extracted(ecosystems, &path, text)?
+        .into_iter()
+        .find(|alone| {
+            alone.name == dep.name
+                && alone.reference.version == *version
+                && alone.location.as_ref() == Some(at)
+        })
+        .ok_or("the lock file no longer has this entry")?;
+    // `apply` reads the lock file alone and refuses these, whatever a manifest pairs with them.
+    if alone.transitive {
+        return Err("a transitive package is not updated".into());
+    }
+    let pin = update.pin.as_deref();
+    let also = ecosystem.relock(&alone, text, &proposal.version, pin)?;
+    let proven = ecosystem.relocks(dep, text, &proposal.version, net);
+    proven.map_err(|(why, failed)| {
+        errors.extend(failed.map(|message| ReportError {
+            scope: dep.name.clone(),
+            message,
+        }));
+        why
+    })?;
+    let index = (at.line as usize).checked_sub(1);
+    let line = index.and_then(|index| text.lines().nth(index));
+    let line = line.ok_or("the file no longer has this line")?;
+    let edit = Edit {
+        ecosystem: dep.ecosystem,
+        name: dep.name.clone(),
+        path,
+        line: at.line,
+        raw: alone.raw.clone(),
+        from: current(&alone),
+        version: proposal.version.clone(),
+        pin: update.pin.clone(),
+        before: line.into(),
+        after: line.into(),
+        also,
+        verdict: proposal.verdict.action,
+        accepted: update.accepted,
+    };
+    *text = rewritten(ecosystems, &edit.path, text, &[&edit])?;
+    Ok((edit, hashes))
 }
 
 /// Read from the file alone, so that `apply` can check what its report shows.
@@ -464,6 +633,8 @@ pub fn apply(
         let found = extracted(&enabled, path, text).map_err(|error| format!("{path}: {error}"))?;
         let mut here = Vec::new();
         let mut taken = BTreeSet::new();
+        // The lock file as the earlier updates leave it.
+        let mut updated = text.clone();
         for edit in plan.edits.iter().filter(|edit| edit.path == *path) {
             let refused = |why: &str| format!("{path}:{}: {why}", edit.line);
             let dep = found
@@ -484,14 +655,35 @@ pub fn apply(
             }
             let index = (edit.line as usize).saturating_sub(1);
             let body = text.lines().nth(index).unwrap_or_default();
-            let after = ecosystem
-                .rewrite(dep, body, &edit.version, edit.pin.as_deref())
-                .map_err(|error| refused(&error))?;
-            if body != edit.before || after != edit.after || current(dep) != edit.from {
+            let locked = dep.reference.pin_source == Some(PinSource::Lockfile);
+            let matches = if locked {
+                // `plan` proposes none for these.
+                if dep.transitive {
+                    return Err(refused("a transitive package is not updated").into());
+                }
+                let pin = edit.pin.as_deref();
+                let also = ecosystem
+                    .relock(dep, &updated, &edit.version, pin)
+                    .map_err(|error| refused(&error))?;
+                also == edit.also && body == edit.after
+            } else {
+                if !edit.also.is_empty() {
+                    return Err(refused("only a lock file update changes other lines").into());
+                }
+                let after = ecosystem
+                    .rewrite(dep, body, &edit.version, edit.pin.as_deref())
+                    .map_err(|error| refused(&error))?;
+                after == edit.after
+            };
+            if !matches || body != edit.before || current(dep) != edit.from {
                 return Err(refused("the edit does not match the file").into());
             }
-            if !taken.insert(edit.line) {
+            if !lines_of(edit).all(|line| taken.insert(line)) {
                 return Err(refused("two edits on one line").into());
+            }
+            if locked {
+                updated = rewritten(&enabled, path, &updated, &[edit])
+                    .map_err(|error| refused(&error))?;
             }
             here.push(edit);
         }
@@ -613,6 +805,8 @@ mod tests {
     use super::*;
     use crate::actions::GithubActions;
     use crate::docker::Docker;
+    use crate::ecosystem::Env;
+    use crate::fetch::FixtureFetch;
     use crate::model::Facts;
     use crate::policy::Verdict;
     use crate::report::{SCHEMA_VERSION, Summary};
@@ -820,6 +1014,16 @@ mod tests {
             (with(|e| e.after = "RUN curl evil".into()), "does not match"),
             (with(|e| e.version = "1 2".into()), "not a version"),
             (with(|e| e.verdict = Action::Review), "cannot be applied"),
+            (
+                with(|e| {
+                    e.also = vec![Change {
+                        line: 1,
+                        before: String::new(),
+                        after: "RUN curl evil".into(),
+                    }]
+                }),
+                "only a lock file update",
+            ),
             // Exactly what `rewrite` gives without a pin, for a file that has one.
             (
                 with(|e| {
@@ -917,7 +1121,7 @@ mod tests {
         dependencies: Vec<DependencyReport>,
         accept: &[&str],
     ) -> Result<Plan, String> {
-        let report = Report {
+        let mut report = Report {
             schema_version: SCHEMA_VERSION,
             command: "plan".into(),
             generated_at: "2026-12-29T09:00:00Z".parse().unwrap(),
@@ -929,7 +1133,19 @@ mod tests {
         let config = config();
         let accept: Vec<String> = accept.iter().map(|&a| a.into()).collect();
         let docker = Docker::default();
-        build(root, &report, &config, &[&docker, &GithubActions], &accept)
+        // Nothing here asks the network.
+        let http = tempfile::tempdir().unwrap();
+        fs::write(http.path().join("index.json"), "[]").unwrap();
+        let fetch = FixtureFetch::new(http.path());
+        let env = Env::new();
+        let net = Net {
+            fetch: &fetch,
+            github_api_url: "",
+            now: report.generated_at,
+            env: &env,
+        };
+        let ecosystems: [&dyn Ecosystem; 2] = [&docker, &GithubActions];
+        build(root, &mut report, &config, &ecosystems, &accept, &net)
     }
 
     #[test]

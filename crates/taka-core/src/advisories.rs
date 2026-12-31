@@ -198,6 +198,11 @@ fn parse_affected(
     Some(advisory)
 }
 
+/// The query endpoints leave these out, a record read by id does not.
+fn withdrawn(record: &Value) -> bool {
+    !record["withdrawn"].is_null()
+}
+
 /// Every record OSV returns for `query`, all pages.
 fn osv_query(
     mut query: Value,
@@ -207,7 +212,7 @@ fn osv_query(
     let mut found = Vec::new();
     for _ in 0..MAX_PAGES {
         let answer = osv_post(OSV_URL, &query, net)?;
-        for record in items(&answer["vulns"]) {
+        for record in items(&answer["vulns"]).filter(|r| !withdrawn(r)) {
             found.push(parse(record).ok_or_else(no_id)?);
         }
         match answer["next_page_token"].as_str() {
@@ -291,6 +296,9 @@ pub fn for_locked<'a>(packages: &'a BTreeSet<Package>, net: &Net) -> BTreeMap<&'
                 ..
             } = package;
             let parsed = records[id].as_ref().map_err(ToString::to_string);
+            if parsed.as_ref().is_ok_and(|record| withdrawn(record)) {
+                continue;
+            }
             let parsed = parsed.and_then(|record| {
                 let advisory = parse_package(record, ecosystem, name, *order);
                 advisory.ok_or_else(|| no_id().to_string())
@@ -666,6 +674,35 @@ mod tests {
         let known = found.values().next().unwrap();
         assert_eq!(known.advisories[0].id, "MAL-2");
         assert!(known.error.is_some());
+    }
+
+    /// A cached answer can still name a record OSV has withdrawn since.
+    #[test]
+    fn withdrawn_records_are_not_advisories() {
+        let dir = tempfile::tempdir().unwrap();
+        let record = json!({"id": "MAL-1", "withdrawn": "2026-01-01T00:00:00Z"});
+        let index = json!([
+            {"method": "POST", "url": OSV_BATCH_URL, "status": 200,
+                "body": json!({"results": [{"vulns": [{"id": "MAL-1"}]}]}).to_string()},
+            {"method": "GET", "url": format!("{OSV_RECORD_URL}/MAL-1"), "status": 200,
+                "body": record.to_string()},
+            {"method": "POST", "url": OSV_URL, "status": 200,
+                "body": json!({"vulns": [record]}).to_string()},
+        ]);
+        std::fs::write(dir.path().join("index.json"), index.to_string()).unwrap();
+        let (fetch, env) = (FixtureFetch::new(dir.path()), Env::new());
+        let net = net(&fetch, &env);
+        let packages = BTreeSet::from([Package {
+            ecosystem: "npm",
+            order: VersionOrder::Semver,
+            name: "a".into(),
+            version: "1.0.0".into(),
+        }]);
+        let found = for_locked(&packages, &net);
+        let known = found.values().next().unwrap();
+        assert!(known.advisories.is_empty() && known.error.is_none());
+        let direct = for_package("npm", "a", VersionOrder::Semver, &net).unwrap();
+        assert!(direct.is_empty(), "{direct:?}");
     }
 
     #[test]

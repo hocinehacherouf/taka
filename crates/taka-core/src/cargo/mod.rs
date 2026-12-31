@@ -454,11 +454,11 @@ impl Ecosystem for Cargo {
         _version: &str,
         _pin: Option<&str>,
     ) -> Result<String, String> {
-        let file = match dep.reference.pin_source {
-            Some(PinSource::Lockfile) => files::LOCK,
-            _ => files::MANIFEST,
-        };
-        Err(format!("taka does not write {file} yet"))
+        match dep.reference.pin_source {
+            // An entry that declarations cover is written through `relock`.
+            Some(PinSource::Lockfile) => Err("no manifest that was read declares it".into()),
+            _ => Err(format!("taka does not write {} yet", files::MANIFEST)),
+        }
     }
 
     fn admits(&self, dep: &Dependency, version: &str) -> bool {

@@ -124,7 +124,14 @@ fn features(line: &IndexLine) -> BTreeMap<&str, Vec<&str>> {
 }
 
 /// Whether, by the index, `dep` can go to `version` and every other package stay.
-fn unchanged(dep: &Dependency, lock: &str, version: &str, net: &Net) -> Result<(), String> {
+/// `failed` gets the answer the index did not give, if that is why.
+fn unchanged(
+    dep: &Dependency,
+    lock: &str,
+    version: &str,
+    net: &Net,
+    failed: &mut Option<String>,
+) -> Result<(), String> {
     let name = dep.name.as_str();
     let old = dep.reference.version.as_deref().unwrap_or_default();
     let new =
@@ -156,7 +163,12 @@ fn unchanged(dep: &Dependency, lock: &str, version: &str, net: &Net) -> Result<(
         return Err(format!("more than 1,000 dependents of {name} {old}"));
     }
 
-    let fetched = |name: &str| index(name, net).map_err(|e| format!("{name}: {e}"));
+    let mut fetched = |name: &str| {
+        index(name, net).map_err(|e| {
+            *failed = Some(e.to_string());
+            format!("{name}: {e}")
+        })
+    };
     let lines = fetched(name)?;
     let (next, next_deps) = listed(&lines, name, version)?;
     if next.yanked {
@@ -469,10 +481,12 @@ impl Ecosystem for Cargo {
         lock: &str,
         version: &str,
         net: &Net,
-    ) -> Result<(), String> {
+    ) -> Result<(), (String, Option<String>)> {
         if let Some(why) = held_back_by(dep, version) {
-            return Err(why);
+            return Err((why, None));
         }
-        unchanged(dep, lock, version, net).map_err(|why| with_command(dep, version, why))
+        let mut failed = None;
+        unchanged(dep, lock, version, net, &mut failed)
+            .map_err(|why| (with_command(dep, version, why), failed))
     }
 }

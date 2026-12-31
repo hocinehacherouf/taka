@@ -168,13 +168,14 @@ pub trait Ecosystem: Sync {
         Err("taka does not write this lock file yet".into())
     }
     /// Whether, from what the registry says, `relock` can leave every other package as it is.
+    /// `Err` says why not and, when a source failed to answer, that failure.
     fn relocks(
         &self,
         _dep: &Dependency,
         _lock: &str,
         _version: &str,
         _net: &Net,
-    ) -> Result<(), String> {
+    ) -> Result<(), (String, Option<String>)> {
         Ok(())
     }
 }

@@ -201,14 +201,8 @@ fn repository(
     let report = report(cli, &config, |net| {
         let mut report = engine::run(path, &config, &ecosystems, net, mode);
         if matches!(mode, Mode::Plan) {
-            report.plan = Some(plan::build(
-                path,
-                &report,
-                &config,
-                &ecosystems,
-                accept,
-                net,
-            )?);
+            let plan = plan::build(path, &mut report, &config, &ecosystems, accept, net)?;
+            report.plan = Some(plan);
         }
         Ok(report)
     })?;

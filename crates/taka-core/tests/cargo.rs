@@ -414,7 +414,7 @@ fn relocks(
     lock: &str,
     version: &str,
     fetch: &FixtureFetch,
-) -> Result<(), String> {
+) -> Result<(), (String, Option<String>)> {
     let env = Env::new();
     let net = Net {
         fetch,
@@ -663,7 +663,9 @@ fn relocks_refuses() {
         if why.is_empty() {
             assert_eq!(result, Ok(()));
         } else {
-            let error = result.expect_err(why);
+            let (error, source) = result.expect_err(why);
+            let outage = ["index.crates.io", "timed out"].contains(&why);
+            assert_eq!(source.is_some(), outage, "{error}");
             assert!(error.contains(why), "{error}, not {why}");
             let command = "; run cargo update -p p@1.0.0 --precise 1.0.1";
             // Cargo cannot do an update a manifest keeps out either.
@@ -936,7 +938,7 @@ fn nothing_is_looked_up_under_a_refused_lockfile() {
 }
 
 /// The plan of `root`, on the day the fixtures were recorded.
-fn planned(root: &Path, fetch: &FixtureFetch, report: Option<Report>) -> Plan {
+fn planned(root: &Path, fetch: &FixtureFetch, report: Option<&mut Report>) -> Plan {
     let config = config::load(root, None).unwrap();
     let env = Env::new();
     let net = Net {
@@ -945,8 +947,10 @@ fn planned(root: &Path, fetch: &FixtureFetch, report: Option<Report>) -> Plan {
         now: "2026-12-31T00:00:00Z".parse().unwrap(),
         env: &env,
     };
-    let report = report.unwrap_or_else(|| engine::run(root, &config, &[&Cargo], &net, Mode::Plan));
-    plan::build(root, &report, &config, &[&Cargo], &[], &net).unwrap()
+    let mut own = None;
+    let report = report
+        .unwrap_or_else(|| own.insert(engine::run(root, &config, &[&Cargo], &net, Mode::Plan)));
+    plan::build(root, report, &config, &[&Cargo], &[], &net).unwrap()
 }
 
 fn written(root: &Path, plan: &Plan) -> Result<Vec<plan::Edit>, String> {
@@ -1062,7 +1066,8 @@ fn apply_refuses_a_lock_edit_it_would_not_compute() {
     assert_eq!(read(repo.path(), "Cargo.lock"), lock);
 }
 
-/// `p` and `q` 1.0.0 to 1.0.1, each safe alone; `q` 1.0.1 asks for the old `p`.
+/// `p`, `q` and `r` 1.0.0 to 1.0.1, each safe alone; `q` 1.0.1 asks for the old `p`, and the
+/// index does not answer for `r`.
 #[test]
 fn a_second_update_sees_the_first() {
     let package = |name: &str, deps: &str| {
@@ -1074,12 +1079,13 @@ fn a_second_update_sees_the_first() {
     };
     let lock = String::from("version = 4\n\n")
         + "[[package]]\nname = \"app\"\nversion = \"0.1.0\"\n\
-           dependencies = [\n \"p\",\n \"q\",\n]\n\n"
+           dependencies = [\n \"p\",\n \"q\",\n \"r\",\n]\n\n"
         + &package("p", "")
-        + &package("q", "dependencies = [\n \"p\",\n]\n");
+        + &package("q", "dependencies = [\n \"p\",\n]\n")
+        + &package("r", "");
     let repo = tempfile::tempdir().unwrap();
     let manifest = "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n\
-                    [dependencies]\np = \"1\"\nq = \"1\"\n";
+                    [dependencies]\np = \"1\"\nq = \"1\"\nr = \"1\"\n";
     fs::write(repo.path().join("Cargo.toml"), manifest).unwrap();
     fs::write(repo.path().join("Cargo.lock"), &lock).unwrap();
 
@@ -1094,6 +1100,7 @@ fn a_second_update_sees_the_first() {
     let http = tempfile::tempdir().unwrap();
     let index = json!([
         answer("p", ["1.0.0", "1.0.1"].map(|v| line("p", v, json!([])))),
+        {"method": "GET", "url": "https://index.crates.io/1/r", "status": 503},
         answer(
             "q",
             [
@@ -1132,7 +1139,7 @@ fn a_second_update_sees_the_first() {
         held_back: None,
         candidates_capped: false,
     });
-    let report = Report {
+    let mut report = Report {
         schema_version: SCHEMA_VERSION,
         command: "plan".into(),
         generated_at: "2026-12-31T00:00:00Z".parse().unwrap(),
@@ -1141,14 +1148,22 @@ fn a_second_update_sees_the_first() {
         errors: Vec::new(),
         plan: None,
     };
-    let plan = planned(repo.path(), &FixtureFetch::new(http.path()), Some(report));
+    let plan = planned(
+        repo.path(),
+        &FixtureFetch::new(http.path()),
+        Some(&mut report),
+    );
 
     let names: Vec<_> = plan.edits.iter().map(|e| e.name.as_str()).collect();
     assert_eq!(names, ["p"], "{:?}", plan.skipped);
-    let [skipped] = &plan.skipped[..] else {
+    let [skipped, unreached] = &plan.skipped[..] else {
         panic!("{:?}", plan.skipped);
     };
-    assert_eq!(skipped.name, "q");
+    assert_eq!((&*skipped.name, &*unreached.name), ("q", "r"));
+    // A refusal is only a skip; a source that fails is also an error, as in `scan`.
+    let errors = report.errors.iter().map(|e| (&*e.scope, &*e.message));
+    let failed = ("r", "index.crates.io: unexpected status 503");
+    assert_eq!(errors.collect::<Vec<_>>(), [failed]);
     let why = &skipped.reason;
     assert!(why.contains("admits other locked versions"), "{why}");
     assert!(why.ends_with("; run cargo update -p q@1.0.0 --precise 1.0.1"));

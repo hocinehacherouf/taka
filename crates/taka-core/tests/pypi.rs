@@ -214,9 +214,9 @@ fn plan_of(repo: &str) -> (Report, FixtureFetch, Vec<String>) {
         now: "2026-12-28T00:00:00Z".parse().unwrap(),
         env: &Env::new(),
     };
-    let report = engine::run(&root, &config, &[&Pypi], &net, Mode::Plan);
+    let mut report = engine::run(&root, &config, &[&Pypi], &net, Mode::Plan);
     assert!(report.errors.is_empty(), "{:?}", report.errors);
-    let plan = plan::build(&root, &report, &config, &[&Pypi], &[], &net).unwrap();
+    let plan = plan::build(&root, &mut report, &config, &[&Pypi], &[], &net).unwrap();
     let skipped = plan.skipped.into_iter().map(|s| s.reason).collect();
     (report, fetch, skipped)
 }

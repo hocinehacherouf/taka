@@ -181,10 +181,11 @@ fn rewritten(
     Ok(content)
 }
 
-/// The plan of a finished `plan` report. `Err` when a name in `accept` matches no dependency.
+/// The plan of a finished `plan` report, which gets the sources that failed while it was made.
+/// `Err` when a name in `accept` matches no dependency.
 pub fn build(
     root: &Path,
-    report: &Report,
+    report: &mut Report,
     config: &Config,
     ecosystems: &[&dyn Ecosystem],
     accept: &[String],
@@ -329,9 +330,18 @@ pub fn build(
     // In the order `apply` takes them: each is judged on what the earlier ones leave.
     updates.sort_by_key(|update| update.at);
     let mut texts = BTreeMap::new();
+    let mut errors = Vec::new();
     for update in updates {
         let dep = update.dep;
-        match lock_edit(root, &update, &mut sources, &mut texts, ecosystems, net) {
+        match lock_edit(
+            root,
+            &update,
+            &mut sources,
+            &mut texts,
+            ecosystems,
+            net,
+            &mut errors,
+        ) {
             Ok((edit, hashes)) => {
                 files.extend(hashes);
                 edits.push(edit);
@@ -345,6 +355,11 @@ pub fn build(
         }
     }
     edits.sort_by(|a, b| (&a.path, a.line).cmp(&(&b.path, b.line)));
+    for error in errors {
+        if !report.errors.contains(&error) {
+            report.errors.push(error);
+        }
+    }
     Ok(Plan {
         expires_at: report.generated_at + SignedDuration::from_hours(PLAN_TTL_HOURS),
         files: files
@@ -399,6 +414,7 @@ fn lock_edit(
     texts: &mut BTreeMap<String, String>,
     ecosystems: &[&dyn Ecosystem],
     net: &Net,
+    errors: &mut Vec<ReportError>,
 ) -> Result<(Edit, Vec<(String, String)>), String> {
     let Update {
         dep,
@@ -437,7 +453,14 @@ fn lock_edit(
     }
     let pin = update.pin.as_deref();
     let also = ecosystem.relock(&alone, text, &proposal.version, pin)?;
-    ecosystem.relocks(dep, text, &proposal.version, net)?;
+    let proven = ecosystem.relocks(dep, text, &proposal.version, net);
+    proven.map_err(|(why, failed)| {
+        errors.extend(failed.map(|message| ReportError {
+            scope: dep.name.clone(),
+            message,
+        }));
+        why
+    })?;
     let index = (at.line as usize).checked_sub(1);
     let line = index.and_then(|index| text.lines().nth(index));
     let line = line.ok_or("the file no longer has this line")?;
@@ -1098,7 +1121,7 @@ mod tests {
         dependencies: Vec<DependencyReport>,
         accept: &[&str],
     ) -> Result<Plan, String> {
-        let report = Report {
+        let mut report = Report {
             schema_version: SCHEMA_VERSION,
             command: "plan".into(),
             generated_at: "2026-12-29T09:00:00Z".parse().unwrap(),
@@ -1122,7 +1145,7 @@ mod tests {
             env: &env,
         };
         let ecosystems: [&dyn Ecosystem; 2] = [&docker, &GithubActions];
-        build(root, &report, &config, &ecosystems, &accept, &net)
+        build(root, &mut report, &config, &ecosystems, &accept, &net)
     }
 
     #[test]

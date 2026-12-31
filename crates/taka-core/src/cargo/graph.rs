@@ -10,7 +10,7 @@ use super::files::{CRATES_IO, FOREIGN, MANIFEST, Manifest, Tables, from_registry
 use super::lock::{Id, Lock, range, version_of};
 use super::{IndexLine, requirement};
 use crate::ecosystem::LockChange;
-use crate::parse::{inside, toml_document};
+use crate::parse::{inside, made_of, toml_document};
 
 /// What a package asks for: a member, or a version the index lists.
 pub(super) struct Package {
@@ -71,6 +71,46 @@ impl Package {
             features,
             links,
             checksum: None,
+        }
+    }
+
+    /// Whether cargo takes an index line with these features: it skips one that is not valid.
+    /// The development dependencies count.
+    fn valid(&self) -> Result<(), String> {
+        let every: BTreeSet<&str> = self.dependencies.iter().map(|d| d.key.as_str()).collect();
+        let optional = self.dependencies.iter().filter(|d| d.optional);
+        let optional: BTreeSet<&str> = optional.map(|d| d.key.as_str()).collect();
+        if let Some(key) = every.iter().find(|key| !made_of(key, "-_")) {
+            return Err(format!("`{key}` is not the name of a dependency"));
+        }
+        let mut named = BTreeSet::new();
+        for (feature, values) in &self.features {
+            // Cargo allows more letters than these.
+            if !made_of(feature, "-_+.") || feature.starts_with(['-', '+', '.']) {
+                return Err(format!("taka does not read the feature name `{feature}`"));
+            }
+            for value in values {
+                let valid = if let Some((key, of)) = value.split_once('/') {
+                    let weak = key.strip_suffix('?');
+                    let key = weak.unwrap_or(key);
+                    named.insert(key);
+                    let among = if weak.is_some() { &optional } else { &every };
+                    among.contains(key) && !of.contains('/')
+                } else if let Some(key) = value.strip_prefix("dep:") {
+                    named.insert(key);
+                    optional.contains(key)
+                } else {
+                    // One that names itself is refused only when asked for, but serves nothing.
+                    value != feature && self.features.contains_key(value)
+                };
+                if !valid {
+                    return Err(format!("its feature `{feature}` cannot turn on `{value}`"));
+                }
+            }
+        }
+        match optional.difference(&named).next() {
+            Some(key) => Err(format!("no feature turns on its dependency `{key}`")),
+            None => Ok(()),
         }
     }
 
@@ -329,8 +369,7 @@ pub(super) fn listed(line: &IndexLine) -> Result<Package, String> {
     }
     let all = line.deps.as_ref();
     let all = all.ok_or("the index does not list its dependencies")?;
-    let used = all.iter().filter(|d| d.kind.as_deref() != Some("dev"));
-    let dependencies = used.map(|dep| {
+    let dependencies = all.iter().map(|dep| {
         let krate = dep.package.as_ref().unwrap_or(&dep.name);
         if dep.registry.is_some() {
             return Err(format!("it requires {krate}, {FOREIGN}"));
@@ -340,7 +379,7 @@ pub(super) fn listed(line: &IndexLine) -> Result<Package, String> {
             key: dep.name.clone(),
             krate: krate.clone(),
             wants: Some(wants),
-            dev: false,
+            dev: dep.kind.as_deref() == Some("dev"),
             optional: dep.optional,
             default: dep.default_features.unwrap_or(true),
             features: dep.features.clone(),
@@ -353,10 +392,11 @@ pub(super) fn listed(line: &IndexLine) -> Result<Package, String> {
         let all = features.entry(name.clone()).or_default();
         all.extend_from_slice(on);
     }
-    Ok(Package {
-        checksum: Some(line.cksum.clone()),
-        ..Package::new(dependencies, features, line.links.clone())
-    })
+    let mut package = Package::new(dependencies, features, line.links.clone());
+    package.valid()?;
+    package.dependencies.retain(|d| !d.dev);
+    package.checksum = Some(line.cksum.clone());
+    Ok(package)
 }
 
 /// Every entry of the lock, and P at its new version.
@@ -772,6 +812,30 @@ mod tests {
         ] {
             let why = check(&Lock::read(&text).unwrap(), &packages(&members, &index));
             assert!(why.unwrap_err().contains("checksum"), "{text}");
+        }
+        // Cargo skips an index line whose features are not valid. `v` is for development.
+        let line = |features: &str| {
+            let deps = r#"[{"name":"o","req":"^1","optional":true},{"name":"r","req":"^1"},
+                {"name":"v","req":"^1","kind":"dev"}]"#;
+            let line =
+                format!(r#"{{"vers":"1.0.0","cksum":"","deps":{deps},"features":{features}}}"#);
+            listed(&serde_json::from_str(&line).unwrap())
+        };
+        let valid = r#"{"f":["g","o","r/x","v/x"],"g":["f","o?/x"]}"#;
+        assert!(line(valid).is_ok());
+        for features in [
+            r#"{"f":["f"]}"#,
+            r#"{"f":["nope"]}"#,
+            r#"{"f":["r"]}"#,
+            r#"{"f":["nope/x"]}"#,
+            r#"{"f":["dep:nope"]}"#,
+            r#"{"f":["dep:r"]}"#,
+            r#"{"f":["r?/x"]}"#,
+            r#"{"f":["o"],"g":["dep:o"]}"#,
+            r#"{"o":[]}"#,
+            r#"{"a b":[]}"#,
+        ] {
+            assert!(line(features).is_err(), "{features}");
         }
     }
 

@@ -179,6 +179,7 @@ fn apply_registries<'a>(
     dependencies: impl IntoIterator<Item = &'a mut Dependency>,
 ) {
     let (mut npmrc, mut workspace) = (Registries::new(), Registries::new());
+    let mut unread = false;
     // The nearest comes last, so that it wins.
     let dirs: Vec<&Path> = dir.ancestors().collect();
     for dir in dirs.into_iter().rev() {
@@ -194,10 +195,7 @@ fn apply_registries<'a>(
                 } else {
                     read_workspace(&file.content, &mut workspace).is_ok()
                 };
-            // It may name a private registry: no name is sent.
-            if !read {
-                workspace.insert(String::new(), false);
-            }
+            unread |= !read;
         }
     }
     for dep in dependencies {
@@ -206,10 +204,21 @@ fn apply_registries<'a>(
             let scoped = scope.and_then(|scope| registries.get(scope));
             scoped.or_else(|| registries.get("")) == Some(&false)
         });
-        if elsewhere {
+        // An unread file may name a private registry for any name: none is sent.
+        if unread || elsewhere {
             dep.foreign = Some(NOT_NPM.into());
         }
     }
+}
+
+/// The range of an unresolved declaration, when `semver` reads it as npm does.
+fn range(dep: &Dependency) -> Option<semver::VersionReq> {
+    let spec = dep.raw.strip_prefix(&dep.name)?.strip_prefix('@')?.trim();
+    // To npm `1.2` is `1.2.x`, to `semver` it is `^1.2`.
+    let partial =
+        spec.matches('.').count() == 1 && spec.chars().all(|c| c.is_ascii_digit() || c == '.');
+    let tilde = if partial { "~" } else { "" };
+    semver::VersionReq::parse(&format!("{tilde}{spec}")).ok()
 }
 
 /// Where each path is in the list of files.
@@ -283,8 +292,18 @@ fn pair_lock(
                         .get(&dependency.name)
                         .map(|[_, transitive]| transitive);
                     let exact = &dependency.reference.version;
+                    let range = dependency.reference.unresolved.then(|| range(dependency));
                     let fits = |at: &usize| {
-                        exact.is_none() || lock.dependencies[*at].reference.version == *exact
+                        let locked = &lock.dependencies[*at].reference.version;
+                        match &range {
+                            // A range that cannot be evaluated takes nothing.
+                            Some(range) => range.as_ref().is_some_and(|range| {
+                                let locked = locked.as_deref();
+                                let locked = locked.and_then(|v| semver::Version::parse(v).ok());
+                                locked.is_some_and(|v| range.matches(&v))
+                            }),
+                            None => exact.is_none() || locked == exact,
+                        }
                     };
                     transitive
                         .into_iter()

@@ -15,8 +15,14 @@ cd "$work/project"
 printf 'extends: []\nrules:\n  - { name: allow-all, action: allow }\n' >.taka.yaml
 
 "$taka" plan --out "$work/plan.json" .
+cp Cargo.lock "$work/before.lock"
 "$taka" apply "$work/plan.json" .
 cp Cargo.lock "$work/applied.lock"
+# A run that writes nothing proves nothing.
+if cmp -s "$work/before.lock" "$work/applied.lock"; then
+  echo "referee: taka did not change Cargo.lock" >&2
+  exit 1
+fi
 
 cargo metadata --locked --format-version 1 >/dev/null
 cargo update --workspace --locked

@@ -200,7 +200,7 @@ fn parse_affected(
 
 /// The query endpoints leave these out, a record read by id does not.
 fn withdrawn(record: &Value) -> bool {
-    !record["withdrawn"].is_null()
+    record["withdrawn"].is_string()
 }
 
 /// The records of one answer and its next page token. Another shape is not a clean answer.
@@ -701,30 +701,33 @@ mod tests {
     /// A cached answer can still name a record OSV has withdrawn since.
     #[test]
     fn withdrawn_records_are_not_advisories() {
-        let dir = tempfile::tempdir().unwrap();
-        let record = json!({"id": "MAL-1", "withdrawn": "2026-01-01T00:00:00Z"});
-        let index = json!([
-            {"method": "POST", "url": OSV_BATCH_URL, "status": 200,
-                "body": json!({"results": [{"vulns": [{"id": "MAL-1"}]}]}).to_string()},
-            {"method": "GET", "url": format!("{OSV_RECORD_URL}/MAL-1"), "status": 200,
-                "body": record.to_string()},
-            {"method": "POST", "url": OSV_URL, "status": 200,
-                "body": json!({"vulns": [record]}).to_string()},
-        ]);
-        std::fs::write(dir.path().join("index.json"), index.to_string()).unwrap();
-        let (fetch, env) = (FixtureFetch::new(dir.path()), Env::new());
-        let net = net(&fetch, &env);
-        let packages = BTreeSet::from([Package {
-            ecosystem: "npm",
-            order: VersionOrder::Semver,
-            name: "a".into(),
-            version: "1.0.0".into(),
-        }]);
-        let found = for_locked(&packages, &net);
-        let known = found.values().next().unwrap();
-        assert!(known.advisories.is_empty() && known.error.is_none());
-        let direct = for_package("npm", "a", VersionOrder::Semver, &net).unwrap();
-        assert!(direct.is_empty(), "{direct:?}");
+        // Only a date withdraws a record: any other value leaves the advisory standing.
+        for (value, kept) in [(json!("2026-01-01T00:00:00Z"), 0), (json!(false), 1)] {
+            let dir = tempfile::tempdir().unwrap();
+            let record = json!({"id": "MAL-1", "withdrawn": value});
+            let index = json!([
+                {"method": "POST", "url": OSV_BATCH_URL, "status": 200,
+                    "body": json!({"results": [{"vulns": [{"id": "MAL-1"}]}]}).to_string()},
+                {"method": "GET", "url": format!("{OSV_RECORD_URL}/MAL-1"), "status": 200,
+                    "body": record.to_string()},
+                {"method": "POST", "url": OSV_URL, "status": 200,
+                    "body": json!({"vulns": [record]}).to_string()},
+            ]);
+            std::fs::write(dir.path().join("index.json"), index.to_string()).unwrap();
+            let (fetch, env) = (FixtureFetch::new(dir.path()), Env::new());
+            let net = net(&fetch, &env);
+            let packages = BTreeSet::from([Package {
+                ecosystem: "npm",
+                order: VersionOrder::Semver,
+                name: "a".into(),
+                version: "1.0.0".into(),
+            }]);
+            let found = for_locked(&packages, &net);
+            let known = found.values().next().unwrap();
+            assert_eq!((known.advisories.len(), &known.error), (kept, &None));
+            let direct = for_package("npm", "a", VersionOrder::Semver, &net).unwrap();
+            assert_eq!(direct.len(), kept, "{direct:?}");
+        }
     }
 
     #[test]

@@ -1,14 +1,14 @@
 //! `Cargo.toml`, `Cargo.lock` and `.cargo/config.toml`, and how they speak for each other.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 use toml::{Spanned, Value};
 
 use crate::ecosystem::{ExtractedFile, lock_not_read};
 use crate::model::{Dependency, EcosystemId, Location, PinSource, Reference};
-use crate::parse::{Lines, toml_document};
+use crate::parse::{Lines, inside, toml_document};
 
 pub(super) const MANIFEST: &str = "Cargo.toml";
 pub(super) const LOCK: &str = "Cargo.lock";
@@ -144,20 +144,6 @@ struct Manifest {
     workspace: Option<Tables>,
 }
 
-/// Whether `relative`, from the directory `dir` of the scanned root, stays under that root.
-fn inside(dir: &Path, relative: &str) -> bool {
-    let mut depth = dir.components().count();
-    Path::new(relative).components().all(|part| match part {
-        Component::Normal(_) => {
-            depth += 1;
-            true
-        }
-        Component::CurDir => true,
-        Component::ParentDir => depth.checked_sub(1).map(|d| depth = d).is_some(),
-        Component::RootDir | Component::Prefix(_) => false,
-    })
-}
-
 fn from_registry_or_git(spec: &Value) -> bool {
     let elsewhere = ["git", "registry", "registry-index"];
     elsewhere.iter().any(|field| spec.get(field).is_some())
@@ -165,7 +151,7 @@ fn from_registry_or_git(spec: &Value) -> bool {
 
 fn leaves_root(dir: &Path, spec: &Value) -> bool {
     let path = spec.get("path").and_then(Value::as_str);
-    path.is_some_and(|path| !inside(dir, path))
+    path.is_some_and(|path| inside(dir, path).is_none())
 }
 
 /// The entries of a table that may not be there.

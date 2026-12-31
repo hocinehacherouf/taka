@@ -6,9 +6,9 @@ use std::path::Path;
 
 use serde::Deserialize;
 
-use super::{NOT_NPM, dependency, directory, inside};
+use super::{NOT_NPM, dependency, directory};
 use crate::model::Dependency;
-use crate::parse::Lines;
+use crate::parse::{Lines, inside};
 
 const NO_LOCK: &str = "no lockfile: the version in use is not known";
 
@@ -80,7 +80,7 @@ fn classify(dir: &Path, spec: &str) -> Spec {
         .find_map(|p| spec.strip_prefix(p));
     let bare = spec.starts_with(['.', '/']) || spec.starts_with("~/");
     if let Some(path) = prefixed.or(bare.then_some(spec)) {
-        return if inside(dir, path) {
+        return if inside(dir, path).is_some() {
             Spec::Own
         } else {
             Spec::Elsewhere

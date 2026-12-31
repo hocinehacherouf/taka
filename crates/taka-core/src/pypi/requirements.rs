@@ -3,10 +3,10 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use super::project::inside;
 use super::{FOREIGN, LOCK, MANIFEST, declared, file_name, is_name, is_vcs};
 use crate::ecosystem::ExtractedFile;
 use crate::model::{Dependency, Location, PinSource};
+use crate::parse::inside;
 
 pub(super) fn extract(path: &Path, content: &str) -> Vec<Dependency> {
     let mut found: Vec<Dependency> = Vec::new();

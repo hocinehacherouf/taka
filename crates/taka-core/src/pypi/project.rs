@@ -1,7 +1,7 @@
 //! `pyproject.toml` and `uv.lock`.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 use toml::Spanned;
@@ -9,7 +9,7 @@ use toml::Spanned;
 use super::{FOREIGN, LOCK, MANIFEST, declared, dependency, file_name, normalise, unresolve};
 use crate::ecosystem::{ExtractedFile, lock_not_read};
 use crate::model::{Dependency, Location, PinSource};
-use crate::parse::{Lines, toml_document};
+use crate::parse::{Lines, inside, toml_document};
 
 const REGISTRY: &str = "https://pypi.org/simple";
 
@@ -204,20 +204,6 @@ impl Package {
         ];
         local.into_iter().flatten().find_map(|p| inside(lock, p))
     }
-}
-
-/// `relative` from `directory`, when that stays inside the scanned root.
-pub(super) fn inside(directory: &Path, relative: &str) -> Option<PathBuf> {
-    let mut at = directory.to_path_buf();
-    for part in Path::new(relative).components() {
-        match part {
-            Component::Normal(name) => at.push(name),
-            Component::CurDir => {}
-            Component::ParentDir if at.pop() => {}
-            _ => return None,
-        }
-    }
-    Some(at)
 }
 
 fn read_lock(content: &str) -> Result<Lock, String> {

@@ -2,7 +2,7 @@
 
 use std::fs::File;
 use std::io::{self, Read};
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 
 pub(crate) const MAX_BYTES: u64 = 1024 * 1024;
 /// For the lock file of a package manager.
@@ -78,6 +78,21 @@ impl<'a> Lines<'a> {
     pub fn of(&self, part: &str) -> u32 {
         self.at(part.as_ptr() as usize - self.0.as_ptr() as usize)
     }
+}
+
+/// `relative` from the directory `base` of the scanned root, when that stays under the root.
+/// `~` is a home directory for npm.
+pub(crate) fn inside(base: &Path, relative: &str) -> Option<PathBuf> {
+    let mut at = PathBuf::new();
+    for part in base.join(relative).components() {
+        match part {
+            Component::Normal(name) if name != "~" => at.push(name),
+            Component::CurDir => {}
+            Component::ParentDir if at.pop() => {}
+            _ => return None,
+        }
+    }
+    Some(at)
 }
 
 /// Whether `s` is not empty and holds only ASCII letters, digits and `extra`.

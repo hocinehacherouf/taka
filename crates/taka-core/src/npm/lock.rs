@@ -6,8 +6,8 @@ use std::path::Path;
 use serde::Deserialize;
 use serde::de::IgnoredAny;
 
-use super::{Lock, NOT_NPM, dependency, directory, file_name, inside, is_public};
-use crate::parse::Lines;
+use super::{Lock, NOT_NPM, dependency, directory, file_name, is_public};
+use crate::parse::{Lines, inside};
 
 const MODULES: &str = "node_modules/";
 
@@ -67,7 +67,7 @@ pub(super) fn read(path: &Path, content: &str) -> Result<Lock, String> {
     for (&key, package) in &file.packages {
         let Some((parent, installed_as)) = installed(key) else {
             // The root, a workspace member or a directory the project depends on.
-            if inside(dir, key) {
+            if inside(dir, key).is_some() {
                 importers.push((key, package));
             }
             continue;
@@ -76,7 +76,7 @@ pub(super) fn read(path: &Path, content: &str) -> Result<Lock, String> {
         let resolved = package.resolved.as_deref();
         let mut unsaid = false;
         let public = if package.link {
-            if resolved.is_some_and(|target| inside(dir, target)) {
+            if resolved.is_some_and(|target| inside(dir, target).is_some()) {
                 own.insert(key);
                 continue;
             }
@@ -85,7 +85,7 @@ pub(super) fn read(path: &Path, content: &str) -> Result<Lock, String> {
             match resolved {
                 Some(url) if is_public(url) => true,
                 Some(url) => match url.strip_prefix("file:") {
-                    Some(tarball) if inside(dir, tarball) => {
+                    Some(tarball) if inside(dir, tarball).is_some() => {
                         own.insert(key);
                         archives.insert(key);
                         continue;

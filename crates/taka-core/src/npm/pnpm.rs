@@ -7,9 +7,9 @@ use serde::Deserialize;
 use serde_json::Value;
 use serde_saphyr::Spanned;
 
-use super::{Lock, NOT_NPM, PNPM_LOCK, dependency, directory, inside, is_public};
+use super::{Lock, NOT_NPM, PNPM_LOCK, dependency, directory, is_public};
 use crate::model::Dependency;
-use crate::parse::yaml_documents;
+use crate::parse::{inside, yaml_documents};
 
 /// `{specifier, version}`; from version 13, the specifier alone when the version follows.
 type Declared = Spanned<Value>;
@@ -192,7 +192,7 @@ pub(super) fn read(path: &Path, content: &str) -> Result<Lock, String> {
             ];
             let mut at = keys.iter().find_map(|key| index.get(key)).copied();
             let link = version.strip_prefix("link:");
-            let outside = link.is_some_and(|target| !inside(&base, target));
+            let outside = link.is_some_and(|target| inside(&base, target).is_none());
             if at.is_none() && outside {
                 let line = u32::try_from(declared.defined.line()).unwrap_or(u32::MAX);
                 let mut dep = dependency(name, None, None, path, line, PNPM_LOCK.into());
@@ -243,7 +243,7 @@ fn locked(
     });
     if let Some(local) = local {
         let local = local.strip_prefix("file:").unwrap_or(local);
-        if inside(dir, local) {
+        if inside(dir, local).is_some() {
             return None;
         }
     }

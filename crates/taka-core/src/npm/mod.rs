@@ -8,7 +8,7 @@ mod registry;
 use registry::Document;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use serde::Deserialize;
@@ -66,20 +66,6 @@ fn read_lock(path: &Path, content: &str) -> Result<Lock, String> {
         PNPM_LOCK => pnpm::read(path, content),
         _ => lock::read(path, content),
     }
-}
-
-/// Whether `relative`, seen from `base` under the scanned root, stays under the root.
-fn inside(base: &Path, relative: &str) -> bool {
-    let mut depth = 0_usize;
-    base.join(relative).components().all(|part| match part {
-        Component::CurDir => true,
-        Component::Normal(name) => {
-            depth += 1;
-            name != "~"
-        }
-        Component::ParentDir => depth.checked_sub(1).map(|d| depth = d).is_some(),
-        Component::RootDir | Component::Prefix(_) => false,
-    })
 }
 
 /// Whether `url` is on the public registry, strictly by host.

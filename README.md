@@ -18,13 +18,17 @@ Only `apply` changes files, and only the dependency references a plan lists.
 | Cargo | `Cargo.toml`, `Cargo.lock` (versions 3 and 4), `.cargo/config.toml` | crates.io | yes | not yet |
 | npm | `package.json`, `package-lock.json` and `npm-shrinkwrap.json` (lockfileVersion 2 and 3), `.npmrc` | registry.npmjs.org | yes | not yet |
 | pnpm | `package.json`, `pnpm-lock.yaml` (lockfileVersion 6.x, 9.x and 13.0), `pnpm-workspace.yaml`, `.npmrc` | registry.npmjs.org | yes | not yet |
-| pip | `requirements*.txt`, `requirements/*.txt`, `constraints*.txt` (for its index options only) | pypi.org | yes | not yet |
-| uv | `pyproject.toml`, `uv.lock` (version 1) | pypi.org | yes | not yet |
+| pip | `requirements*.txt`, `requirements/*.txt`, `constraints*.txt`, `pip.conf` and `pip.ini` (these three for their index options only) | pypi.org | yes | not yet |
+| uv | `pyproject.toml`, `uv.lock` (version 1), `uv.toml` (for its index options only) | pypi.org | yes | not yet |
 
 With a lock file, every locked package is judged, transitive ones included. Without one,
 only an exact version (`=1.2.3` in Cargo, `1.2.3` in npm, `==1.2.3` in Python) is judged; the
-rest is `unresolved`. A lock file in a version taka does not read is an error, and what it
-covers is not looked up.
+rest is `unresolved`. A declaration that the lock file lacks is judged the same way. A lock
+file in a version taka does not read is an error, and what it covers is not looked up.
+
+Lock files are read up to 32 MiB, other files up to 1 MiB: a larger one is an error. Symbolic
+links are not followed: a linked file is an error, a linked directory is not entered. A
+`package.json` under `node_modules` is skipped.
 
 ### Not read yet
 
@@ -39,14 +43,18 @@ private registries.
 - **Nothing is written for Cargo, npm, pnpm, pip or uv.** `apply` leaves their updates out.
 - **A private package name can be sent to the public registry and to OSV** when its registry
   is set outside the scanned directory, and the lock file does not say where the package
-  comes from: `~/.npmrc`, pnpm's global settings, `pip.conf`, `uv.toml`, a `.cargo/config`
-  above the scanned directory, or environment variables. taka does not read them.
+  comes from: `~/.npmrc`, pnpm's global settings, the `pip.conf` or `uv.toml` of the user or
+  the system, a `.cargo/config.toml` above the scanned directory, or environment variables.
+  taka does not read them. Inside the scanned directory, `.npmrc`, `pnpm-workspace.yaml`,
+  `.cargo/config.toml`, `uv.toml`, `pip.conf` and `pip.ini` hold for all below them. When one
+  of them, an included requirements file or a manifest above cannot be read, the packages that
+  depend on it are `source-not-assessed` and their names are not sent.
 - A package from git, a URL, a path outside the scanned directory or another registry is
   not judged: it is `review` (`source-not-assessed`).
 - Code of the project itself (workspace members, local paths inside it) is not judged.
-- pip: an index option is not seen when it sits in a file taka does not read, such as
-  `base.in` or `common.in`. Abbreviated options (`--extra-index`) and quoted include paths
-  with a space are not recognised.
+- pip: a requirements file that includes one taka does not read, such as `base.in`, a URL or a
+  quoted path with a space, is `source-not-assessed` as a whole. Abbreviated options
+  (`--extra-index`) are not recognised.
 - Cargo: scanning a workspace member without its root misses its `workspace = true`
   dependencies.
 - PyPI malware that OSV lists without a `MAL-` id shows as a vulnerability, not as

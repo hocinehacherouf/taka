@@ -30,6 +30,10 @@ The files of Cargo, npm, pnpm, pip and uv projects, and what is not read, are li
 `pypi` (pip and uv). A package from anywhere but the public registry of its ecosystem is
 `review` (`source-not-assessed`); no rule changes that.
 
+The lock files of these package managers are read up to 32 MiB, every other file up to 1 MiB:
+a larger one is an error in the report. Symbolic links are not followed: a linked file is an
+error, a linked directory is not entered. A `package.json` under `node_modules` is skipped.
+
 ## Keys
 
 ```yaml
@@ -211,7 +215,7 @@ records for Docker images, whose contents are `not_assessed`, and few for Action
 | `vulnerabilities` | both | advisories affecting it | `none`, `any` |
 | `malicious` | both | known as malicious | `true`, `false` |
 | `exploited` | both | a vulnerability of it is exploited | `true`, `false` |
-| `pinned` | current | pinned to a digest or commit | `true`, `false` |
+| `pinned` | current | pinned to a digest or commit; for a package, its checksum is in the lock file or in a `--hash` option | `true`, `false` |
 | `moved_tag` | current | the tag no longer points to the pinned commit | `true`, `false` |
 | `eol` | current | the release line reached its end of life | `true`, `false` |
 | `archived` | current | the repository is archived | `true`, `false` |

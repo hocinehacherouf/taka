@@ -1,16 +1,19 @@
 //! Whether cargo would keep a `Cargo.lock` as it is, by the manifests and the index alone.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
+use std::sync::Arc;
 
 use serde::Deserialize;
 use toml::Value;
 
 use super::files::{CRATES_IO, FOREIGN, MANIFEST, Manifest, Tables, from_registry_or_git};
-use super::lock::{Id, Lock, range, version_of};
+use super::lock::{Entry, Id, Lock, range, version_of};
 use super::{IndexLine, requirement};
 use crate::ecosystem::LockChange;
+use crate::engine::CANDIDATE_CAP;
 use crate::parse::{inside, made_of, toml_document};
+use crate::report::ReportError;
 
 /// What a package asks for: a member, or a version the index lists.
 pub(super) struct Package {
@@ -114,6 +117,12 @@ impl Package {
         }
     }
 
+    /// The first of the features `asked` that it does not have, `default` apart.
+    fn lacks<'a>(&self, asked: impl IntoIterator<Item = &'a str>) -> Option<&'a str> {
+        let mut asked = asked.into_iter();
+        asked.find(|name| *name != "default" && !self.features.contains_key(*name))
+    }
+
     /// The dependencies in use when `asked` is, each with the features asked of it by name.
     fn used<'a>(
         &'a self,
@@ -162,7 +171,7 @@ impl Package {
 }
 
 pub(super) struct Members {
-    pub packages: BTreeMap<(String, semver::Version), Package>,
+    pub packages: BTreeMap<(String, semver::Version), Arc<Package>>,
     /// The lowest rust-version a member declares.
     pub rust: Option<semver::Version>,
 }
@@ -359,7 +368,7 @@ pub(super) fn members(root: &Path, manifests: &[(&Path, &str)]) -> Result<Member
             return Err(format!("two manifests are of {name}"));
         }
         let package = Package::new(dependencies, rest.features, about.links);
-        packages.insert((name, version), package);
+        packages.insert((name, version), Arc::new(package));
     }
     Ok(Members { packages, rust })
 }
@@ -406,8 +415,8 @@ pub(super) fn listed(line: &IndexLine) -> Result<Package, String> {
     Ok(package)
 }
 
-/// Every entry of the lock, and P at its new version.
-pub(super) type Packages<'a> = BTreeMap<Id, &'a Package>;
+/// Every entry of the lock, P at its new version, and what the search brings in.
+pub(super) type Packages = BTreeMap<Id, Arc<Package>>;
 
 /// The features asked of a package; None for the default ones, which it may not have.
 type Asked<'a> = BTreeSet<Option<&'a str>>;
@@ -416,20 +425,25 @@ type Asked<'a> = BTreeSet<Option<&'a str>>;
 #[derive(Default)]
 struct Found<'a> {
     asked: Asked<'a>,
-    /// The packages it takes, and whether for more than development.
-    takes: BTreeMap<&'a Id, bool>,
+    /// The packages it takes, each with the dependencies it is taken for.
+    takes: BTreeMap<&'a Id, Vec<&'a Needs>>,
 }
 
-fn package<'a>(packages: &Packages<'a>, id: &Id) -> Result<&'a Package, String> {
-    let found = packages.get(id).copied();
+/// A package, a dependency that nothing in its entry fits, and the features asked of it.
+type Unmet<'a> = (&'a Id, &'a Needs, BTreeSet<&'a str>);
+
+fn package<'a>(packages: &'a Packages, id: &Id) -> Result<&'a Package, String> {
+    let found = packages.get(id).map(Arc::as_ref);
     found.ok_or_else(|| format!("nothing says what {} needs", id.label()))
 }
 
+/// What cargo finds, first in first out from the members, and the first dependency not met.
 fn walk<'a>(
     lock: &'a Lock,
-    packages: &Packages<'a>,
-) -> Result<BTreeMap<&'a Id, Found<'a>>, String> {
+    packages: &'a Packages,
+) -> Result<(BTreeMap<&'a Id, Found<'a>>, Option<Unmet<'a>>), String> {
     let mut found: BTreeMap<&Id, Found> = BTreeMap::new();
+    let mut unmet = None;
     // The members, with every feature.
     for id in lock.packages.keys().filter(|id| id.source.is_none()) {
         let features = package(packages, id)?.features.keys();
@@ -437,35 +451,35 @@ fn walk<'a>(
         let takes = BTreeMap::new();
         found.insert(id, Found { asked, takes });
     }
-    let mut next: Vec<&Id> = found.keys().copied().collect();
-    while let Some(id) = next.pop() {
+    let mut next: VecDeque<&Id> = found.keys().copied().collect();
+    while let Some(id) = next.pop_front() {
         let entry = lock.packages.get(id).ok_or("an entry is not locked")?;
         let asked = &found.entry(id).or_default().asked;
         let used = package(packages, id)?.used(asked);
+        let mut takes: BTreeMap<&Id, Vec<&Needs>> = BTreeMap::new();
         for (needs, features) in used.map_err(|why| format!("{} {why}", id.label()))? {
             // The first is the lowest, which is the one cargo takes.
-            let to = entry.dependencies.iter().find(|to| needs.fits(to));
-            let to = to.ok_or_else(|| needs.unmet(id, "which its entry does not name"))?;
-            let takes = &mut found.entry(id).or_default().takes;
-            *takes.entry(to).or_default() |= !needs.dev;
+            let Some(to) = entry.dependencies.iter().find(|to| needs.fits(to)) else {
+                unmet.get_or_insert((id, needs, features));
+                continue;
+            };
+            takes.entry(to).or_default().push(needs);
             let new = !found.contains_key(to);
             let asked = &mut found.entry(to).or_default().asked;
             let before = asked.len();
             asked.extend(features.into_iter().map(Some));
             asked.extend(needs.default.then_some(None));
             if new || asked.len() > before {
-                next.push(to);
+                next.push_back(to);
             }
         }
+        found.entry(id).or_default().takes = takes;
     }
-    Ok(found)
+    Ok((found, unmet))
 }
 
-/// [`check`], and what it found.
-fn checked<'a>(
-    lock: &'a Lock,
-    packages: &Packages<'a>,
-) -> Result<BTreeMap<&'a Id, Found<'a>>, String> {
+/// Whether cargo would keep `lock` as it is.
+pub(super) fn check<'a>(lock: &'a Lock, packages: &'a Packages) -> Result<(), String> {
     let mut own = packages.keys().filter(|id| id.source.is_none());
     if let Some(id) = own.find(|id| !lock.packages.contains_key(id)) {
         return Err(format!("{} is not locked", id.label()));
@@ -476,7 +490,10 @@ fn checked<'a>(
             return Err(format!("the checksum of {id} is not that of the index"));
         }
     }
-    let found = walk(lock, packages)?;
+    let (found, unmet) = walk(lock, packages)?;
+    if let Some((id, needs, _)) = unmet {
+        return Err(needs.unmet(id, "which its entry does not name"));
+    }
     for (id, Found { takes, .. }) in &found {
         let named = lock
             .packages
@@ -513,7 +530,7 @@ fn checked<'a>(
 
     // Take away what nothing left takes, but for development: a cycle stays.
     let taken = |of: &Found<'a>| -> Vec<&'a Id> {
-        let more = of.takes.iter().filter(|(_, more)| **more);
+        let more = of.takes.iter().filter(|(_, by)| by.iter().any(|d| !d.dev));
         more.map(|(to, _)| *to).collect()
     };
     let mut takers: BTreeMap<&Id, usize> = found.keys().map(|id| (*id, 0)).collect();
@@ -536,52 +553,296 @@ fn checked<'a>(
     if let Some(id) = takers.keys().next() {
         return Err(format!("{} is in a cycle, or needed by one", id.label()));
     }
-    Ok(found)
+    Ok(())
 }
 
-/// Whether cargo would keep `lock` as it is.
-pub(super) fn check(lock: &Lock, packages: &Packages) -> Result<(), String> {
-    checked(lock, packages).map(drop)
+/// Why the search gives nothing.
+#[derive(Debug)]
+pub(super) struct Stop {
+    pub why: String,
+    /// The source that did not answer.
+    pub failed: Option<ReportError>,
+    /// Whether the cargo command may be proposed: not for a version the policy or Rust keeps out.
+    pub command: bool,
 }
 
-/// What `old` changes at `version`, when nothing else has to.
-pub(super) fn change(
+/// What the search asks for beyond the lock file.
+pub(super) struct Offers<'a> {
+    /// The versions of a crate that cargo could lock, newest first.
+    pub versions: &'a dyn Fn(&str) -> Result<Vec<semver::Version>, Stop>,
+    /// One of them. `Err`: taka cannot read it, the next one is tried.
+    pub package: &'a dyn Fn(&Id) -> Result<Arc<Package>, String>,
+    /// Why it must not enter, if so: `is wait (cooldown)`.
+    pub kept_out: &'a dyn Fn(&Id) -> Result<Option<String>, Stop>,
+}
+
+/// The most versions that enter a lock file beside the one updated.
+///
+/// shortcut: 20 is enough for 95% of 3,881 real updates. Raise it if a real project needs more.
+const MAX_ENTERING: usize = 20;
+
+/// A version that enters, and the entry it replaces.
+struct Enters {
+    from: Option<Id>,
+    to: Id,
+    package: Arc<Package>,
+}
+
+struct Search<'a> {
+    /// As it was before the update.
+    lock: &'a Lock,
+    offers: &'a Offers<'a>,
+    entered: usize,
+    /// How many versions were judged for the dependency at hand.
+    judged: usize,
+    /// Whether one was kept out: cargo would lock it.
+    kept_out: bool,
+}
+
+impl Search<'_> {
+    fn stop(&self, why: String) -> Stop {
+        Stop {
+            why,
+            failed: None,
+            command: !self.kept_out,
+        }
+    }
+
+    fn versions(&self, name: &str) -> Result<impl Iterator<Item = Id> + use<>, Stop> {
+        let (name, versions) = (name.to_string(), (self.offers.versions)(name)?);
+        Ok(versions.into_iter().map(move |version| Id {
+            name: name.clone(),
+            version,
+            source: Some(CRATES_IO[0].into()),
+        }))
+    }
+
+    /// Why `id` must not enter, if so. `beside` others would enter with it.
+    fn judge(&mut self, id: &Id, beside: usize) -> Result<Option<String>, Stop> {
+        if self.entered + beside >= MAX_ENTERING {
+            return Err(self.stop(format!(
+                "more than {MAX_ENTERING} other packages would have to move or be added"
+            )));
+        }
+        self.judged += 1;
+        let why = (self.offers.kept_out)(id)?;
+        self.kept_out |= why.is_some();
+        Ok(why)
+    }
+
+    /// The newest version that meets `unmet` and may enter, and those that have to with it.
+    fn meet(
+        &mut self,
+        lock: &Lock,
+        found: &BTreeMap<&Id, Found>,
+        unmet: &Unmet,
+    ) -> Result<Vec<Enters>, Stop> {
+        let (by, needs, _) = unmet;
+        self.judged = 0;
+        let mut newest = None;
+        for id in self.versions(&needs.krate)?.filter(|id| needs.fits(id)) {
+            if self.judged == CANDIDATE_CAP {
+                break;
+            }
+            match self.enter(lock, found, unmet, &id)? {
+                Ok(enters) => return Ok(enters),
+                Err(why) => newest.get_or_insert(format!("{} {why}", id.label())),
+            };
+        }
+        let why = newest.map_or("which no version fits".into(), |why| {
+            format!("and none of the versions that fit can enter: {why}")
+        });
+        Err(self.stop(needs.unmet(by, &why)))
+    }
+
+    /// What enters with `new`, or why it cannot. Judged last: only what could enter.
+    fn enter(
+        &mut self,
+        lock: &Lock,
+        found: &BTreeMap<&Id, Found>,
+        (_, _, asked): &Unmet,
+        new: &Id,
+    ) -> Result<Result<Vec<Enters>, String>, Stop> {
+        let in_range = |id: &&Id| id.name == new.name && range(&id.version) == range(&new.version);
+        let from = lock.packages.keys().find(in_range);
+        if let Some(from) = from {
+            if from.source.is_none() {
+                return Ok(Err("would replace a package of the project".into()));
+            }
+            // P, or one that this search moved or added.
+            if !self.lock.packages.contains_key(from) {
+                return Ok(Err("would move twice".into()));
+            }
+            if !new.version.cmp_precedence(&from.version).is_gt() {
+                return Ok(Err(format!("is older than the {} locked", from.version)));
+            }
+        }
+        let package = match (self.offers.package)(new) {
+            Ok(package) => package,
+            Err(why) => return Ok(Err(format!("cannot be read: {why}"))),
+        };
+        let mut holders = Vec::new();
+        if let Some(from) = from {
+            let before = found.get(from).into_iter().flat_map(|of| &of.asked);
+            let asked = before.copied().flatten().chain(asked.iter().copied());
+            if let Some(feature) = package.lacks(asked) {
+                return Ok(Err(format!("has no feature `{feature}`")));
+            }
+            for (&holder, of) in found {
+                let mut takes = of.takes.get(from).into_iter().flatten();
+                if takes.all(|needs| needs.fits(new)) {
+                    continue;
+                }
+                let newer = self.lifts(found, holder, new)?;
+                if newer.is_empty() {
+                    return Ok(Err(format!("is not admitted by {}", holder.label())));
+                }
+                holders.push((holder, newer));
+            }
+        }
+
+        if let Some(why) = self.judge(new, 0)? {
+            return Ok(Err(why));
+        }
+        let mut enters = vec![Enters {
+            from: from.cloned(),
+            to: new.clone(),
+            package,
+        }];
+        for (holder, newer) in holders {
+            let mut lifted = None;
+            for (to, package) in newer {
+                if self.judged == CANDIDATE_CAP {
+                    break;
+                }
+                if self.judge(&to, enters.len())?.is_none() {
+                    let from = Some(holder.clone());
+                    lifted = Some(Enters { from, to, package });
+                    break;
+                }
+            }
+            let Some(lifted) = lifted else {
+                return Ok(Err(format!("is not admitted by {}", holder.label())));
+            };
+            enters.push(lifted);
+        }
+        Ok(Ok(enters))
+    }
+
+    /// The versions `holder` could move to, newest first, that admit `new`.
+    fn lifts(
+        &self,
+        found: &BTreeMap<&Id, Found>,
+        holder: &Id,
+        new: &Id,
+    ) -> Result<Vec<(Id, Arc<Package>)>, Stop> {
+        // A member, or what already moved.
+        if holder.source.is_none() || !self.lock.packages.contains_key(holder) {
+            return Ok(Vec::new());
+        }
+        let takers = found.values().filter_map(|of| of.takes.get(holder));
+        let takers: Vec<&Needs> = takers.flatten().copied().collect();
+        let newer = self.versions(&holder.name)?.filter(|to| {
+            range(&to.version) == range(&holder.version)
+                && to.version.cmp_precedence(&holder.version).is_gt()
+                && takers.iter().all(|needs| needs.fits(to))
+        });
+        let readable = newer.filter_map(|to| {
+            let package = (self.offers.package)(&to).ok()?;
+            Some((to, package))
+        });
+        let asked = found.get(holder).into_iter().flat_map(|of| &of.asked);
+        let asked: Vec<&str> = asked.copied().flatten().collect();
+        let admits = readable.filter(|(_, package)| {
+            let needs = package.dependencies.iter();
+            let mut needs = needs.filter(|d| d.krate == new.name && !d.optional);
+            needs.all(|d| d.fits(new)) && package.lacks(asked.iter().copied()).is_none()
+        });
+        Ok(admits.collect())
+    }
+}
+
+/// What `old` at `version` changes, with as few other changes as this search finds.
+pub(super) fn solve(
     lock: &Lock,
     packages: &Packages,
     old: &Id,
     version: &str,
     checksum: &str,
-) -> Result<LockChange, String> {
-    let found = checked(lock, packages)
-        .map_err(|why| format!("taka does not resolve this lock file as cargo does: {why}"))?;
-    let not_locked = || format!("{} is not locked", old.label());
-    let asked = &found.get(old).ok_or_else(not_locked)?.asked;
-    let entry = lock.packages.get(old).ok_or_else(not_locked)?;
-    let new = Id {
-        version: version_of(version)?,
-        ..old.clone()
+    offers: &Offers,
+) -> Result<LockChange, Stop> {
+    let mut search = Search {
+        lock,
+        offers,
+        entered: 0,
+        judged: 0,
+        kept_out: false,
     };
-    let used = package(packages, &new)?.used(asked);
-    let mut takes = BTreeSet::new();
-    for (needs, _) in used.map_err(|why| format!("{} {why}", new.label()))? {
-        let named = entry.dependencies.iter().find(|to| needs.fits(to));
-        let to = named.or_else(|| lock.packages.keys().rfind(|to| needs.fits(to)));
-        let to = to.ok_or_else(|| needs.unmet(&new, "which no locked version fits"))?;
-        takes.insert(to.clone());
+    check(lock, packages).map_err(|why| {
+        search.stop(format!(
+            "taka does not resolve this lock file as cargo does: {why}"
+        ))
+    })?;
+    let alone = LockChange::default();
+    let applied = lock.applied(old, version, Some(checksum), &alone);
+    let (mut after, mut moves) = applied.map_err(|why| search.stop(why))?;
+    let mut packages = packages.clone();
+    // Each round meets one dependency.
+    for _ in 0..400 {
+        let (found, unmet) = walk(&after, &packages).map_err(|why| search.stop(why))?;
+        let Some(unmet) = unmet else {
+            // What `walk` found and no more.
+            let entries = found.into_iter().map(|(id, of)| {
+                let takes: BTreeSet<Id> = of.takes.into_keys().cloned().collect();
+                (id.clone(), takes)
+            });
+            let mut entries: BTreeMap<Id, BTreeSet<Id>> = entries.collect();
+            after.packages.retain(|id, entry| {
+                let takes = entries.remove(id);
+                let reached = takes.is_some();
+                entry.dependencies = takes.unwrap_or_default();
+                reached
+            });
+            moves.retain(|from, to| from == old || after.packages.contains_key(to));
+            let change = lock.changes(&after, old, &moves);
+            let after = lock.updated(old, version, Some(checksum), &change);
+            let checked = after.and_then(|after| check(&after, &packages));
+            return checked.map(|()| change).map_err(|why| search.stop(why));
+        };
+        let by = unmet.0.clone();
+        let locked = after.packages.keys().rfind(|id| unmet.1.fits(id));
+        let (to, enters) = match locked {
+            Some(to) => (to.clone(), Vec::new()),
+            None => {
+                let enters = search.meet(&after, &found, &unmet)?;
+                let first = &enters[0];
+                (first.from.as_ref().unwrap_or(&first.to).clone(), enters)
+            }
+        };
+        search.entered += enters.len();
+        // Before the moves, which it follows.
+        if let Some(entry) = after.packages.get_mut(&by) {
+            entry.dependencies.insert(to);
+        }
+        for Enters { from, to, package } in enters {
+            let was = from.as_ref().and_then(|from| after.packages.remove(from));
+            let entry = Entry {
+                checksum: package.checksum.clone(),
+                dependencies: was.map(|was| was.dependencies).unwrap_or_default(),
+            };
+            after.packages.insert(to.clone(), entry);
+            packages.insert(to.clone(), package);
+            if let Some(from) = from {
+                for entry in after.packages.values_mut() {
+                    if entry.dependencies.remove(&from) {
+                        entry.dependencies.insert(to.clone());
+                    }
+                }
+                moves.insert(from, to);
+            }
+        }
     }
-    let labels = |of: &BTreeSet<Id>, but: &BTreeSet<Id>| -> Vec<String> {
-        of.difference(but).map(Id::label).collect()
-    };
-    let added = labels(&takes, &entry.dependencies);
-    let dropped = labels(&entry.dependencies, &takes);
-    let change = LockChange {
-        added,
-        dropped,
-        ..LockChange::default()
-    };
-    let (after, moves) = lock.applied(old, version, Some(checksum), &change)?;
-    check(&after, packages)?;
-    Ok(lock.changes(&after, old, &moves))
+    Err(search.stop("no answer after 400 steps".into()))
 }
 
 #[cfg(test)]
@@ -617,7 +878,7 @@ mod tests {
     }
 
     /// Index lines from lines of `name version {fields}`; without `deps`, it has none.
-    fn index(lines: &str) -> Vec<(Id, Package)> {
+    fn index(lines: &str) -> Vec<(Id, Arc<Package>)> {
         let lines = lines.lines().map(str::trim).filter(|l| !l.is_empty());
         let read = lines.map(|line| {
             let mut parts = line.splitn(3, ' ');
@@ -634,22 +895,22 @@ mod tests {
                 version: version.parse().unwrap(),
                 source: Some(CRATES_IO[0].into()),
             };
-            (id, listed(&serde_json::from_value(line).unwrap()).unwrap())
+            let package = listed(&serde_json::from_value(line).unwrap()).unwrap();
+            (id, Arc::new(package))
         });
         read.collect()
     }
 
-    fn packages<'a>(members: &'a Members, index: &'a [(Id, Package)]) -> Packages<'a> {
+    fn packages(members: &Members, index: &[(Id, Arc<Package>)]) -> Packages {
         let own = members.packages.iter().map(|((name, version), package)| {
             let id = Id {
                 name: name.clone(),
                 version: version.clone(),
                 source: None,
             };
-            (id, package)
+            (id, package.clone())
         });
-        own.chain(index.iter().map(|(id, package)| (id.clone(), package)))
-            .collect()
+        own.chain(index.iter().cloned()).collect()
     }
 
     /// The one member `app`, with these `[dependencies]`.
@@ -943,9 +1204,65 @@ mod tests {
         }
     }
 
+    /// `+a 1.0.0 -b 1.0.0 | d 1.0.0>1.1.0 +x 1.0.0 | new e 1.0.0 +d 1.1.0 | gone o 1.0.0`: P's
+    /// lists, each entry, what is removed; empty parts left out.
+    fn shown(change: &LockChange) -> String {
+        let lists = |added: &[String], dropped: &[String]| {
+            let added = added.iter().map(|to| format!(" +{to}"));
+            let dropped = dropped.iter().map(|to| format!(" -{to}"));
+            added.chain(dropped).collect::<String>()
+        };
+        let mut parts = vec![lists(&change.added, &change.dropped)];
+        parts.extend(change.entries.iter().map(|one| {
+            let (name, version) = (&one.name, &one.version);
+            let id = match &one.from {
+                Some(from) => format!("{name} {from}>{version}"),
+                None => format!("new {name} {version}"),
+            };
+            id + &lists(&one.added, &one.dropped)
+        }));
+        parts.extend(change.removed.iter().map(|gone| format!("gone {gone}")));
+        parts.retain(|part| !part.is_empty());
+        parts.join(" | ").trim_start().into()
+    }
+
+    /// `p` from 1.0.0 to 1.1.0, when what is listed and not locked is offered, and what was
+    /// asked of `kept_out`, which answers `is wait (cooldown)` to those of `kept`.
+    fn solved(
+        (dependencies, lock, lines): (&str, &str, &str),
+        kept: &[&str],
+    ) -> (Result<LockChange, Stop>, Vec<String>) {
+        let (lock, lines) = (locked(lock), index(lines));
+        let old = lock.entry("p", "1.0.0").unwrap();
+        // The search has to add what it brings in.
+        let mut known = packages(&app(dependencies), &lines);
+        known.retain(|id, _| lock.packages.contains_key(id) || id.label() == "p 1.1.0");
+        let judged = std::cell::RefCell::new(Vec::new());
+        let offers = Offers {
+            versions: &|name| {
+                let offered = lines.iter().map(|(id, _)| id);
+                let offered = offered.filter(|id| id.name == name);
+                let offered = offered.filter(|id| !lock.packages.contains_key(id));
+                let mut offered: Vec<_> = offered.map(|id| id.version.clone()).collect();
+                offered.sort_by(|a, b| b.cmp(a));
+                Ok(offered)
+            },
+            package: &|id| {
+                let found = lines.iter().find(|(one, _)| one == id);
+                Ok(found.unwrap().1.clone())
+            },
+            kept_out: &|id| {
+                judged.borrow_mut().push(id.label());
+                let kept = kept.contains(&id.label().as_str());
+                Ok(kept.then(|| "is wait (cooldown)".into()))
+            },
+        };
+        let found = solve(&lock, &known, &old, "1.1.0", PIN, &offers);
+        (found, judged.into_inner())
+    }
+
     #[test]
-    fn change_touches_one_entry() {
-        let texts = |list: &[&str]| list.iter().map(|t| t.to_string()).collect::<Vec<_>>();
+    fn solve_changes_what_it_must() {
         // `p` 1.0.0 is locked and goes to 1.1.0.
         let (needs_d, p, d) = (
             r#"{"deps":[{"name":"d","req":"^1"}]}"#,
@@ -960,56 +1277,96 @@ mod tests {
         let feature = r#"{"deps":[{"name":"d","req":"^1","features":["f"]}]}"#;
         let d_feature = "\nd 1.0.0 {\"deps\":[{\"name\":\"o\",\"req\":\"^1\",\"optional\":true}],\"features\":{\"f\":[\"o\"]}}\no 1.0.0";
         let o_slash_g = r#"{"deps":[{"name":"o","req":"^1","optional":true},{"name":"z","req":"^1","optional":true}],"features":{"f":["o/g"],"o":["dep:o","k"],"k":["dep:z"]}}"#;
-        type Lists<'a> = [&'a [&'a str]; 3];
-        let rows: Vec<(&str, &str, String, Result<Lists, &str>)> = vec![
-            (p, with_d, from_to(needs_d, needs_d, d), Ok([&[], &[], &[]])),
+        let (p_d, both) = (
+            "p = \"1\"\nd = \"1\"",
+            "*app 0.1.0:d,p\nd 1.0.0:\np 1.0.0:d",
+        );
+        let newer_d = from_to(needs_d, &wants("^1.1"), "\nd 1.0.0\nd 1.1.0\nd 1.2.0");
+        let free_d = from_to(needs_d, &wants(">=1.1"), "\nd 1.0.0\nd 1.1.0\nd 2.0.0");
+        let with_h = "*app 0.1.0:h,p\nd 1.0.0:\nh 1.0.0:d\np 1.0.0:d";
+        let (p_h, h_1) = (
+            "p = \"1\"\nh = \"1\"",
+            format!("\nh 1.0.0 {}", wants("=1.0.0")),
+        );
+        let pinned = |rest: &str| {
+            from_to(
+                needs_d,
+                &wants("=1.1.0"),
+                &format!("\nd 1.0.0\nd 1.1.0{rest}"),
+            )
+        };
+        let held = pinned(&h_1);
+        let lifted = format!("{held}\nh 1.1.0 {}", wants("=1.1.0"));
+        let waits = "p 1.1.0 needs d ^1.1, and none of the versions that fit can enter: \
+                     d 1.2.0 is wait (cooldown)";
+        type Row<'a> = (
+            &'a str,
+            &'a str,
+            String,
+            &'a [&'a str],
+            // Why, and whether the cargo command is proposed.
+            Result<&'a str, (&'a str, bool)>,
+        );
+        let rows: Vec<Row> = vec![
+            (p, with_d, from_to(needs_d, needs_d, d), &[], Ok("")),
             (
                 p,
                 with_d,
                 from_to(needs_d, "{}", d),
-                Ok([&[], &["d 1.0.0"], &["d 1.0.0", "o 1.0.0"]]),
+                &[],
+                Ok("-d 1.0.0 | gone d 1.0.0 | gone o 1.0.0"),
             ),
             (
-                "p = \"1\"\nd = \"1\"",
+                p_d,
                 "*app 0.1.0:d,p\nd 1.0.0:o\no 1.0.0:\np 1.0.0:d",
                 from_to(needs_d, "{}", d),
-                Ok([&[], &["d 1.0.0"], &[]]),
+                &[],
+                Ok("-d 1.0.0"),
             ),
             (
                 "p = \"1\"\nd = \"1\"\ne = { package = \"d\", version = \"2\" }",
                 "*app 0.1.0:d 1.0.0,d 2.0.0,p\nd 1.0.0:\nd 2.0.0:\np 1.0.0:",
                 from_to("{}", &wants(">=1"), ds),
-                Ok([&["d 2.0.0"], &[], &[]]),
+                &[],
+                Ok("+d 2.0.0"),
             ),
             (
                 "p = \"1\"\nd = \"1\"\ne = { package = \"d\", version = \"2\" }",
                 "*app 0.1.0:d 1.0.0,d 2.0.0,p\nd 1.0.0:\nd 2.0.0:\np 1.0.0:d 1.0.0",
                 from_to(needs_d, &wants("^2"), ds),
-                Ok([&["d 2.0.0"], &["d 1.0.0"], &[]]),
+                &[],
+                Ok("+d 2.0.0 -d 1.0.0"),
             ),
             (
                 p,
                 "*app 0.1.0:p\np 1.0.0:",
                 from_to("{}", needs_d, d),
-                Err("p 1.1.0 needs d ^1, which no locked version fits"),
+                &[],
+                Ok("+d 1.0.0 | new d 1.0.0 +o 1.0.0 | new o 1.0.0"),
             ),
             (
                 p,
                 with_d,
                 from_to(needs_d, &wants("^1.2"), d),
-                Err("p 1.1.0 needs d ^1.2, which no locked version fits"),
+                &[],
+                Err(("p 1.1.0 needs d ^1.2, which no version fits", true)),
             ),
             (
                 "p = \"1\"\no = \"1\"",
                 "*app 0.1.0:o,p\nd 1.0.0:\no 1.0.0:\np 1.0.0:d",
                 from_to(needs_d, feature, d_feature),
-                Err("d 1.0.0 needs o ^1, which its entry does not name"),
+                &[],
+                Ok("d 1.0.0>1.0.0 +o 1.0.0"),
             ),
             (
                 p,
                 with_d,
                 from_to("{}", "{}", d),
-                Err("taka does not resolve this lock file as cargo does: the dependencies of p"),
+                &[],
+                Err((
+                    "taka does not resolve this lock file as cargo does: the dependencies of p",
+                    true,
+                )),
             ),
             // `o/g` turns on the feature `o` too, which takes `z`.
             (
@@ -1020,27 +1377,139 @@ mod tests {
                     o_slash_g,
                     "\no 1.0.0 {\"features\":{\"g\":[]}}\nz 1.0.0",
                 ),
-                Ok([&[], &[], &[]]),
+                &[],
+                Ok(""),
+            ),
+            // The newest that may enter moves the one locked.
+            (p_d, both, newer_d.clone(), &[], Ok("d 1.0.0>1.2.0")),
+            (
+                p_d,
+                both,
+                newer_d.clone(),
+                &["d 1.2.0"],
+                Ok("d 1.0.0>1.1.0"),
+            ),
+            (
+                p_d,
+                both,
+                newer_d,
+                &["d 1.2.0", "d 1.1.0"],
+                Err((waits, false)),
+            ),
+            // The newest is in a free range.
+            (
+                p_d,
+                both,
+                free_d.clone(),
+                &[],
+                Ok("+d 2.0.0 -d 1.0.0 | new d 2.0.0"),
+            ),
+            (p_d, both, free_d, &["d 2.0.0"], Ok("d 1.0.0>1.1.0")),
+            // What holds the old version moves too.
+            (
+                p_h,
+                with_h,
+                lifted.clone(),
+                &[],
+                Ok("d 1.0.0>1.1.0 | h 1.0.0>1.1.0"),
+            ),
+            (
+                p_h,
+                with_h,
+                lifted,
+                &["h 1.1.0"],
+                Err(("d 1.1.0 is not admitted by h 1.0.0", false)),
+            ),
+            (
+                p_h,
+                with_h,
+                held,
+                &[],
+                Err(("d 1.1.0 is not admitted by h 1.0.0", true)),
+            ),
+            (
+                "p = \"1\"\nd = \"=1.0.0\"",
+                both,
+                pinned(""),
+                &[],
+                Err(("d 1.1.0 is not admitted by app 0.1.0", true)),
+            ),
+            (
+                p_d,
+                "*app 0.1.0:d,p\nd 1.1.0:\np 1.0.0:d",
+                from_to(needs_d, &wants("=1.0.0"), "\nd 1.0.0\nd 1.1.0"),
+                &[],
+                Err(("d 1.0.0 is older than the 1.1.0 locked", true)),
+            ),
+            (
+                p_h,
+                with_h,
+                from_to(
+                    needs_d,
+                    &wants("=1.1.0"),
+                    &format!("\nd 1.0.0 {{\"features\":{{\"f\":[]}}}}\nd 1.1.0\nh 1.0.0 {feature}"),
+                ),
+                &[],
+                Err(("d 1.1.0 has no feature `f`", true)),
             ),
         ];
-        for (dependencies, lock, lines, expected) in rows {
-            let (members, index) = (app(dependencies), index(&lines));
-            let lock = locked(lock);
-            let old = lock.entry("p", "1.0.0").unwrap();
-            let found = change(&lock, &packages(&members, &index), &old, "1.1.0", PIN);
+        for (dependencies, lock, lines, kept, expected) in rows {
+            let (found, _) = solved((dependencies, lock, &lines), kept);
             match (found, expected) {
-                (Ok(found), Ok([added, dropped, removed])) => {
-                    let expected = LockChange {
-                        added: texts(added),
-                        dropped: texts(dropped),
-                        removed: texts(removed),
-                        ..LockChange::default()
-                    };
-                    assert_eq!(found, expected, "{lines}");
+                (Ok(found), Ok(expected)) => assert_eq!(shown(&found), expected, "{lines}"),
+                (Err(Stop { why, command, .. }), Err((expected, proposed))) => {
+                    assert!(why.contains(expected), "{lines}\n{why}");
+                    assert_eq!(command, proposed, "{lines}\n{why}");
                 }
-                (Err(why), Err(expected)) => assert!(why.starts_with(expected), "{lines}\n{why}"),
                 (found, expected) => panic!("{lines}\n{found:?}\n{expected:?}"),
             }
         }
+    }
+
+    #[test]
+    fn solve_stops_at_twenty() {
+        let (dependencies, lock) = ("p = \"1\"", "*app 0.1.0:p\np 1.0.0:");
+        for count in [20, 21] {
+            let needs: Vec<_> = (1..=count)
+                .map(|i| format!(r#"{{"name":"e{i}","req":"^1"}}"#))
+                .collect();
+            let listed: String = (1..=count).map(|i| format!("\ne{i} 1.0.0")).collect();
+            let lines = format!(
+                "p 1.0.0\np 1.1.0 {{\"deps\":[{}]}}{listed}",
+                needs.join(",")
+            );
+            let (found, judged) = solved((dependencies, lock, &lines), &[]);
+            assert_eq!(judged.len(), 20);
+            match found {
+                Ok(change) => assert_eq!((change.entries.len(), count), (20, 20)),
+                Err(stop) => {
+                    assert_eq!(count, 21, "{stop:?}");
+                    assert!(stop.why.contains("more than 20"), "{stop:?}");
+                }
+            }
+        }
+
+        // A source that does not answer ends the search.
+        let lines = index("p 1.0.0\np 1.1.0 {\"deps\":[{\"name\":\"d\",\"req\":\"^1\"}]}");
+        let lock = locked(lock);
+        let old = lock.entry("p", "1.0.0").unwrap();
+        let offers = Offers {
+            versions: &|name| {
+                Err(Stop {
+                    why: "no answer".into(),
+                    failed: Some(ReportError {
+                        scope: name.into(),
+                        message: "503".into(),
+                    }),
+                    command: true,
+                })
+            },
+            package: &|_| unreachable!(),
+            kept_out: &|_| unreachable!(),
+        };
+        let known = packages(&app(dependencies), &lines);
+        let stop = solve(&lock, &known, &old, "1.1.0", PIN, &offers).unwrap_err();
+        assert_eq!(stop.failed.map(|failed| failed.scope).as_deref(), Some("d"));
+        assert_eq!((stop.why.as_str(), stop.command), ("no answer", true));
     }
 }

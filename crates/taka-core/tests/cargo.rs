@@ -1433,7 +1433,7 @@ fn a_second_update_sees_the_first() {
     let [skipped] = &plan.skipped[..] else {
         panic!("{:?}", plan.skipped);
     };
-    let why = "q 1.0.1 needs p =1.0.0, which no locked version fits; \
+    let why = "q 1.0.1 needs p =1.0.0, which no version fits; \
                run cargo update -p q@1.0.0 --precise 1.0.1";
     assert_eq!((&*skipped.name, &*skipped.reason), ("q", why));
 

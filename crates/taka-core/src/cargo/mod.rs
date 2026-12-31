@@ -30,7 +30,7 @@ struct Said {
     yanked: bool,
     cksum: String,
     rust_version: Option<String>,
-    package: Result<graph::Package, String>,
+    package: Result<Arc<graph::Package>, String>,
 }
 
 /// None for a version the index does not list; Err when the source did not answer.
@@ -67,7 +67,7 @@ impl Cargo {
                         yanked: line.yanked,
                         cksum: line.cksum.clone(),
                         rust_version: line.rust_version.clone(),
-                        package: graph::listed(line),
+                        package: graph::listed(line).map(Arc::new),
                     })
                 }))
             };
@@ -386,7 +386,7 @@ impl Ecosystem for Cargo {
             .map(|id| {
                 let found = members.packages.get(&(id.name.clone(), id.version.clone()));
                 let why = || format!("no manifest that was read is of {}", id.label());
-                Ok((id.clone(), found.ok_or_else(why)?))
+                Ok((id.clone(), found.ok_or_else(why)?.clone()))
             })
             .collect();
         let own = own.map_err(cargo)?;
@@ -417,7 +417,7 @@ impl Ecosystem for Cargo {
         for &(id, one) in &said {
             let package = one.package.as_ref();
             let package = package.map_err(|why| cargo(format!("{}: {why}", id.label())))?;
-            packages.insert(id.clone(), package);
+            packages.insert(id.clone(), package.clone());
         }
 
         // The new version is the last asked.
@@ -444,6 +444,20 @@ impl Ecosystem for Cargo {
                 return Err((why, None));
             }
         }
-        graph::change(&lock, &packages, &old, version, &next.cksum).map_err(cargo)
+        // Nothing yet: what would enter is not judged.
+        let offers = graph::Offers {
+            versions: &|_| Ok(Vec::new()),
+            package: &|_| Err("it is not offered".into()),
+            kept_out: &|_| Ok(None),
+        };
+        let found = graph::solve(&lock, &packages, &old, version, &next.cksum, &offers);
+        found.map_err(|stop| {
+            let why = if stop.command {
+                with_command(dep, version, stop.why)
+            } else {
+                stop.why
+            };
+            (why, stop.failed)
+        })
     }
 }

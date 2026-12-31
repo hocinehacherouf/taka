@@ -1408,6 +1408,18 @@ mod tests {
                 &["d 1.2.0", "d 1.1.0"],
                 Err((waits, false)),
             ),
+            // One kept out, though the next one did, leaves no command for a later stop.
+            (
+                p_d,
+                both,
+                from_to(
+                    needs_d,
+                    r#"{"deps":[{"name":"d","req":"^1.1"},{"name":"e","req":"^9"}]}"#,
+                    "\nd 1.0.0\nd 1.1.0\nd 1.2.0",
+                ),
+                &["d 1.2.0"],
+                Err(("p 1.1.0 needs e ^9, which no version fits", false)),
+            ),
             // The newest is in a free range.
             (
                 p_d,
@@ -1508,6 +1520,18 @@ mod tests {
                 }
             }
         }
+
+        // Of the versions that fit one requirement, 20 are judged.
+        let fit: Vec<_> = (1..=21).map(|patch| format!("d 1.0.{patch}")).collect();
+        let lines = format!(
+            "p 1.0.0\np 1.1.0 {{\"deps\":[{{\"name\":\"d\",\"req\":\"^1\"}}]}}\n{}",
+            fit.join("\n")
+        );
+        let kept: Vec<_> = fit.iter().map(String::as_str).collect();
+        let (found, judged) = solved((dependencies, lock, &lines), &kept[1..]);
+        assert_eq!(judged.len(), 20);
+        let stop = found.unwrap_err();
+        assert!(stop.why.contains("d 1.0.21 is wait"), "{stop:?}");
 
         // A source that does not answer ends the search.
         let lines = index("p 1.0.0\np 1.1.0 {\"deps\":[{\"name\":\"d\",\"req\":\"^1\"}]}");

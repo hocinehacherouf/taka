@@ -443,9 +443,14 @@ fn a_paired_entry_keeps_every_declaration() {
     let patched = format!("{workspace}[patch.crates-io]\ntwo = {{ path = \"two\" }}\n");
     let ghost = format!("{lock}{}", package("ghost", ""));
     let unused = format!("{lock}[[patch.unused]]\nname = \"x\"\nversion = \"1.0.0\"\n");
+    // Cargo takes these for crates.io, taka for another registry: they bind to no entry.
+    let aliased = ["crates-io", "alias"].map(|registry| {
+        let two = format!("two = {{ version = \"=1.0.0\", registry = \"{registry}\" }}\n");
+        member("b", &two)
+    });
     // The files that differ from a sound workspace, and why the declarations are not known.
     type Case<'a> = (&'a [(&'a str, &'a str)], Option<&'a str>);
-    let cases: [Case; 6] = [
+    let cases: [Case; 8] = [
         (&[], None),
         (&[("c/Cargo.toml", "=")], Some("could not be read")),
         (&[("Cargo.lock", &ghost)], Some("`ghost`")),
@@ -453,6 +458,8 @@ fn a_paired_entry_keeps_every_declaration() {
         (&[("Cargo.lock", &unused)], Some("unused patch")),
         // Its own lock file takes `b`'s declarations away from the workspace's.
         (&[("b/Cargo.lock", &lock)], Some("`b`")),
+        (&[("b/Cargo.toml", &aliased[0])], Some("bound to no entry")),
+        (&[("b/Cargo.toml", &aliased[1])], Some("bound to no entry")),
     ];
     for (changed, unknown) in cases {
         let repo = tempfile::tempdir().unwrap();

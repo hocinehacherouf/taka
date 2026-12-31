@@ -572,6 +572,8 @@ pub(super) fn pair(files: &mut [ExtractedFile]) {
         .collect();
     // For each lock file, the packages whose manifest's declarations are bound to it.
     let mut covered: BTreeMap<usize, BTreeSet<String>> = BTreeMap::new();
+    // For each lock file, the names of those of its declarations that no entry answers.
+    let mut unbound: BTreeMap<usize, BTreeSet<String>> = BTreeMap::new();
     for index in 0..files.len() {
         let file = &mut files[index];
         if !file.path.ends_with(MANIFEST) {
@@ -636,6 +638,12 @@ pub(super) fn pair(files: &mut [ExtractedFile]) {
             } else if lock.is_some() && dep.reference.unresolved {
                 dep.unresolved_reason = Some(NOT_LOCKED.into());
             }
+            if let Some(lock) = lock {
+                unbound
+                    .entry(lock)
+                    .or_default()
+                    .insert(crate_key(&dep.name));
+            }
             left.push(dep);
         }
         // What a lock file that was not read covers is not read as lockless.
@@ -667,11 +675,15 @@ pub(super) fn pair(files: &mut [ExtractedFile]) {
             let Some(entry) = &mut dep.locked else {
                 continue;
             };
-            let patched = || {
-                let named = overrides.contains(&crate_key(&dep.name));
-                named.then(|| format!("`{}` is patched or replaced", dep.name))
+            let key = crate_key(&dep.name);
+            let by_name = || {
+                if overrides.contains(&key) {
+                    return Some(format!("`{}` is patched or replaced", dep.name));
+                }
+                let missed = unbound.get(index).is_some_and(|names| names.contains(&key));
+                missed.then(|| format!("a declaration of `{}` is bound to no entry", dep.name))
             };
-            if let Some(why) = incomplete.clone().or_else(patched) {
+            if let Some(why) = incomplete.clone().or_else(by_name) {
                 entry.declared = Err(why);
             }
         }

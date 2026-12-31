@@ -6,20 +6,19 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 use toml::{Spanned, Value};
 
-use crate::ecosystem::{ByName, Change, ExtractedFile, by_name, lock_not_read};
+use crate::ecosystem::{ByName, ExtractedFile, by_name, lock_not_read};
 use crate::model::{Declared, Dependency, EcosystemId, Location, LockEntry, PinSource, Reference};
 use crate::parse::{Lines, inside, toml_document};
 
 pub(super) const MANIFEST: &str = "Cargo.toml";
 pub(super) const LOCK: &str = "Cargo.lock";
-const CRATES_IO: [&str; 2] = [
+pub(super) const CRATES_IO: [&str; 2] = [
     "registry+https://github.com/rust-lang/crates.io-index",
     "sparse+https://index.crates.io/",
 ];
 pub(super) const FOREIGN: &str = "not from crates.io";
 const NO_LOCK: &str = "no lockfile: the version in use is not known";
 const NOT_LOCKED: &str = "not in Cargo.lock";
-const MOVED: &str = "the entry would move";
 
 pub(super) fn is_config(path: &Path) -> bool {
     path.parent().is_some_and(|p| p.ends_with(".cargo"))
@@ -29,22 +28,22 @@ pub(super) fn is_config(path: &Path) -> bool {
 }
 
 #[derive(Deserialize)]
-struct Lock {
+pub(super) struct Lock {
     version: Option<i64>,
     #[serde(default)]
-    package: Vec<Locked>,
+    pub(super) package: Vec<Locked>,
     #[serde(default)]
     patch: BTreeMap<String, Value>,
 }
 
 #[derive(Deserialize)]
-struct Locked {
-    name: Spanned<String>,
-    version: Spanned<String>,
-    source: Option<String>,
-    checksum: Option<Spanned<String>>,
+pub(super) struct Locked {
+    pub(super) name: Spanned<String>,
+    pub(super) version: Spanned<String>,
+    pub(super) source: Option<String>,
+    pub(super) checksum: Option<Spanned<String>>,
     #[serde(default)]
-    dependencies: Vec<Spanned<String>>,
+    pub(super) dependencies: Vec<Spanned<String>>,
 }
 
 fn dependency(name: &str, path: &Path, line: u32) -> Dependency {
@@ -70,15 +69,15 @@ fn dependency(name: &str, path: &Path, line: u32) -> Dependency {
 }
 
 /// A source without the commit that a `dependencies` entry leaves out.
-fn without_commit(source: &str) -> &str {
+pub(super) fn without_commit(source: &str) -> &str {
     source.split_once('#').map_or(source, |(url, _)| url)
 }
 
 /// What a `dependencies` string names: `name`, `name version` or `name version (source)`, as
 /// short as is unambiguous. In the order cargo sorts a list.
-type Named<'a> = (&'a str, Option<&'a str>, Option<&'a str>);
+pub(super) type Named<'a> = (&'a str, Option<&'a str>, Option<&'a str>);
 
-fn named(text: &str) -> Named<'_> {
+pub(super) fn named(text: &str) -> Named<'_> {
     let mut parts = text.split(' ');
     let name = parts.next().unwrap_or_default();
     let version = parts.next();
@@ -90,7 +89,7 @@ fn named(text: &str) -> Named<'_> {
     (name, version, source.map(without_commit))
 }
 
-fn parsed(content: &str) -> Result<Lock, String> {
+pub(super) fn parsed(content: &str) -> Result<Lock, String> {
     let lock: Lock = toml_document(content)?;
     match lock.version {
         Some(3 | 4) => Ok(lock),
@@ -100,7 +99,7 @@ fn parsed(content: &str) -> Result<Lock, String> {
 }
 
 /// A `dependencies` string that does not name exactly one package: cargo writes none such.
-fn dangling(packages: &[Locked]) -> Option<&str> {
+pub(super) fn dangling(packages: &[Locked]) -> Option<&str> {
     // For each spelling, how many packages it fits, and how many of those have no source.
     let mut fits: HashMap<Named, (usize, usize)> = HashMap::new();
     for package in packages {
@@ -171,25 +170,6 @@ pub(super) fn lockfile(
     Ok(found.collect())
 }
 
-/// Cargo locks one version of a crate per range: a major, or under 0 a minor or a patch.
-fn range(version: &semver::Version) -> (u64, u64, u64) {
-    match (version.major, version.minor) {
-        (0, 0) => (0, 0, version.patch),
-        (0, minor) => (0, minor, 0),
-        (major, _) => (major, 0, 0),
-    }
-}
-
-/// The one entry of `name` at `version`, and its place among the packages.
-fn only<'a>(lock: &'a Lock, name: &str, version: &str) -> Result<(usize, &'a Locked), String> {
-    let is_it = |p: &Locked| p.name.get_ref() == name && p.version.get_ref() == version;
-    let mut entries = lock.package.iter().enumerate().filter(|(_, p)| is_it(p));
-    match (entries.next(), entries.next()) {
-        (Some(entry), None) => Ok(entry),
-        _ => Err(format!("`{name} {version}` is not locked exactly once")),
-    }
-}
-
 /// What the lock file has around one of its crates.io entries.
 pub(super) struct Around {
     /// The name and version of every package of the lock file.
@@ -200,7 +180,9 @@ pub(super) struct Around {
 
 pub(super) fn around(content: &str, name: &str, version: &str) -> Result<Around, String> {
     let lock = parsed(content)?;
-    let (_, entry) = only(&lock, name, version)?;
+    let is_it = |p: &&Locked| p.name.get_ref() == name && p.version.get_ref() == version;
+    let entry = lock.package.iter().find(is_it);
+    let entry = entry.ok_or_else(|| format!("`{name} {version}` is not locked"))?;
     if entry.source.as_deref() != Some(CRATES_IO[0]) {
         return Err(FOREIGN.into());
     }
@@ -220,105 +202,6 @@ pub(super) fn around(content: &str, name: &str, version: &str) -> Result<Around,
         locked: lock.package.iter().map(pair).collect(),
         dependents: dependents.collect(),
     })
-}
-
-/// The lines of the lock file `content` that take `dep` to `version`, when only its entry and
-/// the strings that name it change. Lines are replaced, never moved.
-pub(super) fn relock(
-    dep: &Dependency,
-    content: &str,
-    version: &str,
-    pin: Option<&str>,
-) -> Result<Vec<Change>, String> {
-    let lock = parsed(content)?;
-    let name = dep.name.as_str();
-    let old = dep.reference.version.as_deref().unwrap_or_default();
-    let (at, entry) = only(&lock, name, old)?;
-    if entry.source.as_deref() != Some(CRATES_IO[0]) {
-        return Err(FOREIGN.into());
-    }
-    let checksum = entry.checksum.as_ref().ok_or("the entry has no checksum")?;
-    let parse =
-        |text: &str| semver::Version::parse(text).map_err(|_| format!("`{text}` is not a version"));
-    let new = parse(version)?;
-    if !new.cmp_precedence(&parse(old)?).is_gt() {
-        return Err(format!("{version} is not newer than {old}"));
-    }
-    let hex = |b: u8| matches!(b, b'0'..=b'9' | b'a'..=b'f');
-    let pin = pin
-        .filter(|pin| pin.len() == 64 && pin.bytes().all(hex))
-        .ok_or("the new checksum is not 64 lowercase hexadecimal characters")?;
-    for (index, other) in lock.package.iter().enumerate() {
-        if index == at || other.name.get_ref() != name {
-            continue;
-        }
-        let other = parse(other.version.get_ref())?;
-        if range(&other) == range(&new) {
-            return Err(format!(
-                "`{name} {other}` is also locked, in the range of {new}"
-            ));
-        }
-        // Packages of one name are sorted by version.
-        if (index < at) != (other < new) {
-            return Err(MOVED.into());
-        }
-    }
-
-    let lines = Lines::new(content);
-    let text: Vec<&str> = content.lines().collect();
-    let mut changes = Vec::new();
-    let mut change = |offset: usize, before: String, after: String| {
-        let line = lines.at(offset);
-        if text.get(line as usize - 1) != Some(&before.as_str()) {
-            return Err(format!("line {line} is not in cargo's spelling"));
-        }
-        changes.push(Change {
-            line,
-            before,
-            after,
-        });
-        Ok(())
-    };
-    let field = |key: &str, value: &str| format!("{key} = \"{value}\"");
-    change(
-        entry.version.span().start,
-        field("version", old),
-        field("version", version),
-    )?;
-    change(
-        checksum.span().start,
-        field("checksum", checksum.get_ref()),
-        field("checksum", pin),
-    )?;
-    // How a `dependencies` list may name the entry other than by its name alone.
-    let source = format!(" ({})", CRATES_IO[0]);
-    let spellings = ["", &source].map(|source| {
-        (
-            format!("{name} {old}{source}"),
-            format!("{name} {version}{source}"),
-        )
-    });
-    for package in &lock.package {
-        let mut list = Vec::new();
-        let mut renamed = false;
-        for dependency in &package.dependencies {
-            let was = dependency.get_ref();
-            let Some((_, now)) = spellings.iter().find(|(old, _)| old == was) else {
-                list.push(named(was));
-                continue;
-            };
-            let item = |text: &str| format!(" \"{text}\",");
-            change(dependency.span().start, item(was), item(now))?;
-            list.push(named(now));
-            renamed = true;
-        }
-        // Sources are left as they are, and cargo does not order them as text.
-        if renamed && !list.is_sorted_by_key(|&(name, version, _)| (name, version)) {
-            return Err(MOVED.into());
-        }
-    }
-    changes.sort_by_key(|change| change.line);
-    Ok(changes)
 }
 
 type Table = BTreeMap<Spanned<String>, Value>;

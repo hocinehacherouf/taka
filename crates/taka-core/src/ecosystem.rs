@@ -36,14 +36,18 @@ impl Net<'_> {
     }
 }
 
-/// A line of a lock file that an update replaces.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Change {
-    /// 1-based.
-    pub line: u32,
-    /// The line as it is and as it becomes, without its ending.
-    pub before: String,
-    pub after: String,
+/// What an update changes in a lock file beside the version and checksum of its own entry.
+/// Each package is "name version"; each list is sorted.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct LockChange {
+    /// What the entry names from now on, and no longer.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub added: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dropped: Vec<String>,
+    /// The entries that nothing needs any more.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removed: Vec<String>,
 }
 
 /// A file an ecosystem matched, for [`Ecosystem::pair`].
@@ -156,27 +160,28 @@ pub trait Ecosystem: Sync {
     fn admits(&self, _dep: &Dependency, _version: &str) -> bool {
         true
     }
-    /// The lines of `lock` that take `dep`, an entry as the lock file alone reads, to
-    /// `version` without changing another package. Pure text.
+    /// `lock` with `dep`, an entry as the lock file alone reads, at `version`, changed as
+    /// `change` says and no further. Pure text.
     fn relock(
         &self,
         _dep: &Dependency,
         _lock: &str,
         _version: &str,
         _pin: Option<&str>,
-    ) -> Result<Vec<Change>, String> {
+        _change: &LockChange,
+    ) -> Result<String, String> {
         Err("taka does not write this lock file yet".into())
     }
-    /// Whether, from what the registry says, `relock` can leave every other package as it is.
-    /// `Err` says why not and, when a source failed to answer, that failure.
+    /// What `relock` has to change for that update, from what the registry says.
+    /// `Err` says why it cannot be written and, when a source failed to answer, that failure.
     fn relocks(
         &self,
         _dep: &Dependency,
         _lock: &str,
         _version: &str,
         _net: &Net,
-    ) -> Result<(), (String, Option<String>)> {
-        Ok(())
+    ) -> Result<LockChange, (String, Option<String>)> {
+        Err(("taka does not write this lock file yet".into(), None))
     }
 }
 

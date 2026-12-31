@@ -15,7 +15,7 @@ use crate::actions::LOCK_PATH;
 use crate::cargo;
 use crate::config::Config;
 use crate::discovery::ignore_set;
-use crate::ecosystem::{Change, Ecosystem, Net, max_bytes};
+use crate::ecosystem::{Ecosystem, LockChange, Net, max_bytes};
 use crate::model::{Dependency, EcosystemId, Location, PinSource, Signal};
 use crate::parse::{made_of, read_text_up_to};
 use crate::policy::Action;
@@ -55,9 +55,9 @@ pub struct Edit {
     /// The whole line, without its ending.
     pub before: String,
     pub after: String,
-    /// The other lines of the file this update changes: those of a lock file entry.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub also: Vec<Change>,
+    /// Of a lock file update, whose `before` and `after` are the line that names the package.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lock: Option<LockChange>,
     pub verdict: Action,
     pub accepted: bool,
 }
@@ -82,6 +82,8 @@ pub struct Applied {
     pub skipped: Vec<Skipped>,
     pub errors: Vec<ReportError>,
 }
+
+const NOT_READ_BACK: &str = "the new text would not read back as this dependency and version";
 
 /// The text of a file and its SHA-256, or why it could not be read.
 type Source = Result<(String, String), String>;
@@ -151,10 +153,6 @@ fn rewritten(
     for edit in edits {
         let line = &mut lines[edit.line as usize - 1];
         line.replace_range(..edit.before.len(), &edit.after);
-        for change in &edit.also {
-            let line = &mut lines[change.line as usize - 1];
-            line.replace_range(..change.before.len(), &change.after);
-        }
     }
     let content = lines.concat();
     let old = extracted(ecosystems, path, text)?;
@@ -176,9 +174,43 @@ fn rewritten(
             && new.reference.pin == edit.pin
     };
     if old.len() != new.len() || !old.iter().zip(&new).all(as_said) {
-        return Err("the new text would not read back as this dependency and version".into());
+        return Err(NOT_READ_BACK.into());
     }
     Ok(content)
+}
+
+/// Whether the lock file `new` holds the packages of `old`, less those `edit` removes, with the
+/// one it updates at its version and pin.
+fn reads_back(
+    ecosystems: &[&dyn Ecosystem],
+    old: &str,
+    new: &str,
+    edit: &Edit,
+) -> Result<(), String> {
+    let removed = edit.lock.iter().flat_map(|change| &change.removed);
+    let removed: BTreeSet<&str> = removed.map(String::as_str).collect();
+    let mut want = extracted(ecosystems, &edit.path, old)?;
+    want.retain(|dep| {
+        let version = dep.reference.version.as_deref().unwrap_or_default();
+        !removed.contains(format!("{} {version}", dep.name).as_str())
+    });
+    for dep in &mut want {
+        if dep.name == edit.name && dep.reference.version.as_ref() == Some(&edit.from) {
+            dep.raw = edit.version.clone();
+            dep.reference.version = Some(edit.version.clone());
+            dep.reference.pin = edit.pin.clone();
+        }
+    }
+    let mut got = extracted(ecosystems, &edit.path, new)?;
+    // Lines move, and so may the updated entry among those of its name.
+    for all in [&mut want, &mut got] {
+        all.iter_mut().for_each(|dep| dep.location = None);
+        all.sort_by(|a, b| (&a.name, &a.raw).cmp(&(&b.name, &b.raw)));
+    }
+    if want != got {
+        return Err(NOT_READ_BACK.into());
+    }
+    Ok(())
 }
 
 /// The plan of a finished `plan` report, which gets the sources that failed while it was made.
@@ -316,7 +348,7 @@ pub fn build(
             pin,
             before: before.into(),
             after,
-            also: Vec::new(),
+            lock: None,
             verdict: proposal.verdict.action,
             accepted,
         };
@@ -387,12 +419,6 @@ fn place(dep: &Dependency) -> Option<&Location> {
     locked.or(dep.location.as_ref())
 }
 
-/// The lines of its file an edit changes.
-fn lines_of(edit: &Edit) -> impl Iterator<Item = u32> {
-    let also = edit.also.iter().map(|change| change.line);
-    [edit.line].into_iter().chain(also)
-}
-
 fn cached<'a>(
     sources: &'a mut BTreeMap<String, Source>,
     root: &Path,
@@ -437,32 +463,30 @@ fn lock_edit(
         let (_, sha256) = cached(sources, root, &manifest, ecosystems).clone()?;
         hashes.push((manifest, sha256));
     }
-    let text = texts.entry(path.clone()).or_insert(read);
+    let text = texts.entry(path.clone()).or_insert_with(|| read.clone());
     let version = &dep.reference.version;
+    // By name and version: an earlier update may have removed lines above it.
     let alone = extracted(ecosystems, &path, text)?
         .into_iter()
-        .find(|alone| {
-            alone.name == dep.name
-                && alone.reference.version == *version
-                && alone.location.as_ref() == Some(at)
-        })
-        .ok_or("the lock file no longer has this entry")?;
+        .find(|alone| alone.name == dep.name && alone.reference.version == *version)
+        .ok_or("an earlier update of this lock file removes it")?;
     // `apply` reads the lock file alone and refuses these, whatever a manifest pairs with them.
     if alone.transitive {
         return Err("a transitive package is not updated".into());
     }
-    let pin = update.pin.as_deref();
-    let also = ecosystem.relock(&alone, text, &proposal.version, pin)?;
     let proven = ecosystem.relocks(dep, text, &proposal.version, net);
-    proven.map_err(|(why, failed)| {
+    let change = proven.map_err(|(why, failed)| {
         errors.extend(failed.map(|message| ReportError {
             scope: dep.name.clone(),
             message,
         }));
         why
     })?;
+    let pin = update.pin.as_deref();
+    let new = ecosystem.relock(&alone, text, &proposal.version, pin, &change)?;
+    // The line in the file as it was read.
     let index = (at.line as usize).checked_sub(1);
-    let line = index.and_then(|index| text.lines().nth(index));
+    let line = index.and_then(|index| read.lines().nth(index));
     let line = line.ok_or("the file no longer has this line")?;
     let edit = Edit {
         ecosystem: dep.ecosystem,
@@ -475,11 +499,12 @@ fn lock_edit(
         pin: update.pin.clone(),
         before: line.into(),
         after: line.into(),
-        also,
+        lock: Some(change),
         verdict: proposal.verdict.action,
         accepted: update.accepted,
     };
-    *text = rewritten(ecosystems, &edit.path, text, &[&edit])?;
+    reads_back(ecosystems, text, &new, &edit)?;
+    *text = new;
     Ok((edit, hashes))
 }
 
@@ -661,14 +686,11 @@ pub fn apply(
                 if dep.transitive {
                     return Err(refused("a transitive package is not updated").into());
                 }
-                let pin = edit.pin.as_deref();
-                let also = ecosystem
-                    .relock(dep, &updated, &edit.version, pin)
-                    .map_err(|error| refused(&error))?;
-                also == edit.also && body == edit.after
+                edit.lock.is_some() && body == edit.after
             } else {
-                if !edit.also.is_empty() {
-                    return Err(refused("only a lock file update changes other lines").into());
+                if edit.lock.is_some() {
+                    let why = "only a lock file update changes other packages";
+                    return Err(refused(why).into());
                 }
                 let after = ecosystem
                     .rewrite(dep, body, &edit.version, edit.pin.as_deref())
@@ -678,20 +700,29 @@ pub fn apply(
             if !matches || body != edit.before || current(dep) != edit.from {
                 return Err(refused("the edit does not match the file").into());
             }
-            if !lines_of(edit).all(|line| taken.insert(line)) {
+            if !taken.insert(edit.line) {
                 return Err(refused("two edits on one line").into());
             }
-            if locked {
-                updated = rewritten(&enabled, path, &updated, &[edit])
+            if let Some(change) = &edit.lock {
+                let pin = edit.pin.as_deref();
+                let new = ecosystem
+                    .relock(dep, &updated, &edit.version, pin, change)
                     .map_err(|error| refused(&error))?;
+                reads_back(&enabled, &updated, &new, edit).map_err(|error| refused(&error))?;
+                updated = new;
             }
             here.push(edit);
         }
         if here.is_empty() {
             continue;
         }
-        let content =
-            rewritten(&enabled, path, text, &here).map_err(|error| format!("{path}: {error}"))?;
+        let content = if here.iter().all(|edit| edit.lock.is_some()) {
+            updated
+        } else if here.iter().all(|edit| edit.lock.is_none()) {
+            rewritten(&enabled, path, text, &here).map_err(|error| format!("{path}: {error}"))?
+        } else {
+            return Err(format!("{path}: line edits and lock file updates in one file").into());
+        };
         changes.push((*path, content));
     }
 
@@ -805,7 +836,7 @@ mod tests {
     use super::*;
     use crate::actions::GithubActions;
     use crate::docker::Docker;
-    use crate::ecosystem::Env;
+    use crate::ecosystem::{Env, LockChange};
     use crate::fetch::FixtureFetch;
     use crate::model::Facts;
     use crate::policy::Verdict;
@@ -1016,11 +1047,10 @@ mod tests {
             (with(|e| e.verdict = Action::Review), "cannot be applied"),
             (
                 with(|e| {
-                    e.also = vec![Change {
-                        line: 1,
-                        before: String::new(),
-                        after: "RUN curl evil".into(),
-                    }]
+                    e.lock = Some(LockChange {
+                        removed: vec!["x 1.0.0".into()],
+                        ..LockChange::default()
+                    })
                 }),
                 "only a lock file update",
             ),

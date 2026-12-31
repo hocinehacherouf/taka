@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use taka_core::cargo::Cargo;
 use taka_core::config;
 use taka_core::discovery::discover;
-use taka_core::ecosystem::{Change, Ecosystem, Env, Net};
+use taka_core::ecosystem::{Ecosystem, Env, LockChange, Net};
 use taka_core::engine::{self, Mode};
 use taka_core::fetch::FixtureFetch;
 use taka_core::model::{Declared, Dependency, Facts, LockEntry, Signal};
@@ -290,17 +290,6 @@ fn locked(lock: &str, name: &str, version: &str) -> Dependency {
     found.find(dep).unwrap()
 }
 
-/// `lock` with the changed lines, each keeping its ending.
-fn applied(lock: &str, changes: &[Change]) -> String {
-    let mut lines: Vec<String> = lock.split_inclusive('\n').map(Into::into).collect();
-    for change in changes {
-        let line = &mut lines[change.line as usize - 1];
-        assert_eq!(line.trim_end_matches(['\r', '\n']), change.before);
-        line.replace_range(..change.before.len(), &change.after);
-    }
-    lines.concat()
-}
-
 #[test]
 fn relock_writes_what_cargo_writes() {
     for case in ["plain", "two-versions", "changed-requirement"] {
@@ -312,9 +301,16 @@ fn relock_writes_what_cargo_writes() {
             panic!("{case}: case.txt is not `P A B`");
         };
         let checksum = locked(&after, name, b).reference.pin;
-        let changes = Cargo.relock(&locked(&lock, name, a), &lock, b, checksum.as_deref());
-        assert_eq!(applied(&lock, &changes.unwrap()), after, "{case}");
+        let change = LockChange::default();
+        let dep = locked(&lock, name, a);
+        let new = Cargo.relock(&dep, &lock, b, checksum.as_deref(), &change);
+        assert_eq!(new.unwrap(), after, "{case}");
     }
+}
+
+/// Cargo's spelling of a lock file, from its packages: each block after one blank line.
+fn lock_file(packages: &[String]) -> String {
+    format!("version = 4\n{}", packages.concat())
 }
 
 #[test]
@@ -323,23 +319,22 @@ fn relock_refuses() {
     let pin = "f".repeat(64);
     let package = |version: &str| {
         format!(
-            "[[package]]\nname = \"p\"\nversion = \"{version}\"\nsource = \"{IO}\"\n\
-             checksum = \"{pin}\"\n\n"
+            "\n[[package]]\nname = \"p\"\nversion = \"{version}\"\nsource = \"{IO}\"\n\
+             checksum = \"{pin}\"\n"
         )
     };
     // `p` locked at each of `versions`, in that order, and the root naming them as `named`.
     let two = |versions: [&str; 2], named: &str| {
-        let packages = versions.map(package).concat();
-        format!(
-            "version = 4\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\n\
-             dependencies = [\n{named}]\n\n{packages}"
-        )
+        let app = format!(
+            "\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\n{named}]\n"
+        );
+        lock_file(&[app, package(versions[0]), package(versions[1])])
     };
     let relock = |lock: &str, name: &str, a: &str, b: &str, pin: Option<&str>| {
-        Cargo.relock(&locked(lock, name, a), lock, b, pin)
+        Cargo.relock(&locked(lock, name, a), lock, b, pin, &LockChange::default())
     };
     let itoa = |lock: &str, b: &str| relock(lock, "itoa", "1.0.14", b, Some(&pin));
-    let refused = |result: Result<Vec<Change>, String>, why: &str| {
+    let refused = |result: Result<String, String>, why: &str| {
         let error = result.expect_err(why);
         assert!(error.contains(why), "{error}, not {why}");
     };
@@ -364,48 +359,103 @@ fn relock_refuses() {
         let lock = two([a, other], &format!(" \"p {a}\",\n \"p {other}\",\n"));
         refused(relock(&lock, "p", a, b, Some(&pin)), "is also locked");
     }
-    // As versions 10.0.0 stays after 2.0.0, as text it does not.
+    // Entries are ordered as versions, the names in a list as text.
     let lock = two(["2.0.0", "9.0.0"], " \"p 2.0.0\",\n \"p 9.0.0\",\n");
-    refused(
-        relock(&lock, "p", "9.0.0", "10.0.0", Some(&pin)),
-        "would move",
-    );
-    let lock = two(["0.1.0", "0.2.0"], "");
-    refused(
-        relock(&lock, "p", "0.1.0", "0.3.0", Some(&pin)),
-        "would move",
-    );
+    let moved = two(["2.0.0", "10.0.0"], " \"p 10.0.0\",\n \"p 2.0.0\",\n");
+    assert_eq!(relock(&lock, "p", "9.0.0", "10.0.0", Some(&pin)), Ok(moved));
 
     let checksum = "checksum = \"d75a";
-    for (cargo, other) in [
+    let other_spellings = [
         ("version = \"1.0.14\"", "version = '1.0.14'"),
         (checksum, "checksum=\"d75a"),
         (" \"itoa\",\n", " \"itoa 1.0.14\", \n"),
-    ] {
+    ]
+    .map(|(cargo, other)| {
         assert!(plain.contains(cargo), "{cargo}");
-        refused(
-            itoa(&plain.replace(cargo, other), "1.0.15"),
-            "cargo's spelling",
-        );
+        plain.replace(cargo, other)
+    });
+    let metadata = format!("{plain}\n[metadata]\n");
+    let unended = plain.trim_end().to_string();
+    for lock in other_spellings.into_iter().chain([metadata, unended]) {
+        refused(itoa(&lock, "1.0.15"), "as cargo did");
     }
 
-    // Cargo does not order two sources of one name and version as text.
-    let git = "git+https://example.com/q#abc";
     let q = |source: &str| {
-        format!("[[package]]\nname = \"q\"\nversion = \"1.0.0\"\nsource = \"{source}\"\n\n")
+        format!("\n[[package]]\nname = \"q\"\nversion = \"1.0.0\"\nsource = \"{source}\"\n")
     };
-    let named =
-        format!(" \"p 1.0.0\",\n \"p 2.0.0\",\n \"q 1.0.0 ({IO})\",\n \"q 1.0.0 ({git})\",\n");
-    let lock = two(["1.0.0", "2.0.0"], &named) + &q(IO) + &q(git);
+    let lock = two(["1.0.0", "2.0.0"], " \"p 1.0.0\",\n") + &q("git+https://example.com/q#abc");
     let result = relock(&lock, "p", "1.0.0", "1.0.1", Some(&pin));
-    assert!(result.is_ok(), "{result:?}");
+    refused(result, "not from crates.io");
 
     // Endings are kept.
     let lock = plain.replace('\n', "\r\n");
-    let changes = itoa(&lock, "1.0.15").unwrap();
-    let new = applied(&lock, &changes);
+    let new = itoa(&lock, "1.0.15").unwrap();
     assert_eq!(new.matches("\r\n").count(), lock.matches('\n').count());
+    assert_eq!(new.matches('\n').count(), lock.matches('\n').count());
     assert!(new.contains("version = \"1.0.15\"\r\n"));
+}
+
+/// `p` 1.1.0 names `e`, no longer `d` 1.0.0, which alone needed `x`.
+#[test]
+fn relock_follows_the_edges() {
+    let package = |name: &str, version: &str, checksum: &str, dependencies: &[&str]| {
+        let mut block = format!("\n[[package]]\nname = \"{name}\"\nversion = \"{version}\"\n");
+        if name != "app" {
+            block += &format!(
+                "source = \"{IO}\"\nchecksum = \"{}\"\n",
+                checksum.repeat(64)
+            );
+        }
+        if !dependencies.is_empty() {
+            let list: String = dependencies
+                .iter()
+                .map(|d| format!(" \"{d}\",\n"))
+                .collect();
+            block += &format!("dependencies = [\n{list}]\n");
+        }
+        block
+    };
+    let app = package("app", "0.1.0", "", &["p", "q"]);
+    let e = package("e", "1.0.0", "a", &[]);
+    let lock = lock_file(&[
+        app.clone(),
+        package("d", "1.0.0", "a", &["x"]),
+        package("d", "2.0.0", "a", &[]),
+        e.clone(),
+        package("p", "1.0.0", "a", &["d 1.0.0"]),
+        package("q", "1.0.0", "a", &["d 2.0.0", "e"]),
+        package("x", "1.0.0", "a", &[]),
+    ]);
+    let after = lock_file(&[
+        app,
+        package("d", "2.0.0", "a", &[]),
+        e,
+        package("p", "1.1.0", "b", &["e"]),
+        package("q", "1.0.0", "a", &["d", "e"]),
+    ]);
+    let names = |all: &[&str]| all.iter().map(|&one| one.to_string()).collect::<Vec<_>>();
+    let change = LockChange {
+        added: names(&["e 1.0.0"]),
+        dropped: names(&["d 1.0.0"]),
+        removed: names(&["d 1.0.0", "x 1.0.0"]),
+    };
+    let dep = locked(&lock, "p", "1.0.0");
+    let pin = "b".repeat(64);
+    let relock = |change: &LockChange| Cargo.relock(&dep, &lock, "1.1.0", Some(&pin), change);
+    assert_eq!(relock(&change), Ok(after));
+
+    let wrong: [fn(&mut LockChange); 5] = [
+        |c| drop(c.removed.pop()),
+        |c| c.removed.insert(1, "e 1.0.0".into()),
+        |c| c.added.push("gone 1.0.0".into()),
+        |c| c.added.insert(0, "app 0.1.0".into()),
+        |c| c.dropped.push("e 1.0.0".into()),
+    ];
+    for tamper in wrong {
+        let mut forged = change.clone();
+        tamper(&mut forged);
+        assert!(relock(&forged).is_err(), "{forged:?}");
+    }
 }
 
 /// What `relocks` says about `dep`, to `version`, with the answers of `fetch`.
@@ -414,7 +464,7 @@ fn relocks(
     lock: &str,
     version: &str,
     fetch: &FixtureFetch,
-) -> Result<(), (String, Option<String>)> {
+) -> Result<LockChange, (String, Option<String>)> {
     let env = Env::new();
     let net = Net {
         fetch,
@@ -447,7 +497,11 @@ fn relocks_accepts_the_golden_cases() {
         };
         let dep = found.iter().find(is_p).unwrap();
         let fetch = FixtureFetch::new(&fixtures("http/cargo"));
-        assert_eq!(relocks(dep, &lock, b, &fetch), Ok(()), "{case}");
+        assert_eq!(
+            relocks(dep, &lock, b, &fetch),
+            Ok(LockChange::default()),
+            "{case}"
+        );
         let sent: Vec<_> = fetch.requests().into_iter().map(|r| r.url).collect();
         let asked = asked
             .iter()
@@ -661,7 +715,7 @@ fn relocks_refuses() {
         // The name of a package from elsewhere is not sent.
         assert!(!w.foreign || fetch.requests().is_empty());
         if why.is_empty() {
-            assert_eq!(result, Ok(()));
+            assert_eq!(result, Ok(LockChange::default()));
         } else {
             let (error, source) = result.expect_err(why);
             let outage = ["index.crates.io", "timed out"].contains(&why);
@@ -1046,12 +1100,14 @@ fn apply_refuses_a_lock_edit_it_would_not_compute() {
     let lock = read(repo.path(), "Cargo.lock");
     let manifest = read(repo.path(), "Cargo.toml");
     type Case = (&'static str, fn(&mut plan::Edit));
-    let cases: [Case; 5] = [
-        ("does not match", |e| {
-            e.also[0].after = "version = \"9.9.9\"".into()
+    let cases: [Case; 6] = [
+        ("does not match", |e| e.lock = None),
+        ("the change is not the one", |e| {
+            e.lock.as_mut().unwrap().removed = vec!["memchr 2.8.4".into()]
         }),
-        // A dependent's line.
-        ("does not match", |e| drop(e.also.pop())),
+        ("is not a dependency of", |e| {
+            e.lock.as_mut().unwrap().dropped = vec!["memchr 2.8.4".into()]
+        }),
         ("is not newer", |e| e.version = "1.0.13".into()),
         ("is not newer", |e| {
             e.version = "1.0.14".into();
@@ -1084,14 +1140,14 @@ fn apply_refuses_a_lock_edit_it_would_not_compute() {
 fn a_second_update_sees_the_first() {
     let package = |name: &str, deps: &str| {
         format!(
-            "[[package]]\nname = \"{name}\"\nversion = \"1.0.0\"\nsource = \"{IO}\"\n\
-             checksum = \"{}\"\n{deps}\n",
+            "\n[[package]]\nname = \"{name}\"\nversion = \"1.0.0\"\nsource = \"{IO}\"\n\
+             checksum = \"{}\"\n{deps}",
             "a".repeat(64)
         )
     };
-    let lock = String::from("version = 4\n\n")
-        + "[[package]]\nname = \"app\"\nversion = \"0.1.0\"\n\
-           dependencies = [\n \"p\",\n \"q\",\n \"r\",\n]\n\n"
+    let lock = String::from("version = 4\n")
+        + "\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\n\
+           dependencies = [\n \"p\",\n \"q\",\n \"r\",\n]\n"
         + &package("p", "")
         + &package("q", "dependencies = [\n \"p\",\n]\n")
         + &package("r", "");
@@ -1232,18 +1288,26 @@ fn a_transitive_entry_paired_with_a_manifest_line_is_left_out() {
     };
     let other = "a".repeat(64);
     let quoted = read(&fixtures("relock/changed-requirement/before"), "Cargo.lock");
-    let lock = quoted.replace(" \"quote\",\n", " \"quote\",\n \"serde_json\",\n")
-        + &package(
-            "itoa",
-            "1.0.14",
-            "d75a2a4b1b190afb6f5425f10f6a8f959d2ea0b9c2b1d79553551850539e4674",
-            "",
-        )
-        + &package(
-            "serde_json",
-            "1.0.158",
-            &other,
-            "dependencies = [\n \"itoa\",\n]\n",
+    let itoa = package(
+        "itoa",
+        "1.0.14",
+        "d75a2a4b1b190afb6f5425f10f6a8f959d2ea0b9c2b1d79553551850539e4674",
+        "",
+    );
+    let serde_json = package(
+        "serde_json",
+        "1.0.158",
+        &other,
+        "dependencies = [\n \"itoa\",\n]\n",
+    );
+    // Where cargo's order puts them.
+    let before = |name: &str| format!("\n[[package]]\nname = \"{name}\"");
+    let lock = quoted
+        .replace(" \"quote\",\n", " \"quote\",\n \"serde_json\",\n")
+        .replace(&before("proc-macro2"), &(itoa + &before("proc-macro2")))
+        .replace(
+            &before("unicode-ident"),
+            &(serde_json + &before("unicode-ident")),
         );
     fs::write(repo.path().join("Cargo.toml"), manifest).unwrap();
     fs::write(repo.path().join("Cargo.lock"), &lock).unwrap();

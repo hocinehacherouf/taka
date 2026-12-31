@@ -1,6 +1,7 @@
 //! Rust crates used by Cargo.
 
 mod files;
+mod lock;
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -8,7 +9,7 @@ use std::time::Duration;
 
 use serde::Deserialize;
 
-use crate::ecosystem::{Change, Ecosystem, ExtractedFile, Net};
+use crate::ecosystem::{Ecosystem, ExtractedFile, LockChange, Net};
 use crate::fetch::{Method, Request, SourceError, check_status, transport_error};
 use crate::model::{
     DateOrigin, Dated, Declared, Dependency, EcosystemId, NO_RELEASE_DATE, PinSource, Reference,
@@ -468,11 +469,23 @@ impl Ecosystem for Cargo {
     fn relock(
         &self,
         dep: &Dependency,
-        lock: &str,
+        content: &str,
         version: &str,
         pin: Option<&str>,
-    ) -> Result<Vec<Change>, String> {
-        files::relock(dep, lock, version, pin).map_err(|why| with_command(dep, version, why))
+        change: &LockChange,
+    ) -> Result<String, String> {
+        let written = || {
+            let lock = lock::Lock::read(content)?;
+            let old = dep.reference.version.as_deref().unwrap_or_default();
+            let old = lock.entry(&dep.name, old)?;
+            let (new, computed) =
+                lock.updated(&old, version, pin, &change.added, &change.dropped)?;
+            if computed != *change {
+                return Err("the change is not the one this lock file gives".into());
+            }
+            Ok(new.text())
+        };
+        written().map_err(|why| with_command(dep, version, why))
     }
 
     fn relocks(
@@ -481,12 +494,13 @@ impl Ecosystem for Cargo {
         lock: &str,
         version: &str,
         net: &Net,
-    ) -> Result<(), (String, Option<String>)> {
+    ) -> Result<LockChange, (String, Option<String>)> {
         if let Some(why) = held_back_by(dep, version) {
             return Err((why, None));
         }
         let mut failed = None;
         unchanged(dep, lock, version, net, &mut failed)
+            .map(|()| LockChange::default())
             .map_err(|why| (with_command(dep, version, why), failed))
     }
 }

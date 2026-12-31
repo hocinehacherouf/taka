@@ -48,7 +48,9 @@ version, 62% to the next). The rest is skipped with the reason. When a requireme
 - A new version often needs a locked dependency to move with it (`serde` with `serde_derive`,
   `clap` with `clap_builder`): those are skipped.
 - A lock file that is already out of date with its manifests stays so.
-- `apply` uses no network and recomputes the lines only: trust a plan file as you would a pull
+- A lock file with a package from git or another registry, or with more than 2,000 packages, is
+  not written.
+- `apply` uses no network and recomputes the lock file only: trust a plan file as you would a pull
   request. It cannot know that the new version was yanked after the plan was made.
 
 ### Limits of the package managers

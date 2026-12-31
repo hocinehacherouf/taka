@@ -1,0 +1,294 @@
+//! `Cargo.lock` as a graph of packages, written back as cargo writes it.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fmt::Write;
+
+use super::files::{CRATES_IO, FOREIGN, dangling, named, parsed, without_commit};
+use crate::ecosystem::LockChange;
+
+/// Ordered as cargo orders packages.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct Id {
+    pub name: String,
+    pub version: semver::Version,
+    pub source: Option<String>,
+}
+
+impl Id {
+    /// `name version`, as a [`LockChange`] names a package.
+    fn label(&self) -> String {
+        format!("{} {}", self.name, self.version)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct Entry {
+    pub checksum: Option<String>,
+    pub dependencies: BTreeSet<Id>,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct Lock {
+    pub packages: BTreeMap<Id, Entry>,
+    /// All up to the `version` line, with it.
+    head: String,
+    ending: &'static str,
+}
+
+fn version_of(text: &str) -> Result<semver::Version, String> {
+    semver::Version::parse(text).map_err(|_| format!("`{text}` is not a version"))
+}
+
+/// Cargo locks one version of a crate per range: a major, or under 0 a minor or a patch.
+fn range(version: &semver::Version) -> (u64, u64, u64) {
+    match (version.major, version.minor) {
+        (0, 0) => (0, 0, version.patch),
+        (0, minor) => (0, minor, 0),
+        (major, _) => (major, 0, 0),
+    }
+}
+
+impl Lock {
+    /// Only a lock file that [`Lock::text`] gives back byte for byte: what an update writes then
+    /// differs by the update alone.
+    pub fn read(content: &str) -> Result<Lock, String> {
+        let file = parsed(content)?;
+        // shortcut: at most 2,000 packages. Raise it if a real project locks more.
+        if file.package.len() > 2000 {
+            return Err("taka does not write a lock file of more than 2,000 packages".into());
+        }
+        if let Some(text) = dangling(&file.package) {
+            return Err(format!("`{text}` names no package, or more than one"));
+        }
+        let elsewhere = |source: &str| !CRATES_IO.contains(&source);
+        let mut sources = file.package.iter().filter_map(|p| p.source.as_deref());
+        if sources.any(elsewhere) {
+            return Err(format!("the lock file has a package {FOREIGN}"));
+        }
+
+        let ids = file.package.iter().map(|p| {
+            Ok(Id {
+                name: p.name.get_ref().clone(),
+                version: version_of(p.version.get_ref())?,
+                source: p.source.clone(),
+            })
+        });
+        let ids: Vec<Id> = ids.collect::<Result<_, String>>()?;
+        // What each spelling of a `dependencies` list stands for. Those without a source last:
+        // a path is written without one, even beside a crate of its name and version.
+        let mut spelled = HashMap::new();
+        let mut all: Vec<_> = file.package.iter().zip(&ids).collect();
+        all.sort_by_key(|(_, id)| id.source.is_none());
+        for (package, id) in all {
+            let name = package.name.get_ref().as_str();
+            let version = Some(package.version.get_ref().as_str());
+            let source = package.source.as_deref().map(without_commit);
+            spelled.insert((name, None, None), id);
+            spelled.insert((name, version, None), id);
+            if source.is_some() {
+                spelled.insert((name, version, source), id);
+            }
+        }
+        let packages = file.package.iter().zip(&ids).map(|(package, id)| {
+            let dependencies = package.dependencies.iter();
+            // `dangling` found each of them.
+            let dependencies = dependencies
+                .filter_map(|text| spelled.get(&named(text.get_ref())).map(|&id| id.clone()))
+                .collect();
+            let checksum = package.checksum.as_ref().map(|c| c.get_ref().clone());
+            let entry = Entry {
+                checksum,
+                dependencies,
+            };
+            (id.clone(), entry)
+        });
+
+        let not_cargo = || "taka would not write this lock file as cargo did".to_string();
+        let start = if content.starts_with("version = ") {
+            0
+        } else {
+            content.find("\nversion = ").ok_or_else(not_cargo)? + 1
+        };
+        let end = content[start..].find('\n').ok_or_else(not_cargo)? + start + 1;
+        let lock = Lock {
+            packages: packages.collect(),
+            head: content[..end].into(),
+            ending: if content.contains("\r\n") {
+                "\r\n"
+            } else {
+                "\n"
+            },
+        };
+        if lock.text() != content {
+            return Err(not_cargo());
+        }
+        Ok(lock)
+    }
+
+    pub fn text(&self) -> String {
+        let mut names: HashMap<&str, usize> = HashMap::new();
+        let mut versions: HashMap<(&str, &semver::Version), usize> = HashMap::new();
+        for id in self.packages.keys() {
+            *names.entry(&id.name).or_default() += 1;
+            *versions.entry((&id.name, &id.version)).or_default() += 1;
+        }
+        let mut body = String::new();
+        // Writing to a `String` cannot fail.
+        for (id, entry) in &self.packages {
+            let (name, version) = (&id.name, &id.version);
+            let _ = write!(
+                body,
+                "\n[[package]]\nname = \"{name}\"\nversion = \"{version}\"\n"
+            );
+            if let Some(source) = &id.source {
+                let _ = writeln!(body, "source = \"{source}\"");
+            }
+            if let Some(checksum) = &entry.checksum {
+                let _ = writeln!(body, "checksum = \"{checksum}\"");
+            }
+            if entry.dependencies.is_empty() {
+                continue;
+            }
+            body.push_str("dependencies = [\n");
+            // As short as is unambiguous. The order is that of name, then version as text.
+            let spelled = entry.dependencies.iter().map(|id| {
+                let name = id.name.as_str();
+                if names.get(name) == Some(&1) {
+                    return (name, None, None);
+                }
+                let one = versions.get(&(name, &id.version)) == Some(&1);
+                let source = id.source.as_deref().filter(|_| !one);
+                (name, Some(id.version.to_string()), source)
+            });
+            let list: BTreeSet<_> = spelled.collect();
+            for (name, version, source) in list {
+                let _ = write!(body, " \"{name}");
+                if let Some(version) = version {
+                    let _ = write!(body, " {version}");
+                }
+                if let Some(source) = source {
+                    let _ = write!(body, " ({source})");
+                }
+                body.push_str("\",\n");
+            }
+            body.push_str("]\n");
+        }
+        self.head.clone() + &body.replace('\n', self.ending)
+    }
+
+    /// The one entry of that name and version, from crates.io.
+    pub fn entry(&self, name: &str, version: &str) -> Result<Id, String> {
+        let is_it = |id: &&Id| id.name == name && id.version.to_string() == version;
+        let mut found = self.packages.keys().filter(is_it);
+        match (found.next(), found.next()) {
+            (Some(id), None) if id.source.as_deref() == Some(CRATES_IO[0]) => Ok(id.clone()),
+            (Some(_), None) => Err(FOREIGN.into()),
+            _ => Err(format!("`{name} {version}` is not locked exactly once")),
+        }
+    }
+
+    /// What the packages without a source, the project's own, need.
+    fn reached(&self) -> BTreeSet<&Id> {
+        let own = self.packages.keys().filter(|id| id.source.is_none());
+        let mut found: BTreeSet<&Id> = own.collect();
+        let mut next: Vec<&Id> = found.iter().copied().collect();
+        while let Some(id) = next.pop() {
+            for dependency in self.packages.get(id).iter().flat_map(|e| &e.dependencies) {
+                if found.insert(dependency) {
+                    next.push(dependency);
+                }
+            }
+        }
+        found
+    }
+
+    /// The lock with `old` at `version`, and all that this changes.
+    pub fn updated(
+        &self,
+        old: &Id,
+        version: &str,
+        pin: Option<&str>,
+        added: &[String],
+        dropped: &[String],
+    ) -> Result<(Lock, LockChange), String> {
+        if old.source.as_deref() != Some(CRATES_IO[0]) {
+            return Err(FOREIGN.into());
+        }
+        let name = old.name.as_str();
+        let entry = self.packages.get(old).ok_or("the entry is not locked")?;
+        if entry.checksum.is_none() {
+            return Err("the entry has no checksum".into());
+        }
+        let new = version_of(version)?;
+        if !new.cmp_precedence(&old.version).is_gt() {
+            return Err(format!("{version} is not newer than {}", old.version));
+        }
+        let hex = |b: u8| matches!(b, b'0'..=b'9' | b'a'..=b'f');
+        let pin = pin
+            .filter(|pin| pin.len() == 64 && pin.bytes().all(hex))
+            .ok_or("the new checksum is not 64 lowercase hexadecimal characters")?;
+        let mut others = self
+            .packages
+            .keys()
+            .filter(|&id| id != old && id.name == name);
+        if let Some(other) = others.find(|other| range(&other.version) == range(&new)) {
+            return Err(format!(
+                "`{name} {}` is also locked, in the range of {new}",
+                other.version
+            ));
+        }
+
+        let mut dependencies = entry.dependencies.clone();
+        for text in dropped {
+            let found = dependencies.iter().find(|id| id.label() == *text).cloned();
+            let not_one = || format!("`{text}` is not a dependency of {name} {}", old.version);
+            dependencies.remove(&found.ok_or_else(not_one)?);
+        }
+        for text in added {
+            let (of, at) = text.split_once(' ').unwrap_or((text, ""));
+            let id = self.entry(of, at)?;
+            if id == *old || entry.dependencies.contains(&id) {
+                return Err(format!("`{text}` cannot be added to {name} {version}"));
+            }
+            dependencies.insert(id);
+        }
+        let labels = |of: &BTreeSet<Id>, but: &BTreeSet<Id>| {
+            let mut labels: Vec<String> = of.difference(but).map(Id::label).collect();
+            labels.sort();
+            labels
+        };
+        let mut change = LockChange {
+            added: labels(&dependencies, &entry.dependencies),
+            dropped: labels(&entry.dependencies, &dependencies),
+            removed: Vec::new(),
+        };
+
+        let new = Id {
+            version: new,
+            ..old.clone()
+        };
+        let mut lock = self.clone();
+        lock.packages.remove(old);
+        let checksum = Some(pin.into());
+        let entry = Entry {
+            checksum,
+            dependencies,
+        };
+        lock.packages.insert(new.clone(), entry);
+        for entry in lock.packages.values_mut() {
+            if entry.dependencies.remove(old) {
+                entry.dependencies.insert(new.clone());
+            }
+        }
+        let reached = lock.reached();
+        let gone = self.reached().into_iter();
+        let gone: BTreeSet<Id> = gone
+            .filter(|&id| id != old && !reached.contains(id))
+            .cloned()
+            .collect();
+        lock.packages.retain(|id, _| !gone.contains(id));
+        change.removed = gone.iter().map(Id::label).collect();
+        change.removed.sort();
+        Ok((lock, change))
+    }
+}

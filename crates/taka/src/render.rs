@@ -124,14 +124,19 @@ fn edit_line(out: &mut String, edit: &Edit) {
     let pinned = if edit.pin.is_some() { " (pinned)" } else { "" };
     let accepted = if edit.accepted { " (accepted)" } else { "" };
     let change = format!("{} {} -> {}", edit.name, edit.from, edit.version);
-    let others = match edit.also.len() {
-        0 => String::new(),
-        n => format!(" (+{})", many(n, "line")),
+    line(out, &format!("  {at:<28}  {change}{pinned}{accepted}"));
+    let Some(lock) = &edit.lock else {
+        return;
     };
-    line(
-        out,
-        &format!("  {at:<28}  {change}{pinned}{accepted}{others}"),
-    );
+    for (what, packages) in [
+        ("now depends on", &lock.added),
+        ("no longer depends on", &lock.dropped),
+        ("removed from the lock file", &lock.removed),
+    ] {
+        if !packages.is_empty() {
+            line(out, &format!("      {what}: {}", packages.join(", ")));
+        }
+    }
 }
 
 /// The report of `apply`, done or refused.
@@ -336,7 +341,7 @@ mod tests {
     use std::path::Path;
 
     use taka_core::actions::GithubActions;
-    use taka_core::ecosystem::Ecosystem;
+    use taka_core::ecosystem::{Ecosystem, LockChange};
     use taka_core::model::{Facts, Location};
     use taka_core::report::{ReportError, SCHEMA_VERSION, Summary};
 
@@ -413,6 +418,42 @@ mod tests {
         };
         let shown = terminal(&report);
         let want = "  a\u{fffd}[2J\u{fffd}: b\u{fffd}\u{fffd}c\u{fffd}\n";
+        assert!(shown.ends_with(want), "{shown:?}");
+
+        // A lock edit says what else it changes, also from text taka did not write.
+        let names = |all: &[&str]| all.iter().map(|&one| one.to_string()).collect::<Vec<_>>();
+        let edit = Edit {
+            ecosystem: GithubActions.id(),
+            name: "p".into(),
+            path: "Cargo.lock".into(),
+            line: 1,
+            raw: "1.0.0".into(),
+            from: "1.0.0".into(),
+            version: "1.1.0".into(),
+            pin: None,
+            before: String::new(),
+            after: String::new(),
+            lock: Some(LockChange {
+                added: names(&["a 1.0.0", "b 2.0.0"]),
+                dropped: names(&["c\u{1b} 1.0.0"]),
+                removed: names(&["d 1.0.0"]),
+            }),
+            verdict: Action::Allow,
+            accepted: false,
+        };
+        let plan = Plan {
+            expires_at: jiff::Timestamp::UNIX_EPOCH,
+            files: Vec::new(),
+            edits: vec![edit],
+            skipped: Vec::new(),
+        };
+        let shown = terminal(&Report {
+            plan: Some(plan),
+            ..report
+        });
+        let want = "\n      now depends on: a 1.0.0, b 2.0.0\n      \
+                    no longer depends on: c\u{fffd} 1.0.0\n      \
+                    removed from the lock file: d 1.0.0\n";
         assert!(shown.ends_with(want), "{shown:?}");
     }
 }

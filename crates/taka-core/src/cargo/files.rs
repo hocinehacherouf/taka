@@ -270,13 +270,13 @@ fn may_override(content: &str) -> bool {
     config.is_ok_and(|c| c.contains_key("paths") || c.contains_key("include"))
 }
 
-/// Whether a configuration takes crates.io elsewhere, overrides paths, or includes a file, which taka does not
-/// read and which could.
+/// Whether a configuration takes crates.io elsewhere, overrides paths, or includes a file,
+/// which taka does not read and which could.
 pub(super) fn replaces_crates_io(content: &str) -> Result<bool, String> {
     let config: toml::Table = toml_document(content)?;
     let source = config.get("source").and_then(|s| s.get("crates-io"));
     let replaced = source.is_some_and(|s| s.get("replace-with").is_some());
-    Ok(replaced || config.contains_key("include") || config.contains_key("paths"))
+    Ok(replaced || may_override(content))
 }
 
 fn package_name(content: &str) -> Option<String> {

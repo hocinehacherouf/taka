@@ -20,8 +20,8 @@ const LOCK: &str = "uv.lock";
 const MANIFEST: &str = "pyproject.toml";
 /// Read to know where packages come from, by `pair`.
 const SETTINGS: [&str; 3] = ["uv.toml", "pip.conf", "pip.ini"];
-/// `SETTINGS`, and what else holds for requirements installed at the root.
 const REQUIREMENTS: &str = "requirements.txt";
+/// `SETTINGS`, and what else holds for requirements installed at the root.
 const ROOT_SETTINGS: [&str; 5] = ["uv.toml", "pip.conf", "pip.ini", MANIFEST, REQUIREMENTS];
 
 pub struct Pypi;

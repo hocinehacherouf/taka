@@ -58,9 +58,11 @@ pub(super) fn read(path: &Path, content: &str) -> Result<Lock, String> {
     let (lines, dir) = (Lines::new(content), directory(path));
     let lockfile = file_name(path);
     let mut lock = Lock::default();
-    // By key: the place of a package in `lock.dependencies`, and the links to own code.
+    // By key: the place of a package in `lock.dependencies`, what is the project's own code, and
+    // which of that is a local archive.
     let mut index = HashMap::new();
-    let mut own_links = HashSet::new();
+    let mut own = HashSet::new();
+    let mut archives = HashSet::new();
     let mut importers = Vec::new();
     for (&key, package) in &file.packages {
         let Some((parent, installed_as)) = installed(key) else {
@@ -75,7 +77,7 @@ pub(super) fn read(path: &Path, content: &str) -> Result<Lock, String> {
         let mut unsaid = false;
         let public = if package.link {
             if resolved.is_some_and(|target| inside(dir, target)) {
-                own_links.insert(key);
+                own.insert(key);
                 continue;
             }
             false
@@ -83,18 +85,31 @@ pub(super) fn read(path: &Path, content: &str) -> Result<Lock, String> {
             match resolved {
                 Some(url) if is_public(url) => true,
                 Some(url) => match url.strip_prefix("file:") {
-                    Some(tarball) if inside(dir, tarball) => continue,
+                    Some(tarball) if inside(dir, tarball) => {
+                        own.insert(key);
+                        archives.insert(key);
+                        continue;
+                    }
                     _ => false,
                 },
-                // npm often leaves `resolved` out: the `.npmrc` then says, as for pnpm. A
-                // bundled package is also no more public than its parent.
+                // npm often leaves `resolved` out: the `.npmrc` then says, as for pnpm.
                 None => {
                     unsaid = true;
-                    let parent = index.get(parent).map(|&at: &usize| &lock.dependencies[at]);
-                    !(package.in_bundle && parent.is_some_and(|p| p.foreign.is_some()))
+                    true
                 }
             }
         };
+        // A bundled package is no more public than what bundles it.
+        let public = public && !(package.in_bundle && archives.contains(parent));
+        if package.in_bundle {
+            // A local archive's own bundle is as local.
+            if archives.contains(parent) {
+                archives.insert(key);
+            }
+            if let Some(&parent) = index.get(parent) {
+                lock.bundled.push((lock.dependencies.len(), parent));
+            }
+        }
         let mut dep = dependency(
             name,
             package.version.clone(),
@@ -123,12 +138,13 @@ pub(super) fn read(path: &Path, content: &str) -> Result<Lock, String> {
             loop {
                 let slash = if from.is_empty() { "" } else { "/" };
                 let key = format!("{from}{slash}{MODULES}{name}");
-                if own_links.contains(key.as_str()) {
+                if own.contains(key.as_str()) {
+                    lock.direct.push((importer.into(), name.clone(), None));
                     break;
                 }
                 if let Some(&at) = index.get(key.as_str()) {
                     lock.dependencies[at].transitive = false;
-                    lock.direct.push((importer.into(), name.clone(), at));
+                    lock.direct.push((importer.into(), name.clone(), Some(at)));
                     break;
                 }
                 if from.is_empty() {

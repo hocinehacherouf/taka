@@ -1,7 +1,7 @@
 //! `package.json`.
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use serde::Deserialize;
@@ -67,11 +67,26 @@ pub(super) fn declared(content: &str) -> Result<Vec<Declared>, String> {
         .collect())
 }
 
-/// What a manifest without a lock file depends on.
-pub(super) fn read(path: &Path, content: &str) -> Result<Vec<Dependency>, String> {
+/// What a manifest depends on beyond the names a lock file accounts for.
+pub(super) fn read(
+    path: &Path,
+    content: &str,
+    accounted: &BTreeSet<String>,
+) -> Result<Vec<Dependency>, String> {
     let dir = directory(path);
     let declared = declared(content)?.into_iter();
+    let declared = declared.filter(|d| !accounted.contains(&d.name));
     Ok(declared.filter_map(|d| judge(path, dir, &d)).collect())
+}
+
+/// For a manifest whose lock file could not be read: the versions in use are there, so nothing
+/// is looked up.
+pub(super) fn unread(dependencies: &mut [Dependency]) {
+    for dep in dependencies {
+        dep.reference.version = None;
+        dep.reference.unresolved = true;
+        dep.unresolved_reason = Some("lockfile not read".into());
+    }
 }
 
 enum Spec {

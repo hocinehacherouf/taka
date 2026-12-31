@@ -1,18 +1,47 @@
-//! `pnpm-lock.yaml`, versions 6 and 9.
+//! `pnpm-lock.yaml`, versions 6, 9 and 13.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
 use serde::Deserialize;
+use serde_json::Value;
 use serde_saphyr::Spanned;
 
 use super::{Lock, NOT_NPM, PNPM_LOCK, dependency, directory, inside, is_public};
 use crate::model::Dependency;
 use crate::parse::yaml_documents;
 
-#[derive(Deserialize)]
-struct Declared {
-    version: Spanned<String>,
+/// `{specifier, version}`; from version 13, the specifier alone when the version follows.
+type Declared = Spanned<Value>;
+
+/// By catalog, then by name: `{specifier, version}`.
+type Catalogs = BTreeMap<String, BTreeMap<String, Value>>;
+
+/// The version a dependency is at, peers left out. `None` for a workspace member.
+fn resolved(name: &str, declared: &Value, catalogs: &Catalogs) -> Option<String> {
+    if let Some(version) = declared["version"].as_str() {
+        return Some(without_peers(version).into());
+    }
+    let specifier = declared.as_str().or(declared["specifier"].as_str())?;
+    if specifier.starts_with("workspace:") {
+        return None;
+    }
+    if let Some(catalog) = specifier.strip_prefix("catalog:") {
+        let catalog = if catalog.is_empty() {
+            "default"
+        } else {
+            catalog
+        };
+        let entry = catalogs.get(catalog)?.get(name)?;
+        let version = entry["version"].as_str()?;
+        let alias = entry["specifier"].as_str()?.strip_prefix("npm:");
+        let alias = alias.and_then(|alias| split(alias).map(|(name, _)| name));
+        return Some(match alias {
+            Some(alias) => format!("{alias}@{version}"),
+            None => version.into(),
+        });
+    }
+    Some(specifier.strip_prefix("npm:").unwrap_or(specifier).into())
 }
 
 #[derive(Deserialize, Default)]
@@ -29,8 +58,10 @@ struct Importer {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Document {
-    #[serde(default)]
+    #[serde(default, alias = "projects")]
     importers: BTreeMap<String, Importer>,
+    #[serde(default)]
+    catalogs: Catalogs,
     // A single project of version 6 lists its own here.
     #[serde(default)]
     dependencies: BTreeMap<String, Declared>,
@@ -46,6 +77,8 @@ struct Document {
 struct Package {
     #[serde(default)]
     resolution: Resolution,
+    // Beside the resolution from version 13.
+    integrity: Option<String>,
     name: Option<String>,
     version: Option<String>,
 }
@@ -85,7 +118,7 @@ pub(super) fn read(path: &Path, content: &str) -> Result<Lock, String> {
         let version = header.lockfile_version;
         match version.split('.').next() {
             Some("6") => old = true,
-            Some("9") => {}
+            Some("9" | "13") => {}
             _ => return Err(format!("lockfileVersion {version} is not read")),
         }
     }
@@ -94,6 +127,9 @@ pub(super) fn read(path: &Path, content: &str) -> Result<Lock, String> {
     // By key without peers: one dependency however many peers it was installed with.
     let mut index: HashMap<String, usize> = HashMap::new();
     let mut importers: BTreeMap<String, Vec<Importer>> = BTreeMap::new();
+    // Keys of the entries that are the project's own code.
+    let mut own = HashSet::new();
+    let mut catalogs = Catalogs::new();
     // pnpm may write a document for its own tools before the project's.
     for document in yaml_documents::<Document>(content)? {
         let mut packages: Vec<_> = document.packages.into_iter().collect();
@@ -104,11 +140,17 @@ pub(super) fn read(path: &Path, content: &str) -> Result<Lock, String> {
             if index.contains_key(key) {
                 continue;
             }
-            if let Some(dep) = locked(path, dir, old, key, line, package) {
-                index.insert(key.into(), lock.dependencies.len());
-                lock.dependencies.push(dep);
+            match locked(path, dir, old, key, line, package) {
+                Some(dep) => {
+                    index.insert(key.into(), lock.dependencies.len());
+                    lock.dependencies.push(dep);
+                }
+                None => {
+                    own.insert(key.to_owned());
+                }
             }
         }
+        catalogs.extend(document.catalogs);
         let root = Importer {
             dependencies: document.dependencies,
             dev_dependencies: document.dev_dependencies,
@@ -131,24 +173,29 @@ pub(super) fn read(path: &Path, content: &str) -> Result<Lock, String> {
         });
         let base = dir.join(&importer);
         for (name, declared) in declared {
-            let version = without_peers(&declared.version.value);
+            let Some(version) = resolved(name, &declared.value, &catalogs) else {
+                lock.direct.push((importer.clone(), name.clone(), None));
+                continue;
+            };
             // An alias names the key; anything else is the version under the declared name.
             let keys = [
-                version.into(),
+                version.clone(),
                 format!("{name}@{version}"),
                 format!("/{name}@{version}"),
             ];
             let mut at = keys.iter().find_map(|key| index.get(key)).copied();
             let link = version.strip_prefix("link:");
-            if at.is_none() && link.is_some_and(|target| !inside(&base, target)) {
-                let line = u32::try_from(declared.version.defined.line()).unwrap_or(u32::MAX);
+            let outside = link.is_some_and(|target| !inside(&base, target));
+            if at.is_none() && outside {
+                let line = u32::try_from(declared.defined.line()).unwrap_or(u32::MAX);
                 let mut dep = dependency(name, None, None, path, line, PNPM_LOCK.into());
                 dep.foreign = Some(NOT_NPM.into());
                 at = Some(lock.dependencies.len());
                 index.insert(format!("{name}@{version}"), lock.dependencies.len());
                 lock.dependencies.push(dep);
             }
-            if let Some(at) = at {
+            // What has no entry and is not the project's own is not accounted for.
+            if at.is_some() || link.is_some() || keys.iter().any(|key| own.contains(key)) {
                 lock.direct.push((importer.clone(), name.clone(), at));
             }
         }
@@ -160,7 +207,7 @@ pub(super) fn read(path: &Path, content: &str) -> Result<Lock, String> {
     for dep in &mut lock.dependencies {
         dep.transitive = true;
     }
-    for &(_, _, at) in &lock.direct {
+    for at in lock.direct.iter().filter_map(|&(_, _, at)| at) {
         lock.dependencies[at].transitive = false;
     }
     Ok(lock)
@@ -209,7 +256,8 @@ fn locked(
             (listed, PNPM_LOCK.into())
         }
     };
-    let mut dep = dependency(name, version, resolution.integrity, path, line, raw);
+    let pin = resolution.integrity.or(package.integrity);
+    let mut dep = dependency(name, version, pin, path, line, raw);
     dep.foreign = (!public).then(|| NOT_NPM.into());
     Some(dep)
 }

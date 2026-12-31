@@ -7,7 +7,7 @@ use taka_core::config;
 use taka_core::discovery::{Discovered, discover};
 use taka_core::ecosystem::{Ecosystem, Env, Net};
 use taka_core::engine::{self, Mode};
-use taka_core::fetch::FixtureFetch;
+use taka_core::fetch::{Fetch, FetchError, FixtureFetch, Request, Response};
 use taka_core::model::{Dependency, Fact, fact};
 use taka_core::npm::Npm;
 use taka_core::plan;
@@ -142,7 +142,7 @@ packages:
     assert_eq!(
         lines(&[("pnpm-lock.yaml", v9)]),
         [
-            "pnpm-lock.yaml:13 out - foreign",
+            "pnpm-lock.yaml:12 out - foreign",
             "pnpm-lock.yaml:20 @s/peer 1.0.0",
             "pnpm-lock.yaml:22 real 1.0.0",
             "pnpm-lock.yaml:26 away - transitive foreign",
@@ -177,12 +177,70 @@ packages:
     );
 }
 
+/// pnpm 13 names `projects`, writes a dependency whose version follows as its specifier alone,
+/// and puts the checksum beside the resolution.
+#[test]
+fn pnpm_13_projects() {
+    let lock = r#"---
+lockfileVersion: '9.0'
+importers:
+  .: {}
+---
+{
+  "lockfileVersion": "13.0",
+  "catalogs": {"default": {"cat": {"specifier": "^1", "version": "1.0.0"}}},
+  "projects": {
+    ".": {
+      "dependencies": {
+        "exact": "1.0.0",
+        "alias": "npm:real@1.0.0",
+        "cat": "catalog:",
+        "member": "workspace:*",
+        "out": "link:../out",
+        "range": {"specifier": "^1", "version": "1.0.0"},
+      },
+    },
+  },
+  "packages": {
+    "cat@1.0.0": {"integrity": "sha512-c"},
+    "exact@1.0.0": {"integrity": "sha512-a"},
+    "range@1.0.0": {"integrity": "sha512-d"},
+    "real@1.0.0": {"integrity": "sha512-b"},
+    "tar@1.0.0": {"integrity": "sha512-e", "resolution": {"tarball": "https://npm.acme.example/tar.tgz"}},
+  },
+}
+"#;
+    let found = read(&[("pnpm-lock.yaml", lock)]);
+    assert!(found.errors.is_empty(), "{:?}", found.errors);
+    assert!(found.dependencies[1].reference.pin.is_some());
+    assert_eq!(
+        found.dependencies.iter().map(line).collect::<Vec<_>>(),
+        [
+            "pnpm-lock.yaml:16 out - foreign",
+            "pnpm-lock.yaml:22 cat 1.0.0",
+            "pnpm-lock.yaml:23 exact 1.0.0",
+            "pnpm-lock.yaml:24 range 1.0.0",
+            "pnpm-lock.yaml:25 real 1.0.0",
+            "pnpm-lock.yaml:26 tar 1.0.0 transitive foreign",
+        ]
+    );
+}
+
 #[test]
 fn unread_lockfile_versions_are_errors() {
+    let manifest = r#"{"dependencies": {"a": "1.0.0"}}"#;
     let found = read(&[
         ("package-lock.json", r#"{"lockfileVersion": 1}"#),
         ("pnpm-lock.yaml", "lockfileVersion: 5.4\n"),
+        ("package.json", manifest),
+        ("packages/member/package.json", manifest),
     ]);
+    // Nothing is looked up for what those lock files cover.
+    assert_eq!(found.dependencies.len(), 2);
+    for dep in &found.dependencies {
+        assert!(dep.reference.unresolved && dep.reference.version.is_none());
+        assert_eq!(dep.unresolved_reason.as_deref(), Some("lockfile not read"));
+    }
     let errors: Vec<&str> = found.errors.iter().map(|e| e.message.as_str()).collect();
     assert_eq!(
         errors,
@@ -191,6 +249,177 @@ fn unread_lockfile_versions_are_errors() {
             "lockfileVersion 5.4 is not read"
         ]
     );
+}
+
+/// What a lock file does not account for is judged as without one; the project's own code, which
+/// it links, is accounted for and never asked by name.
+#[test]
+fn declarations_a_lockfile_lacks_are_judged() {
+    let lock = r#"{"lockfileVersion": 3, "packages": {
+  "": {"dependencies": {"member": "*"}},
+  "node_modules/member": {"resolved": "packages/member", "link": true},
+  "packages/member": {"version": "1.0.0"}
+}}"#;
+    let manifest = r#"{"dependencies": {
+  "member": "*",
+  "left-pad": "1.3.0",
+  "@acme/added": "1.0.0"
+}}"#;
+    let pnpm = r#"lockfileVersion: '9.0'
+importers:
+  .:
+    dependencies:
+      member:
+        specifier: workspace:*
+        version: link:packages/member
+      gone:
+        specifier: ^1
+        version: 1.0.0
+      inside:
+        specifier: file:vendor
+        version: file:vendor
+packages:
+  inside@file:vendor:
+    resolution: {directory: vendor, type: directory}
+"#;
+    let second = r#"{"dependencies": {
+  "member": "workspace:*",
+  "gone": "^1",
+  "inside": "*"
+}}"#;
+    assert_eq!(
+        lines(&[
+            ("package-lock.json", lock),
+            ("package.json", manifest),
+            (".npmrc", "@acme:registry=https://npm.acme.example/\n"),
+            ("p/pnpm-lock.yaml", pnpm),
+            ("p/package.json", second),
+        ]),
+        [
+            "p/package.json:3 gone - unresolved",
+            "package.json:3 left-pad 1.3.0",
+            "package.json:4 @acme/added 1.0.0 foreign",
+        ]
+    );
+}
+
+/// A bundled package is no more public than what bundles it.
+#[test]
+fn bundled_packages_follow_their_parent() {
+    let lock = r#"{"lockfileVersion": 3, "packages": {
+  "node_modules/tar": {"version": "1.0.0", "resolved": "file:vendor/tar.tgz"},
+  "node_modules/tar/node_modules/a": {"version": "1.0.0", "inBundle": true},
+  "node_modules/@acme/b": {"version": "1.0.0"},
+  "node_modules/@acme/b/node_modules/c": {"version": "1.0.0", "inBundle": true},
+  "node_modules/@acme/b/node_modules/c/node_modules/d": {"version": "1.0.0", "inBundle": true, "resolved": "https://registry.npmjs.org/d/-/d-1.0.0.tgz"}
+}}"#;
+    let npmrc = "\u{feff}@acme:registry=https://npm.acme.example/\n";
+    assert_eq!(
+        lines(&[("package-lock.json", lock), (".npmrc", npmrc)]),
+        [
+            "package-lock.json:3 a 1.0.0 transitive foreign",
+            "package-lock.json:4 @acme/b 1.0.0 transitive foreign",
+            "package-lock.json:5 c 1.0.0 transitive foreign",
+            "package-lock.json:6 d 1.0.0 transitive foreign",
+        ]
+    );
+}
+
+#[test]
+fn pnpm_workspace_registries() {
+    let manifest = r#"{"dependencies": {"a": "1.0.0", "@s/b": "1.0.0"}}"#;
+    let read = |workspace: &str| {
+        lines(&[
+            ("pnpm-workspace.yaml", workspace),
+            ("package.json", manifest),
+        ])
+    };
+    let scoped = [
+        "package.json:1 @s/b 1.0.0 foreign",
+        "package.json:1 a 1.0.0",
+    ];
+    let default = [
+        "package.json:1 @s/b 1.0.0",
+        "package.json:1 a 1.0.0 foreign",
+    ];
+    assert_eq!(
+        read("registries:\n  '@s': https://npm.acme.example/\n"),
+        scoped
+    );
+    assert_eq!(
+        read("registries:\n  https://npm.acme.example/:\n    scopes: ['@s']\n"),
+        scoped
+    );
+    assert_eq!(
+        read(
+            "registry: https://npm.acme.example/\nregistries:\n  '@s': https://registry.npmjs.org/\n"
+        ),
+        default
+    );
+    assert_eq!(
+        read(
+            "registries:\n  default: https://npm.acme.example/\n  '@s': https://registry.npmjs.org/\n"
+        ),
+        default
+    );
+    assert_eq!(
+        read("packages: ['a']\n# only\n"),
+        ["package.json:1 @s/b 1.0.0", "package.json:1 a 1.0.0"]
+    );
+}
+
+#[test]
+fn another_default_registry_sends_no_pnpm_name() {
+    let root = tempfile::tempdir().unwrap();
+    let repo = fixtures("repos/pnpm-locked");
+    for name in ["package.json", "pnpm-lock.yaml"] {
+        fs::copy(repo.join(name), root.path().join(name)).unwrap();
+    }
+    let npmrc = "registry=https://npm.acme.example/\n";
+    fs::write(root.path().join(".npmrc"), npmrc).unwrap();
+    let fetch = FixtureFetch::new(&fixtures("http/npm"));
+    let config = config::load(root.path(), None).unwrap();
+    let env = Env::new();
+    let net = Net {
+        fetch: &fetch,
+        github_api_url: &config.github_api_url,
+        now: "2026-12-31T00:00:00Z".parse().unwrap(),
+        env: &env,
+    };
+    let report = engine::run(root.path(), &config, &[&Npm], &net, Mode::Plan);
+    assert_eq!(report.dependencies.len(), 4);
+    for dep in &report.dependencies {
+        assert_eq!(dep.finding.rule, "source-not-assessed");
+    }
+    assert!(fetch.requests().is_empty());
+}
+
+/// One full document, larger than what other sources may answer.
+struct Large;
+
+impl Fetch for Large {
+    fn send(&self, _: &Request) -> Result<Response, FetchError> {
+        let readme = "a".repeat(33 * 1024 * 1024);
+        let body = format!(r#"{{"versions": {{"1.0.0": {{}}}}, "readme": "{readme}"}}"#);
+        Ok(Response {
+            status: 200,
+            headers: Vec::new(),
+            body: body.into_bytes(),
+        })
+    }
+}
+
+#[test]
+fn a_very_large_package_document_is_read() {
+    let env = Env::new();
+    let net = Net {
+        fetch: &Large,
+        github_api_url: "https://api.github.com",
+        now: "2026-12-31T00:00:00Z".parse().unwrap(),
+        env: &env,
+    };
+    let dep = Npm.parse_arg("vite@1.0.0").unwrap();
+    assert_eq!(Npm.versions(&dep, &net).unwrap().len(), 1);
 }
 
 /// Without a lockfile, and with the registry the project's `.npmrc` names.
@@ -235,7 +464,7 @@ fn manifest_specs_and_npmrc() {
         lines(&[("package-lock.json", lock), (".npmrc", npmrc)]),
         [
             "package-lock.json:2 @acme/unsaid 1.0.0 transitive foreign",
-            "package-lock.json:3 in 1.0.0 transitive",
+            "package-lock.json:3 in 1.0.0 transitive foreign",
             "package-lock.json:4 @acme/said 1.0.0 transitive",
         ]
     );

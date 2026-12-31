@@ -5,8 +5,11 @@ mod manifest;
 mod pnpm;
 mod registry;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
+
+use serde::Deserialize;
+use serde_json::Value;
 
 use crate::ecosystem::{Ecosystem, ExtractedFile, Net};
 use crate::fetch::{SourceError, host_of};
@@ -14,12 +17,13 @@ use crate::model::{
     DateOrigin, Dated, Dependency, EcosystemId, Location, NO_RELEASE_DATE, PinSource, Reference,
     Release, Signal,
 };
-use crate::parse::{MAX_BYTES, MAX_LOCKFILE_BYTES};
+use crate::parse::{MAX_BYTES, MAX_LOCKFILE_BYTES, yaml_documents};
 use crate::version::VersionOrder;
 
 const MANIFEST: &str = "package.json";
 const NPMRC: &str = ".npmrc";
 const PNPM_LOCK: &str = "pnpm-lock.yaml";
+const WORKSPACE: &str = "pnpm-workspace.yaml";
 const LOCKFILES: [&str; 3] = ["package-lock.json", "npm-shrinkwrap.json", PNPM_LOCK];
 const HOST: &str = "registry.npmjs.org";
 /// Why a package is `source-not-assessed`.
@@ -35,8 +39,11 @@ struct Lock {
     importers: Vec<String>,
     /// Those whose registry the lock file does not say.
     unsaid: Vec<usize>,
-    /// What those manifests declare: importer, name as declared, index in `dependencies`.
-    direct: Vec<(String, String, usize)>,
+    /// What those manifests declare and the lock file accounts for: importer, name as declared,
+    /// and the index in `dependencies`, none for the project's own code.
+    direct: Vec<(String, String, Option<usize>)>,
+    /// A bundled package and its parent, parents first: indexes in `dependencies`.
+    bundled: Vec<(usize, usize)>,
 }
 
 fn file_name(path: &Path) -> &str {
@@ -103,11 +110,11 @@ fn dependency(
     }
 }
 
-/// The registries the `.npmrc` files name: `""` or a scope, and whether it is the public one.
+/// The registries a project names: `""` or a scope, and whether it is the public one.
 type Registries = BTreeMap<String, bool>;
 
 fn read_npmrc(content: &str, registries: &mut Registries) {
-    for line in content.lines() {
+    for line in content.trim_start_matches('\u{feff}').lines() {
         let Some((key, value)) = line.split_once('=') else {
             continue;
         };
@@ -122,39 +129,91 @@ fn read_npmrc(content: &str, registries: &mut Registries) {
     }
 }
 
+/// The `registry` and `registries` of a `pnpm-workspace.yaml`. The latter maps a scope or
+/// `default` to a URL, or a URL to the `scopes` it serves, `@` being the default.
+fn read_workspace(content: &str, registries: &mut Registries) -> Result<(), String> {
+    #[derive(Deserialize)]
+    struct Workspace {
+        registry: Option<String>,
+        registries: Option<BTreeMap<String, Value>>,
+    }
+    // What any of them routes elsewhere stays elsewhere.
+    let mut route = |scope: &str, url: &str| {
+        let scope = if matches!(scope, "@" | "default") {
+            ""
+        } else {
+            scope
+        };
+        *registries.entry(scope.into()).or_insert(true) &= is_public(url);
+    };
+    let documents = yaml_documents::<Option<Workspace>>(content)?;
+    for workspace in documents.into_iter().flatten() {
+        if let Some(url) = &workspace.registry {
+            route("", url);
+        }
+        for (key, value) in workspace.registries.into_iter().flatten() {
+            match value.as_str() {
+                Some(url) => route(&key, url),
+                None => {
+                    let scopes = value["scopes"].as_array().into_iter().flatten();
+                    for scope in scopes.filter_map(Value::as_str) {
+                        route(scope, &key);
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Marks what comes from another registry, for a dependency whose file does not say where it
-/// comes from: the `.npmrc` at the root and then the one in `dir` do.
-fn apply_npmrc<'a>(
+/// comes from: the `.npmrc` and `pnpm-workspace.yaml` at the root and in `dir` do.
+fn apply_registries<'a>(
     files: &[ExtractedFile],
     dir: &Path,
     dependencies: impl IntoIterator<Item = &'a mut Dependency>,
 ) {
-    let mut registries = Registries::new();
+    let (mut npmrc, mut workspace) = (Registries::new(), Registries::new());
     let mut dirs = vec![Path::new(""), dir];
     dirs.dedup();
     for dir in dirs {
-        let path = dir.join(NPMRC);
-        let Some(file) = files.iter().find(|f| f.path == path) else {
-            continue;
-        };
-        match &file.dependencies {
-            Ok(_) => read_npmrc(&file.content, &mut registries),
+        for name in [NPMRC, WORKSPACE] {
+            let path = dir.join(name);
+            let Some(file) = files.iter().find(|f| f.path == path) else {
+                continue;
+            };
+            let read = file.dependencies.is_ok()
+                && if name == NPMRC {
+                    read_npmrc(&file.content, &mut npmrc);
+                    true
+                } else {
+                    read_workspace(&file.content, &mut workspace).is_ok()
+                };
             // It may name a private registry: no name is sent.
-            Err(_) => registries = Registries::from([(String::new(), false)]),
+            if !read {
+                workspace.insert(String::new(), false);
+            }
         }
     }
     for dep in dependencies {
         let scope = dep.name.split_once('/').map(|(scope, _)| scope);
-        let scoped = scope.and_then(|scope| registries.get(scope));
-        if scoped.or_else(|| registries.get("")) == Some(&false) {
+        let elsewhere = [&npmrc, &workspace].into_iter().any(|registries| {
+            let scoped = scope.and_then(|scope| registries.get(scope));
+            scoped.or_else(|| registries.get("")) == Some(&false)
+        });
+        if elsewhere {
             dep.foreign = Some(NOT_NPM.into());
         }
     }
 }
 
-/// Gives the direct dependencies of the lock file at `index` their line in a manifest, and
-/// empties the manifests it speaks for.
-fn pair_lock(files: &mut [ExtractedFile], index: usize) {
+/// Gives the direct dependencies of the lock file at `index` their line in a manifest, and notes
+/// in `accounted` what it speaks for in each manifest.
+fn pair_lock(
+    files: &mut [ExtractedFile],
+    index: usize,
+    accounted: &mut BTreeMap<usize, BTreeSet<String>>,
+) {
     let path = files[index].path.clone();
     // Read again for what `extract` cannot answer: which manifest declares what.
     let Ok(mut lock) = read_lock(&path, &files[index].content) else {
@@ -162,31 +221,39 @@ fn pair_lock(files: &mut [ExtractedFile], index: usize) {
     };
     let unsaid = lock.dependencies.iter_mut().enumerate();
     let unsaid = unsaid.filter(|(at, _)| lock.unsaid.binary_search(at).is_ok());
-    apply_npmrc(files, directory(&path), unsaid.map(|(_, dep)| dep));
+    apply_registries(files, directory(&path), unsaid.map(|(_, dep)| dep));
+    for &(child, parent) in &lock.bundled {
+        if let Some(why) = lock.dependencies[parent].foreign.clone() {
+            lock.dependencies[child].foreign = Some(why);
+        }
+    }
     let mut moved = vec![false; lock.dependencies.len()];
     for importer in &lock.importers {
         let manifest: PathBuf = directory(&path).join(importer).join(MANIFEST);
-        let Some(file) = files.iter_mut().find(|f| f.path == manifest) else {
+        let Some(at_file) = files.iter().position(|f| f.path == manifest) else {
             continue;
         };
         // What could not be read stays an error.
-        if file.dependencies.is_err() {
+        if files[at_file].dependencies.is_err() {
             continue;
         }
-        let Ok(declared) = manifest::declared(&file.content) else {
+        let Ok(declared) = manifest::declared(&files[at_file].content) else {
             continue;
         };
+        let names = accounted.entry(at_file).or_default();
         for (_, name, at) in lock.direct.iter().filter(|(dir, ..)| dir == importer) {
+            names.insert(name.clone());
             let found = declared.iter().find(|d| d.name == *name);
-            if let Some(found) = found.filter(|_| !moved[*at]) {
-                moved[*at] = true;
-                lock.dependencies[*at].location = Some(Location {
+            if let (Some(found), Some(at)) = (found, *at)
+                && !moved[at]
+            {
+                moved[at] = true;
+                lock.dependencies[at].location = Some(Location {
                     path: manifest.clone(),
                     line: found.line,
                 });
             }
         }
-        file.dependencies = Ok(Vec::new());
     }
     files[index].dependencies = Ok(lock.dependencies);
 }
@@ -198,7 +265,7 @@ impl Ecosystem for Npm {
 
     fn matches(&self, path: &Path) -> bool {
         let name = file_name(path);
-        (name == MANIFEST || name == NPMRC || LOCKFILES.contains(&name))
+        ([MANIFEST, NPMRC, WORKSPACE].contains(&name) || LOCKFILES.contains(&name))
             && !path.components().any(|c| c.as_os_str() == "node_modules")
     }
 
@@ -213,28 +280,42 @@ impl Ecosystem for Npm {
     fn extract(&self, path: &Path, content: &str) -> Result<Vec<Dependency>, String> {
         match file_name(path) {
             NPMRC => Ok(Vec::new()),
-            MANIFEST => manifest::read(path, content),
+            WORKSPACE => read_workspace(content, &mut Registries::new()).map(|()| Vec::new()),
+            MANIFEST => manifest::read(path, content, &BTreeSet::new()),
             _ => Ok(read_lock(path, content)?.dependencies),
         }
     }
 
     fn pair(&self, files: &mut [ExtractedFile]) {
+        let mut accounted = BTreeMap::new();
+        // The directories of the lock files that could not be read.
+        let mut refused = Vec::new();
         for index in 0..files.len() {
             let file = &files[index];
-            if LOCKFILES.contains(&file_name(&file.path)) && file.dependencies.is_ok() {
-                pair_lock(files, index);
+            if !LOCKFILES.contains(&file_name(&file.path)) {
+                continue;
+            }
+            match file.dependencies {
+                Ok(_) => pair_lock(files, index, &mut accounted),
+                Err(_) => refused.push(directory(&file.path).to_path_buf()),
             }
         }
         for index in 0..files.len() {
-            let path = files[index].path.clone();
-            if file_name(&path) != MANIFEST {
+            let file = &files[index];
+            if file_name(&file.path) != MANIFEST {
                 continue;
             }
-            // Emptied when a lock file speaks for it.
-            let Ok(mut dependencies) = files[index].dependencies.clone() else {
+            let Ok(mut dependencies) = file.dependencies.clone() else {
                 continue;
             };
-            apply_npmrc(files, directory(&path), &mut dependencies);
+            let path = file.path.clone();
+            // What a lock file does not account for is judged as without one.
+            if let Some(names) = accounted.get(&index) {
+                dependencies = manifest::read(&path, &file.content, names).unwrap_or(dependencies);
+            } else if refused.iter().any(|dir| path.starts_with(dir)) {
+                manifest::unread(&mut dependencies);
+            }
+            apply_registries(files, directory(&path), &mut dependencies);
             files[index].dependencies = Ok(dependencies);
         }
     }

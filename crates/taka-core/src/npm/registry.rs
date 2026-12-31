@@ -8,7 +8,9 @@ use serde_json::Value;
 
 use super::HOST;
 use crate::ecosystem::Net;
-use crate::fetch::{Method, Request, SourceError, check_status, json_pages, transport_error};
+use crate::fetch::{
+    FetchError, MAX_NPM_DOCUMENT, Method, Request, SourceError, check_status, transport_error,
+};
 use crate::parse::made_of;
 
 /// A new version or a deprecation shows after an hour at most.
@@ -64,19 +66,21 @@ pub(super) fn document(name: &str, net: &Net) -> Result<Document, SourceError> {
             "not a package name: {name}"
         )));
     }
-    let base = format!("https://{HOST}");
-    let url = format!("{base}/{}", name.replace('/', "%2f"));
-    let pages = json_pages(&base, url, 1, |url| {
-        let request = Request {
-            method: Method::Get,
-            url: url.into(),
-            headers: Vec::new(),
-            body: None,
-            ttl: TTL,
-        };
-        let response = net.fetch.send(&request);
-        check_status(HOST, response.map_err(|e| transport_error(HOST, e))?)
+    let request = Request {
+        method: Method::Get,
+        url: format!("https://{HOST}/{}", name.replace('/', "%2f")),
+        headers: Vec::new(),
+        body: None,
+        ttl: TTL,
+    };
+    let response = net.fetch.send(&request).map_err(|error| match error {
+        FetchError::TooLarge => SourceError::Unexpected(format!(
+            "{HOST}: response larger than {} MiB",
+            MAX_NPM_DOCUMENT >> 20
+        )),
+        other => transport_error(HOST, other),
     })?;
-    let document = pages.into_iter().next();
-    document.ok_or_else(|| SourceError::Unexpected(format!("{HOST}: no document")))
+    let body = check_status(HOST, response)?.body;
+    serde_json::from_slice(&body)
+        .map_err(|e| SourceError::Unexpected(format!("{HOST}: invalid JSON: {e}")))
 }

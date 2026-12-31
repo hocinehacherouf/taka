@@ -2,6 +2,7 @@
 
 mod files;
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Duration;
 
@@ -29,19 +30,202 @@ struct IndexLine {
     #[serde(default)]
     yanked: bool,
     pubtime: Option<jiff::Timestamp>,
+    deps: Option<Vec<IndexDep>>,
+    #[serde(default)]
+    features: BTreeMap<String, Vec<String>>,
+    /// The features in a newer syntax, added to `features`.
+    features2: Option<BTreeMap<String, Vec<String>>>,
+    links: Option<String>,
+}
+
+#[derive(Clone, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+struct IndexDep {
+    // First, so that sorted lists are sorted by name.
+    name: String,
+    /// The crate, when `name` renames it.
+    package: Option<String>,
+    req: String,
+    kind: Option<String>,
+    #[serde(default)]
+    optional: bool,
+    #[serde(default)]
+    default_features: bool,
+    #[serde(default)]
+    features: Vec<String>,
+    target: Option<String>,
+    registry: Option<String>,
+}
+
+impl IndexDep {
+    fn krate(&self) -> String {
+        files::crate_key(self.package.as_ref().unwrap_or(&self.name))
+    }
+
+    /// Whether the requirement, on this crate, admits `version`.
+    fn admits(&self, version: &semver::Version) -> bool {
+        semver::VersionReq::parse(&self.req).is_ok_and(|req| req.matches(version))
+    }
+}
+
+/// The line of `version`, and what it depends on but for development.
+fn listed<'a>(
+    lines: &'a [IndexLine],
+    name: &str,
+    version: &str,
+) -> Result<(&'a IndexLine, Vec<&'a IndexDep>), String> {
+    let line = lines.iter().find(|line| line.vers == version);
+    let line = line.ok_or_else(|| format!("{name} {version} is not in the index"))?;
+    let deps = line.deps.as_ref();
+    let deps =
+        deps.ok_or_else(|| format!("the index lists no dependencies for {name} {version}"))?;
+    let used = deps.iter().filter(|d| d.kind.as_deref() != Some("dev"));
+    Ok((line, used.collect()))
+}
+
+/// The dependencies without their requirements, in one order.
+fn shape(deps: &[&IndexDep]) -> Vec<IndexDep> {
+    let mut shape: Vec<IndexDep> = deps.iter().map(|&d| d.clone()).collect();
+    for dep in &mut shape {
+        dep.req.clear();
+        dep.features.sort();
+        dep.kind.take_if(|kind| kind == "normal");
+    }
+    shape.sort();
+    shape
+}
+
+/// Each feature and what it turns on, in one order.
+fn features(line: &IndexLine) -> BTreeMap<&str, Vec<&str>> {
+    let mut all: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for (name, on) in line.features.iter().chain(line.features2.iter().flatten()) {
+        all.entry(name)
+            .or_default()
+            .extend(on.iter().map(String::as_str));
+    }
+    all.values_mut().for_each(|on| on.sort());
+    all
+}
+
+/// Whether, by the index, `dep` can go to `version` and every other package stay.
+fn unchanged(dep: &Dependency, lock: &str, version: &str, net: &Net) -> Result<(), String> {
+    let name = dep.name.as_str();
+    let old = dep.reference.version.as_deref().unwrap_or_default();
+    let new =
+        semver::Version::parse(version).map_err(|_| format!("`{version}` is not a version"))?;
+
+    let entry = dep.locked.as_ref();
+    let entry = entry.ok_or("what declares the entry is not known")?;
+    for declared in entry.declared.as_ref().map_err(String::clone)? {
+        let (path, text) = (declared.path.display(), &declared.requirement);
+        let requirement = semver::VersionReq::parse(text)
+            .map_err(|_| format!("{path}: the requirement `{text}` does not parse"))?;
+        if !requirement.matches(&new) {
+            return Err(format!(
+                "{path} requires `{text}`, which does not admit {new}"
+            ));
+        }
+    }
+    // Before anything is sent: the name of a package from elsewhere stays here.
+    if dep.foreign.is_some() {
+        return Err(files::FOREIGN.into());
+    }
+    let around = files::around(lock, name, old)?;
+
+    let fetched = |name: &str| index(name, net).map_err(|e| format!("{name}: {e}"));
+    let lines = fetched(name)?;
+    let (next, next_deps) = listed(&lines, name, version)?;
+    if next.yanked {
+        return Err(format!("{name} {version} is yanked"));
+    }
+    let (now, now_deps) = listed(&lines, name, old)?;
+    let (before, after) = (shape(&now_deps), shape(&next_deps));
+    if before != after {
+        let at = (0..).find(|&i| before.get(i) != after.get(i));
+        let differ = at.and_then(|i| [before.get(i), after.get(i)].into_iter().flatten().min());
+        let krate = differ.map(IndexDep::krate).unwrap_or_default();
+        return Err(format!(
+            "{name} {version} changes the dependency on `{krate}`"
+        ));
+    }
+    if features(now) != features(next) {
+        return Err(format!("{name} {version} changes the features"));
+    }
+    if now.links != next.links {
+        return Err(format!("{name} {version} changes `links`"));
+    }
+
+    // What stays locked must be what the new version asks for.
+    let locked: Vec<(String, semver::Version)> = around
+        .dependencies
+        .iter()
+        .map(|(of, at)| {
+            let at = semver::Version::parse(at).map_err(|_| format!("`{at}` is not a version"))?;
+            Ok((files::crate_key(of), at))
+        })
+        .collect::<Result<_, String>>()?;
+    for wanted in &next_deps {
+        let krate = wanted.krate();
+        let mut of_crate = locked.iter().filter(|(of, _)| *of == krate).peekable();
+        if let Some((_, at)) = of_crate.peek()
+            && !of_crate.clone().any(|(_, at)| wanted.admits(at))
+        {
+            return Err(format!(
+                "{name} {version} requires {krate} `{}`, which does not admit the locked {at}",
+                wanted.req
+            ));
+        }
+    }
+    for (krate, at) in &locked {
+        let mut wanted = next_deps.iter();
+        if !wanted.any(|d| d.krate() == *krate && d.admits(at)) {
+            return Err(format!(
+                "no requirement of {name} {version} admits the locked {krate} {at}"
+            ));
+        }
+    }
+
+    let old_version =
+        semver::Version::parse(old).map_err(|_| format!("`{old}` is not a version"))?;
+    let key = files::crate_key(name);
+    for (dependent, at, crates_io) in &around.dependents {
+        if !crates_io {
+            return Err(format!(
+                "{dependent} {at}, not from crates.io, depends on {name} {old}"
+            ));
+        }
+        let lines = fetched(dependent)?;
+        let (_, deps) = listed(&lines, dependent, at)?;
+        // Those that can be what names the old version: a renamed second one may ask for another.
+        let mut on_it = deps
+            .iter()
+            .filter(|d| d.krate() == key && d.admits(&old_version))
+            .peekable();
+        if on_it.peek().is_none() {
+            return Err(format!(
+                "{dependent} {at} has no requirement in the index that admits {name} {old}"
+            ));
+        }
+        if let Some(refusing) = on_it.find(|d| !d.admits(&new)) {
+            return Err(format!(
+                "{dependent} {at} requires {name} `{}`, which does not admit {new}",
+                refusing.req
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn is_crate_name(name: &str) -> bool {
     made_of(name, "-_")
 }
 
-/// The index file of `dep`, from the sparse index: no rate limit, unlike the API.
-fn index(dep: &Dependency, net: &Net) -> Result<Vec<IndexLine>, SourceError> {
+/// The index file of the crate `name`, from the sparse index: no rate limit, unlike the API.
+fn index(name: &str, net: &Net) -> Result<Vec<IndexLine>, SourceError> {
     // The name comes from a file of the scanned repository and goes into a URL.
-    if !is_crate_name(&dep.name) {
+    if !is_crate_name(name) {
         return Err(SourceError::Unexpected("not a crate name".into()));
     }
-    let name = dep.name.to_ascii_lowercase();
+    let name = name.to_ascii_lowercase();
     let prefix = match name.len() {
         length @ (1 | 2) => length.to_string(),
         3 => format!("3/{}", &name[..1]),
@@ -156,7 +340,7 @@ impl Ecosystem for Cargo {
     }
 
     fn versions(&self, dep: &Dependency, net: &Net) -> Result<Vec<Release>, SourceError> {
-        let releases = index(dep, net)?.into_iter().map(|line| Release {
+        let releases = index(&dep.name, net)?.into_iter().map(|line| Release {
             version: line.vers,
             pin: Some(line.cksum),
             withdrawn: line.yanked,
@@ -165,7 +349,7 @@ impl Ecosystem for Cargo {
     }
 
     fn date(&self, dep: &Dependency, version: &str, net: &Net) -> Signal<Dated> {
-        let lines = match index(dep, net) {
+        let lines = match index(&dep.name, net) {
             Ok(lines) => lines,
             Err(error) => return Signal::Unknown(error.to_string()),
         };
@@ -201,5 +385,24 @@ impl Ecosystem for Cargo {
         pin: Option<&str>,
     ) -> Result<Vec<Change>, String> {
         files::relock(dep, lock, version, pin)
+    }
+
+    fn relocks(
+        &self,
+        dep: &Dependency,
+        lock: &str,
+        version: &str,
+        net: &Net,
+    ) -> Result<(), String> {
+        unchanged(dep, lock, version, net).map_err(|why| {
+            let old = dep.reference.version.as_deref().unwrap_or_default();
+            // No command from a name or version that could be more than that in a shell.
+            let is_version = |v: &str| semver::Version::parse(v).is_ok();
+            if !is_crate_name(&dep.name) || !is_version(old) || !is_version(version) {
+                return why;
+            }
+            let name = &dep.name;
+            format!("{why}; run cargo update -p {name}@{old} --precise {version}")
+        })
     }
 }

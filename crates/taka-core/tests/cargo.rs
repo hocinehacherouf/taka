@@ -3,13 +3,14 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use serde_json::{Value, json};
 use taka_core::cargo::Cargo;
 use taka_core::config;
 use taka_core::discovery::discover;
 use taka_core::ecosystem::{Change, Ecosystem, Env, Net};
 use taka_core::engine::{self, Mode};
 use taka_core::fetch::FixtureFetch;
-use taka_core::model::{Dependency, Signal};
+use taka_core::model::{Declared, Dependency, LockEntry, Signal};
 use taka_core::policy::Action;
 use taka_core::report::DependencyReport;
 
@@ -403,6 +404,214 @@ fn relock_refuses() {
     let new = applied(&lock, &changes);
     assert_eq!(new.matches("\r\n").count(), lock.matches('\n').count());
     assert!(new.contains("version = \"1.0.15\"\r\n"));
+}
+
+/// What `relocks` says about `dep`, to `version`, with the answers of `fetch`.
+fn relocks(
+    dep: &Dependency,
+    lock: &str,
+    version: &str,
+    fetch: &FixtureFetch,
+) -> Result<(), String> {
+    let env = Env::new();
+    let net = Net {
+        fetch,
+        github_api_url: "",
+        now: "2026-12-31T00:00:00Z".parse().unwrap(),
+        env: &env,
+    };
+    Cargo.relocks(dep, lock, version, &net)
+}
+
+#[test]
+fn relocks_accepts_the_golden_cases() {
+    for (case, asked) in [
+        ("plain", &["it/oa/itoa"][..]),
+        // `serde_json` names the updated entry.
+        ("two-versions", &["it/oa/itoa", "se/rd/serde_json"]),
+        ("changed-requirement", &["qu/ot/quote"]),
+    ] {
+        let dir = fixtures("relock").join(case);
+        let update = fs::read_to_string(dir.join("case.txt")).unwrap();
+        let [name, a, b] = update.split_whitespace().collect::<Vec<_>>()[..] else {
+            panic!("{case}: case.txt is not `P A B`");
+        };
+        let before = dir.join("before");
+        let lock = fs::read_to_string(before.join("Cargo.lock")).unwrap();
+        let config = config::load(&before, None).unwrap();
+        let found = discover(&before, &config, &[&Cargo]).dependencies;
+        let is_p = |d: &&Dependency| {
+            d.name == name && d.reference.version.as_deref() == Some(a) && d.locked.is_some()
+        };
+        let dep = found.iter().find(is_p).unwrap();
+        let fetch = FixtureFetch::new(&fixtures("http/cargo"));
+        assert_eq!(relocks(dep, &lock, b, &fetch), Ok(()), "{case}");
+        let sent: Vec<_> = fetch.requests().into_iter().map(|r| r.url).collect();
+        let asked = asked
+            .iter()
+            .map(|path| format!("https://index.crates.io/{path}"));
+        assert_eq!(sent, asked.collect::<Vec<_>>(), "{case}");
+    }
+}
+
+/// `p` 1.0.0 to 1.0.1: the lock file, what declares `p`, and the index of `p` and of `e`,
+/// which depends on it. Every check passes.
+struct World {
+    lock: String,
+    declared: Result<&'static str, &'static str>,
+    /// The index lines of `p` 1.0.0 and 1.0.1.
+    p: Vec<Value>,
+    e: Value,
+    /// Instead of what `p` lists.
+    answer: Option<Value>,
+}
+
+fn world() -> World {
+    let package = |name: &str, source: &str, deps: &str| {
+        format!(
+            "[[package]]\nname = \"{name}\"\nversion = \"1.0.0\"\n{source}\
+             dependencies = [{deps}]\n\n"
+        )
+    };
+    let io = format!("source = \"{IO}\"\n");
+    let lock = [
+        "version = 4\n\n".into(),
+        package("app", "", "\"p\""),
+        package("d", &io, ""),
+        package("e", &io, "\"p\""),
+        package("p", &io, "\"d\""),
+    ]
+    .concat();
+    let dep = |name: &str, req: &str| {
+        json!({"name": name, "req": req, "features": ["a", "b"], "optional": false,
+               "default_features": true, "target": null, "kind": "normal"})
+    };
+    let line = |version: &str, deps: Value| {
+        json!({"name": "p", "vers": version, "cksum": "c", "yanked": false, "deps": deps,
+               "features": {"std": ["d/std", "d/a"]}})
+    };
+    let deps = json!([dep("d", "^1"), dep("o", "^1")]);
+    World {
+        lock,
+        declared: Ok("1"),
+        p: vec![line("1.0.0", deps.clone()), line("1.0.1", deps)],
+        e: line("1.0.0", json!([dep("p", "^1")])),
+        answer: None,
+    }
+}
+
+#[test]
+fn relocks_refuses() {
+    type Case = (&'static str, fn(&mut World));
+    // What the reason names, or nothing when the update is still accepted.
+    let cases: [Case; 20] = [
+        ("", |_| {}),
+        // Neither a dev-dependency nor an order is a difference.
+        ("", |w| {
+            w.p[1]["deps"] = json!([w.p[0]["deps"][1], w.p[0]["deps"][0], w.p[0]["deps"][0]]);
+            w.p[1]["deps"][2]["kind"] = json!("dev");
+            w.p[1]["deps"][2]["req"] = json!("^9");
+            w.p[1]["deps"][1]["features"] = json!(["b", "a"]);
+            w.p[1]["features"] = json!({"std": ["d/a"]});
+            w.p[1]["features2"] = json!({"std": ["d/std"]});
+        }),
+        ("unread manifest", |w| w.declared = Err("unread manifest")),
+        ("`=1.0.0`, which does not admit 1.0.1", |w| {
+            w.declared = Ok("=1.0.0")
+        }),
+        ("`one` does not parse", |w| w.declared = Ok("one")),
+        ("p 1.0.1 is not in the index", |w| drop(w.p.pop())),
+        ("p 1.0.1 is yanked", |w| w.p[1]["yanked"] = json!(true)),
+        ("p 1.0.0 is not in the index", |w| drop(w.p.remove(0))),
+        ("the dependency on `x`", |w| {
+            let mut added = w.p[1]["deps"][0].clone();
+            added["name"] = json!("x");
+            w.p[1]["deps"].as_array_mut().unwrap().push(added);
+        }),
+        ("the dependency on `o`", |w| {
+            w.p[1]["deps"].as_array_mut().unwrap().pop();
+        }),
+        ("the dependency on `d`", |w| {
+            w.p[1]["deps"][0]["default_features"] = json!(false)
+        }),
+        ("the features", |w| {
+            w.p[1]["features2"] = json!({"new": ["dep:o"]})
+        }),
+        ("`links`", |w| w.p[1]["links"] = json!("z")),
+        ("d `^2`, which does not admit the locked 1.0.0", |w| {
+            w.p[1]["deps"][0]["req"] = json!("^2")
+        }),
+        // `d` twice, under another name: no requirement is left for the locked one.
+        ("no requirement of p 1.0.1 admits the locked d 1.0.0", |w| {
+            let second =
+                format!("[[package]]\nname = \"d\"\nversion = \"2.0.0\"\nsource = \"{IO}\"\n\n");
+            let lock = w.lock.replace("[\"d\"]", "[\"d 1.0.0\", \"d 2.0.0\"]");
+            w.lock = lock + &second;
+            for line in &mut w.p {
+                line["deps"][1]["package"] = json!("d");
+            }
+            w.p[0]["deps"][1]["req"] = json!("^2");
+            w.p[1]["deps"][0]["req"] = json!("^2");
+            w.p[1]["deps"][1]["req"] = json!("^2");
+        }),
+        ("e 1.0.0 requires p `~1.0.0, <1.0.1`", |w| {
+            w.e["deps"][0]["req"] = json!("~1.0.0, <1.0.1")
+        }),
+        ("e 1.0.0, not from crates.io", |w| {
+            let git = "source = \"git+https://example.com/e#abc\"";
+            let io = format!("name = \"e\"\nversion = \"1.0.0\"\nsource = \"{IO}\"");
+            let git = format!("name = \"e\"\nversion = \"1.0.0\"\n{git}");
+            w.lock = w.lock.replace(&io, &git);
+        }),
+        // An answer that says nothing of dependencies does not say there are none.
+        ("lists no dependencies", |w| {
+            for line in &mut w.p {
+                line.as_object_mut().unwrap().remove("deps");
+            }
+        }),
+        ("index.crates.io", |w| {
+            w.answer = Some(json!({"status": 200, "body": "not json"}))
+        }),
+        ("timed out", |w| {
+            w.answer = Some(json!({"error": "timeout"}))
+        }),
+    ];
+    for (why, change) in cases {
+        let mut w = world();
+        change(&mut w);
+        let mut dep = locked(&w.lock, "p", "1.0.0");
+        let at = dep.location.clone().unwrap();
+        let declared = w.declared.map(|requirement| {
+            vec![Declared {
+                path: "Cargo.toml".into(),
+                requirement: requirement.into(),
+            }]
+        });
+        dep.locked = Some(LockEntry {
+            at,
+            declared: declared.map_err(Into::into),
+        });
+        let listed: String = w.p.iter().map(|line| format!("{line}\n")).collect();
+        let mut p = w
+            .answer
+            .unwrap_or_else(|| json!({"status": 200, "body": listed}));
+        let mut e = json!({"status": 200, "body": w.e.to_string()});
+        for (answer, name) in [(&mut p, "p"), (&mut e, "e")] {
+            answer["method"] = json!("GET");
+            answer["url"] = json!(format!("https://index.crates.io/1/{name}"));
+        }
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("index.json"), json!([p, e]).to_string()).unwrap();
+        let result = relocks(&dep, &w.lock, "1.0.1", &FixtureFetch::new(dir.path()));
+        if why.is_empty() {
+            assert_eq!(result, Ok(()));
+        } else {
+            let error = result.expect_err(why);
+            assert!(error.contains(why), "{error}, not {why}");
+            let command = "; run cargo update -p p@1.0.0 --precise 1.0.1";
+            assert!(error.ends_with(command), "{error}");
+        }
+    }
 }
 
 #[test]

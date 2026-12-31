@@ -180,6 +180,54 @@ fn range(version: &semver::Version) -> (u64, u64, u64) {
     }
 }
 
+/// The one entry of `name` at `version`, and its place among the packages.
+fn only<'a>(lock: &'a Lock, name: &str, version: &str) -> Result<(usize, &'a Locked), String> {
+    let is_it = |p: &Locked| p.name.get_ref() == name && p.version.get_ref() == version;
+    let mut entries = lock.package.iter().enumerate().filter(|(_, p)| is_it(p));
+    match (entries.next(), entries.next()) {
+        (Some(entry), None) => Ok(entry),
+        _ => Err(format!("`{name} {version}` is not locked exactly once")),
+    }
+}
+
+/// What the lock file has around one of its crates.io entries.
+pub(super) struct Around {
+    /// The name and version of each package the entry names.
+    pub dependencies: Vec<(String, String)>,
+    /// Those of each package with a source that names the entry, and whether it is crates.io.
+    pub dependents: Vec<(String, String, bool)>,
+}
+
+pub(super) fn around(content: &str, name: &str, version: &str) -> Result<Around, String> {
+    let lock = parsed(content)?;
+    let (_, entry) = only(&lock, name, version)?;
+    if entry.source.as_deref() != Some(CRATES_IO[0]) {
+        return Err(FOREIGN.into());
+    }
+    let fits = |(of, at, _): Named, p: &Locked| {
+        p.name.get_ref() == of && at.is_none_or(|at| p.version.get_ref() == at)
+    };
+    let pair = |p: &Locked| (p.name.get_ref().clone(), p.version.get_ref().clone());
+    let dependencies = entry.dependencies.iter().map(|text| {
+        let found = lock.package.iter().find(|p| fits(named(text.get_ref()), p));
+        found
+            .map(pair)
+            .ok_or_else(|| format!("`{}` names no package", text.get_ref()))
+    });
+    // Without a source it is the project's own: what its manifest asks is in `declared`.
+    let dependents = lock.package.iter().filter_map(|p| {
+        let source = p.source.as_deref()?;
+        let mut list = p.dependencies.iter();
+        let names_it = list.any(|text| fits(named(text.get_ref()), entry));
+        let (of, at) = pair(p);
+        names_it.then(|| (of, at, source == CRATES_IO[0]))
+    });
+    Ok(Around {
+        dependencies: dependencies.collect::<Result<_, _>>()?,
+        dependents: dependents.collect(),
+    })
+}
+
 /// The lines of the lock file `content` that take `dep` to `version`, when only its entry and
 /// the strings that name it change. Lines are replaced, never moved.
 pub(super) fn relock(
@@ -191,11 +239,7 @@ pub(super) fn relock(
     let lock = parsed(content)?;
     let name = dep.name.as_str();
     let old = dep.reference.version.as_deref().unwrap_or_default();
-    let is_old = |p: &Locked| p.name.get_ref() == name && p.version.get_ref() == old;
-    let mut entries = lock.package.iter().enumerate().filter(|(_, p)| is_old(p));
-    let (Some((at, entry)), None) = (entries.next(), entries.next()) else {
-        return Err(format!("`{name} {old}` is not locked exactly once"));
-    };
+    let (at, entry) = only(&lock, name, old)?;
     if entry.source.as_deref() != Some(CRATES_IO[0]) {
         return Err(FOREIGN.into());
     }

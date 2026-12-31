@@ -411,6 +411,21 @@ fn a_lock_file_with_a_dangling_dependency_is_an_error() {
         format!("[[package]]\nname = \"{name}\"\nversion = \"{version}\"\n{rest}\n")
     };
     let io = format!("source = \"{IO}\"");
+    // In format 3 a branch keeps its parentheses.
+    let git = "git+https://example.com/g?branch=fix(x)";
+    let lock = [
+        "version = 3\n".into(),
+        package(
+            "app",
+            "0.1.0",
+            &format!("dependencies = [\"g 1.0.0 ({git})\"]"),
+        ),
+        package("g", "1.0.0", &format!("source = \"{git}#abc\"")),
+        package("g", "1.0.0", &io),
+    ]
+    .concat();
+    let found = Cargo.extract(Path::new("Cargo.lock"), &lock);
+    assert!(found.is_ok(), "{found:?}");
     for (named, read) in [
         ("p 1.0.0", true),
         ("p 2.0.0", true),

@@ -82,7 +82,11 @@ fn named(text: &str) -> Named<'_> {
     let mut parts = text.split(' ');
     let name = parts.next().unwrap_or_default();
     let version = parts.next();
-    let source = parts.next().map(|s| s.trim_matches(['(', ')']));
+    // One of each: a git branch may hold parentheses of its own.
+    let source = parts.next().map(|s| {
+        let inner = s.strip_prefix('(').and_then(|s| s.strip_suffix(')'));
+        inner.unwrap_or(s)
+    });
     (name, version, source.map(without_commit))
 }
 

@@ -100,6 +100,17 @@ impl Ecosystem for Cargo {
         files::pair(files);
     }
 
+    fn settings(&self) -> &'static [&'static str] {
+        &[".cargo/config.toml", ".cargo/config"]
+    }
+
+    fn declare(&self, dep: &Dependency) -> Option<(&'static str, String)> {
+        let version = dep.reference.version.as_deref()?;
+        // `parse_arg` let neither hold a quote.
+        let manifest = format!("[dependencies]\n{} = \"={version}\"\n", dep.name);
+        Some((files::MANIFEST, manifest))
+    }
+
     fn parse_arg(&self, arg: &str) -> Option<Dependency> {
         let (name, version) = arg.split_once('@')?;
         if !is_crate_name(name) || !self.version_order().reads(version) {

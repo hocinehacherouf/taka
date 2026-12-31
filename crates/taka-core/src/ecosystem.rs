@@ -57,6 +57,14 @@ pub trait Ecosystem: Sync {
     /// Sees every file of this ecosystem at once, after `extract` and before anything is
     /// judged: a lock file can speak for the manifest beside it.
     fn pair(&self, _files: &mut [ExtractedFile]) {}
+    /// The files at a project root that can send a package elsewhere than its public registry.
+    fn settings(&self) -> &'static [&'static str] {
+        &[]
+    }
+    /// A manifest that declares `dep` alone, as its file name and content.
+    fn declare(&self, _dep: &Dependency) -> Option<(&'static str, String)> {
+        None
+    }
     /// For `taka check`: the dependency has no location.
     fn parse_arg(&self, arg: &str) -> Option<Dependency>;
     fn version_order(&self) -> VersionOrder {

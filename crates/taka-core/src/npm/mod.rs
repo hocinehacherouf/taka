@@ -433,6 +433,16 @@ impl Ecosystem for Npm {
         }
     }
 
+    fn settings(&self) -> &'static [&'static str] {
+        &[NPMRC, WORKSPACE]
+    }
+
+    fn declare(&self, dep: &Dependency) -> Option<(&'static str, String)> {
+        let version = dep.reference.version.as_deref()?;
+        let manifest = serde_json::json!({ "dependencies": { &dep.name: version } });
+        Some((MANIFEST, manifest.to_string()))
+    }
+
     fn parse_arg(&self, arg: &str) -> Option<Dependency> {
         let (name, version) = arg.rsplit_once('@')?;
         if !registry::is_name(name) || !self.version_order().reads(version) {

@@ -13,6 +13,7 @@ use taka_core::fetch::{CachedFetch, Fetch, FixtureFetch, OFFLINE_MISS, SourceErr
 use taka_core::model::{
     DateOrigin, Dated, Dependency, EcosystemId, Fact, Location, Reference, Release, Signal, fact,
 };
+use taka_core::npm::Npm;
 use taka_core::plan;
 use taka_core::policy::{Action, Verdict};
 use taka_core::report::{DependencyReport, Report};
@@ -515,6 +516,31 @@ fn a_package_from_elsewhere_is_reviewed_and_named_to_no_source() {
     assert_eq!(ruling(&secret.finding), want);
     assert!(secret.facts.is_empty());
     assert!(fetch.requests().is_empty());
+}
+
+/// `check` names a package to no source when the root's settings route it elsewhere.
+#[test]
+fn check_follows_the_settings_of_the_root() {
+    let root = tempfile::tempdir().unwrap();
+    let npmrc = "@acme:registry=https://npm.acme.example/\n";
+    fs::write(root.path().join(".npmrc"), npmrc).unwrap();
+    let config = config::load(root.path(), None).unwrap();
+    let npm = Npm::default();
+    for (arg, foreign) in [("@acme/secret@1.0.0", true), ("left-pad@1.0.0", false)] {
+        let fetch = answers_with("http/osv", &[]);
+        let net = Net {
+            fetch: &fetch,
+            github_api_url: &config.github_api_url,
+            now: "2026-12-28T00:00:00Z".parse().unwrap(),
+            env: &Env::new(),
+        };
+        let mut dep = npm.parse_arg(arg).unwrap();
+        dep.foreign = engine::foreign_by_settings(&dep, &npm, root.path());
+        let report = engine::check(dep, &config, &npm, &net);
+        let rule = &report.dependencies[0].finding.rule;
+        assert_eq!(rule == "source-not-assessed", foreign, "{arg}");
+        assert_eq!(fetch.requests().is_empty(), foreign, "{arg}");
+    }
 }
 
 /// OSV answers nothing for such a version, which must not read as clean.

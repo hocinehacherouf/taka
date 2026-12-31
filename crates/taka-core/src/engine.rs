@@ -2,6 +2,7 @@
 
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
+use std::io::ErrorKind;
 use std::path::Path;
 use std::sync::atomic::{self, AtomicUsize};
 
@@ -11,11 +12,12 @@ use jiff::tz::TimeZone;
 use crate::advisories::{Advisory, Known, Package, for_locked, kev};
 use crate::config::Config;
 use crate::discovery::discover;
-use crate::ecosystem::{Ecosystem, Net};
+use crate::ecosystem::{Ecosystem, ExtractedFile, Net};
 use crate::fetch::OFFLINE_MISS;
 use crate::model::{
     Dated, Dependency, Fact, Facts, NO_RELEASE_DATE, PinSource, Release, Signal, fact,
 };
+use crate::parse::read_text_up_to;
 use crate::policy::{Action, Scope, Verdict, evaluate, wait_days};
 use crate::report::{DependencyReport, Proposal, Report, ReportError, SCHEMA_VERSION, Summary};
 use crate::version::UpdateType;
@@ -124,6 +126,43 @@ fn assemble(
         dependencies: assessed.into_iter().map(|a| a.report).collect(),
         errors,
         plan: None,
+    }
+}
+
+/// Why the settings at `root` make `dep` foreign, as a scan of a project that declares it
+/// would say. `None` without such settings.
+pub fn foreign_by_settings(
+    dep: &Dependency,
+    ecosystem: &dyn Ecosystem,
+    root: &Path,
+) -> Option<String> {
+    let extracted = |path: &Path, content: Result<String, String>| ExtractedFile {
+        path: path.to_path_buf(),
+        dependencies: content
+            .as_ref()
+            .map_err(Clone::clone)
+            .and_then(|text| ecosystem.extract(path, text)),
+        content: content.unwrap_or_default(),
+    };
+    let mut files = Vec::new();
+    for path in ecosystem.settings().iter().map(Path::new) {
+        let content = match read_text_up_to(&root.join(path), ecosystem.max_bytes(path)) {
+            Err(error) if error.kind() == ErrorKind::NotFound => continue,
+            read => read.map_err(|error| error.to_string()),
+        };
+        files.push(extracted(path, content));
+    }
+    if files.is_empty() {
+        return None;
+    }
+    let (name, content) = ecosystem.declare(dep)?;
+    files.push(extracted(Path::new(name), Ok(content)));
+    ecosystem.pair(&mut files);
+    let declared = files.iter().find(|file| file.path == Path::new(name));
+    match declared.and_then(|file| file.dependencies.as_deref().ok()) {
+        Some([declared]) => declared.foreign.clone(),
+        // Not read back: the name is not sent.
+        _ => Some("settings could not be applied".into()),
     }
 }
 

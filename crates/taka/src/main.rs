@@ -279,10 +279,11 @@ fn check(cli: &Cli, kind: Kind, reference: &str) -> Result<u8, Box<dyn Error>> {
         Kind::Pypi => (&Pypi, "a package such as `requests==2.32.0`"),
     };
     // `docker://` in an action reference names an image, which is not this ecosystem's.
-    let dep = ecosystem
+    let mut dep = ecosystem
         .parse_arg(reference)
         .filter(|dep| dep.ecosystem == ecosystem.id())
         .ok_or_else(|| format!("`{reference}`: expected {form}"))?;
+    dep.foreign = engine::foreign_by_settings(&dep, ecosystem, Path::new("."));
     let report = report(cli, &config, |net| {
         Ok(engine::check(dep, &config, ecosystem, net))
     })?;

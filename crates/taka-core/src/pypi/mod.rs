@@ -20,6 +20,8 @@ const LOCK: &str = "uv.lock";
 const MANIFEST: &str = "pyproject.toml";
 /// Read to know where packages come from, by `pair`.
 const SETTINGS: [&str; 3] = ["uv.toml", "pip.conf", "pip.ini"];
+/// `SETTINGS`, and the manifest, whose options hold for requirements files.
+const ROOT_SETTINGS: [&str; 4] = ["uv.toml", "pip.conf", "pip.ini", MANIFEST];
 
 pub struct Pypi;
 
@@ -104,6 +106,15 @@ impl Ecosystem for Pypi {
                 all_foreign(file.dependencies.as_deref_mut().unwrap_or_default());
             }
         }
+    }
+
+    fn settings(&self) -> &'static [&'static str] {
+        &ROOT_SETTINGS
+    }
+
+    fn declare(&self, dep: &Dependency) -> Option<(&'static str, String)> {
+        let version = dep.reference.version.as_deref()?;
+        Some(("requirements.txt", format!("{}=={version}\n", dep.name)))
     }
 
     fn parse_arg(&self, arg: &str) -> Option<Dependency> {

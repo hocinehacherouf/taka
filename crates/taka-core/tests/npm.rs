@@ -278,6 +278,9 @@ importers:
       inside:
         specifier: file:vendor
         version: file:vendor
+      cat:
+        specifier: 'catalog:'
+      bare: {}
 packages:
   inside@file:vendor:
     resolution: {directory: vendor, type: directory}
@@ -285,7 +288,9 @@ packages:
     let second = r#"{"dependencies": {
   "member": "workspace:*",
   "gone": "^1",
-  "inside": "*"
+  "inside": "*",
+  "cat": "catalog:",
+  "bare": "1.0.0"
 }}"#;
     assert_eq!(
         lines(&[
@@ -297,6 +302,8 @@ packages:
         ]),
         [
             "p/package.json:3 gone - unresolved",
+            "p/package.json:5 cat - unresolved",
+            "p/package.json:6 bare 1.0.0",
             "package.json:3 left-pad 1.3.0",
             "package.json:4 @acme/added 1.0.0 foreign",
         ]

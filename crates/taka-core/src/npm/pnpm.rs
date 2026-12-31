@@ -17,12 +17,16 @@ type Declared = Spanned<Value>;
 /// By catalog, then by name: `{specifier, version}`.
 type Catalogs = BTreeMap<String, BTreeMap<String, Value>>;
 
-/// The version a dependency is at, peers left out. `None` for a workspace member.
+fn specifier(declared: &Value) -> Option<&str> {
+    declared.as_str().or(declared["specifier"].as_str())
+}
+
+/// The version a dependency is at, peers left out. `None` when the lock file gives none.
 fn resolved(name: &str, declared: &Value, catalogs: &Catalogs) -> Option<String> {
     if let Some(version) = declared["version"].as_str() {
         return Some(without_peers(version).into());
     }
-    let specifier = declared.as_str().or(declared["specifier"].as_str())?;
+    let specifier = specifier(declared)?;
     if specifier.starts_with("workspace:") {
         return None;
     }
@@ -174,7 +178,10 @@ pub(super) fn read(path: &Path, content: &str) -> Result<Lock, String> {
         let base = dir.join(&importer);
         for (name, declared) in declared {
             let Some(version) = resolved(name, &declared.value, &catalogs) else {
-                lock.direct.push((importer.clone(), name.clone(), None));
+                // Only a workspace member is the project's own: the rest is left to the manifest.
+                if specifier(&declared.value).is_some_and(|s| s.starts_with("workspace:")) {
+                    lock.direct.push((importer.clone(), name.clone(), None));
+                }
                 continue;
             };
             // An alias names the key; anything else is the version under the declared name.

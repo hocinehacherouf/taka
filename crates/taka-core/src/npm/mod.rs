@@ -211,6 +211,16 @@ fn apply_registries<'a>(
     }
 }
 
+/// The range of an unresolved declaration, when `semver` reads it as npm does.
+fn range(dep: &Dependency) -> Option<semver::VersionReq> {
+    let spec = dep.raw.strip_prefix(&dep.name)?.strip_prefix('@')?.trim();
+    // To npm `1.2` is `1.2.x`, to `semver` it is `^1.2`.
+    let partial =
+        spec.matches('.').count() == 1 && spec.chars().all(|c| c.is_ascii_digit() || c == '.');
+    let tilde = if partial { "~" } else { "" };
+    semver::VersionReq::parse(&format!("{tilde}{spec}")).ok()
+}
+
 /// Where each path is in the list of files.
 type Places = HashMap<PathBuf, usize>;
 
@@ -282,8 +292,18 @@ fn pair_lock(
                         .get(&dependency.name)
                         .map(|[_, transitive]| transitive);
                     let exact = &dependency.reference.version;
+                    let range = dependency.reference.unresolved.then(|| range(dependency));
                     let fits = |at: &usize| {
-                        exact.is_none() || lock.dependencies[*at].reference.version == *exact
+                        let locked = &lock.dependencies[*at].reference.version;
+                        match &range {
+                            // A range that cannot be evaluated takes nothing.
+                            Some(range) => range.as_ref().is_some_and(|range| {
+                                let locked = locked.as_deref();
+                                let locked = locked.and_then(|v| semver::Version::parse(v).ok());
+                                locked.is_some_and(|v| range.matches(&v))
+                            }),
+                            None => exact.is_none() || locked == exact,
+                        }
                     };
                     transitive
                         .into_iter()

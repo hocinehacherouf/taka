@@ -322,6 +322,32 @@ packages:
     );
 }
 
+/// A package locked for another one speaks for a declaration only when its range takes it.
+#[test]
+fn a_transitive_package_outside_the_range_does_not_answer() {
+    let lock = r#"{"lockfileVersion": 3, "packages": {
+  "": {},
+  "node_modules/a": {"version": "1.0.0"},
+  "node_modules/b": {"version": "1.3.0"},
+  "node_modules/c": {"version": "1.0.0"}
+}}"#;
+    let manifest = r#"{"dependencies": {
+  "a": "^2.0.0",
+  "b": "1.2",
+  "c": " ^1.0.0 "
+}}"#;
+    assert_eq!(
+        lines(&[("package-lock.json", lock), ("package.json", manifest)]),
+        [
+            "package-lock.json:3 a 1.0.0 transitive",
+            "package-lock.json:4 b 1.3.0 transitive",
+            "package.json:2 a - unresolved",
+            "package.json:3 b - unresolved",
+            "package.json:4 c 1.0.0",
+        ]
+    );
+}
+
 /// The settings beside a lock file hold for the manifests below it, locked yet or not.
 #[test]
 fn settings_beside_a_lockfile_reach_the_manifests_below() {

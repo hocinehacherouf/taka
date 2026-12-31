@@ -282,6 +282,7 @@ pub(super) fn members(root: &Path, manifests: &[(&Path, &str)]) -> Result<Member
     let excluded: Vec<_> = excluded.filter_map(|path| inside(root, path)).collect();
 
     let mut packages = BTreeMap::new();
+    let mut names = BTreeSet::new();
     let mut rust: Option<semver::Version> = None;
     // shortcut: at most 4 MiB taken from `[workspace.dependencies]`, which a crafted manifest
     // can take thousands of times. Raise it if a real workspace has more.
@@ -353,11 +354,12 @@ pub(super) fn members(root: &Path, manifests: &[(&Path, &str)]) -> Result<Member
         let name = about
             .name
             .ok_or_else(|| of("the package has no name".into()))?;
-        let twice = format!("two manifests are of {name} {version}");
-        let package = Package::new(dependencies, rest.features, about.links);
-        if packages.insert((name, version), package).is_some() {
-            return Err(twice);
+        // Whatever their versions: cargo refuses the workspace.
+        if !names.insert(name.clone()) {
+            return Err(format!("two manifests are of {name}"));
         }
+        let package = Package::new(dependencies, rest.features, about.links);
+        packages.insert((name, version), package);
     }
     Ok(Members { packages, rust })
 }
@@ -900,6 +902,7 @@ mod tests {
         let alone = "[package]\nname = \"app\"\n[dependencies]\nn = { path = \"n\" }";
         let excluding = format!("{alone}\n[workspace]\nexclude = [\"./n\"]");
         let member = "[package]\nname = \"n\"";
+        let newer = format!("{member}\nversion = \"1.0.0\"");
         let git = "[package]\nname = \"n\"\n[dependencies]\na = { git = \"https://a.example/a\" }";
         for (root, others, expected) in [
             (alone, vec![("repo/n/Cargo.toml", member)], "not a member"),
@@ -910,8 +913,8 @@ mod tests {
             ),
             (
                 "[workspace]",
-                vec![("repo/n/Cargo.toml", member), ("repo/o/Cargo.toml", member)],
-                "two manifests are of n 0.0.0",
+                vec![("repo/n/Cargo.toml", member), ("repo/o/Cargo.toml", &newer)],
+                "two manifests are of n",
             ),
             ("[workspace]", vec![("repo/n/Cargo.toml", git)], FOREIGN),
         ] {

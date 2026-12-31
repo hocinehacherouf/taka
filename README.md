@@ -43,7 +43,8 @@ lines that name them. About half of in-range updates pass today (measured: 47% t
 version, 62% to the next). The rest is skipped with the reason. When a requirement in
 `Cargo.toml` is what keeps the version out, change it first; other skips name the cargo command.
 
-- `Cargo.toml` is never written: an update outside its requirement is left out.
+- `Cargo.toml` is never written: the newest allowed version that its requirement admits is
+  proposed. When there is none, the newest allowed one is reported and left out.
 - A new version often needs a locked dependency to move with it (`serde` with `serde_derive`,
   `clap` with `clap_builder`): those are skipped.
 - A lock file that is already out of date with its manifests stays so.

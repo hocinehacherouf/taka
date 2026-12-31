@@ -152,6 +152,10 @@ pub trait Ecosystem: Sync {
         version: &str,
         pin: Option<&str>,
     ) -> Result<String, String>;
+    /// Whether what the project declares for `dep` admits `version`.
+    fn admits(&self, _dep: &Dependency, _version: &str) -> bool {
+        true
+    }
     /// The lines of `lock` that take `dep`, an entry as the lock file alone reads, to
     /// `version` without changing another package. Pure text.
     fn relock(

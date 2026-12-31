@@ -438,6 +438,10 @@ impl Ecosystem for Cargo {
         Err(format!("taka does not write {file} yet"))
     }
 
+    fn admits(&self, dep: &Dependency, version: &str) -> bool {
+        held_back_by(dep, version).is_none()
+    }
+
     fn relock(
         &self,
         dep: &Dependency,

@@ -1140,6 +1140,41 @@ fn a_second_update_sees_the_first() {
     assert!(why.ends_with("; run cargo update -p q@1.0.0 --precise 1.0.1"));
 }
 
+/// `rand_core = "0.6"`: the presets allow 0.10.1 too, which the requirement does not.
+#[test]
+fn the_newest_version_the_requirement_admits_is_proposed() {
+    let repo = tempfile::tempdir().unwrap();
+    let manifest =
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\np = \"0.6\"\n";
+    let lock = format!(
+        "version = 4\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\n\
+         dependencies = [\n \"p\",\n]\n\n[[package]]\nname = \"p\"\nversion = \"0.6.3\"\n\
+         source = \"{IO}\"\nchecksum = \"{}\"\n",
+        "a".repeat(64)
+    );
+    fs::write(repo.path().join("Cargo.toml"), manifest).unwrap();
+    fs::write(repo.path().join("Cargo.lock"), &lock).unwrap();
+    let lines = ["0.6.3", "0.6.4", "0.10.1"].map(|v| {
+        json!({"name": "p", "vers": v, "cksum": "b".repeat(64), "deps": [],
+               "pubtime": "2026-01-01T00:00:00Z"})
+        .to_string()
+    });
+    let http = tempfile::tempdir().unwrap();
+    let index = json!([
+        {"method": "GET", "url": "https://index.crates.io/1/p", "status": 200,
+         "body": lines.join("\n")},
+        {"method": "POST", "url": "https://api.osv.dev/v1/query", "status": 200, "body": "{}"},
+    ]);
+    fs::write(http.path().join("index.json"), index.to_string()).unwrap();
+
+    let plan = planned(repo.path(), &FixtureFetch::new(http.path()), None);
+    let versions: Vec<_> = plan.edits.iter().map(|e| e.version.as_str()).collect();
+    assert_eq!(versions, ["0.6.4"], "{:?}", plan.skipped);
+    assert!(plan.skipped.is_empty(), "{:?}", plan.skipped);
+    assert_eq!(written(repo.path(), &plan).unwrap().len(), 1);
+    assert!(read(repo.path(), "Cargo.lock").contains("version = \"0.6.4\""));
+}
+
 /// `itoa` is locked for `serde_json` alone, but an unused `[workspace.dependencies]` line pairs
 /// it: `apply`, which reads the lock file alone, would refuse the whole plan.
 #[test]

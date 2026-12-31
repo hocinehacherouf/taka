@@ -504,7 +504,7 @@ fn world() -> World {
 fn relocks_refuses() {
     type Case = (&'static str, fn(&mut World));
     // What the reason names, or nothing when the update is still accepted.
-    let cases: [Case; 20] = [
+    let cases: [Case; 21] = [
         ("", |_| {}),
         // Neither a dev-dependency nor an order is a difference.
         ("", |w| {
@@ -538,21 +538,34 @@ fn relocks_refuses() {
             w.p[1]["features2"] = json!({"new": ["dep:o"]})
         }),
         ("`links`", |w| w.p[1]["links"] = json!("z")),
-        ("d `^2`, which does not admit the locked 1.0.0", |w| {
-            w.p[1]["deps"][0]["req"] = json!("^2")
-        }),
-        // `d` twice, under another name: no requirement is left for the locked one.
-        ("no requirement of p 1.0.1 admits the locked d 1.0.0", |w| {
-            let second =
-                format!("[[package]]\nname = \"d\"\nversion = \"2.0.0\"\nsource = \"{IO}\"\n\n");
-            let lock = w.lock.replace("[\"d\"]", "[\"d 1.0.0\", \"d 2.0.0\"]");
-            w.lock = lock + &second;
-            for line in &mut w.p {
-                line["deps"][1]["package"] = json!("d");
-            }
-            w.p[0]["deps"][1]["req"] = json!("^2");
-            w.p[1]["deps"][0]["req"] = json!("^2");
-            w.p[1]["deps"][1]["req"] = json!("^2");
+        (
+            "d `^2`, which admits other locked versions than `^1`",
+            |w| w.p[1]["deps"][0]["req"] = json!("^2"),
+        ),
+        // `d` twice, under another name: cargo gives each requirement the lowest locked version
+        // that fits, so admitting one more drops `d` 2.0.0.
+        (
+            "d `>=1`, which admits other locked versions than `^2`",
+            |w| {
+                let second = format!(
+                    "[[package]]\nname = \"d\"\nversion = \"2.0.0\"\nsource = \"{IO}\"\n\n"
+                );
+                let lock = w.lock.replace("[\"d\"]", "[\"d 1.0.0\", \"d 2.0.0\"]");
+                w.lock = lock + &second;
+                for line in &mut w.p {
+                    line["deps"][1]["package"] = json!("d");
+                }
+                w.p[0]["deps"][1]["req"] = json!("^2");
+                w.p[1]["deps"][1]["req"] = json!(">=1");
+            },
+        ),
+        // A second requirement, on another locked `p` until it admits the new version.
+        ("e 1.0.0 requires p `>=1.0.1, <3`", |w| {
+            let mut second = w.e["deps"][0].clone();
+            second["name"] = json!("p2");
+            second["package"] = json!("p");
+            second["req"] = json!(">=1.0.1, <3");
+            w.e["deps"].as_array_mut().unwrap().push(second);
         }),
         ("e 1.0.0 requires p `~1.0.0, <1.0.1`", |w| {
             w.e["deps"][0]["req"] = json!("~1.0.0, <1.0.1")

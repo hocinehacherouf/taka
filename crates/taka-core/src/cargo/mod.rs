@@ -60,10 +60,20 @@ impl IndexDep {
     fn krate(&self) -> String {
         files::crate_key(self.package.as_ref().unwrap_or(&self.name))
     }
+}
 
-    /// Whether the requirement, on this crate, admits `version`.
-    fn admits(&self, version: &semver::Version) -> bool {
-        semver::VersionReq::parse(&self.req).is_ok_and(|req| req.matches(version))
+fn requirement(text: &str) -> Result<semver::VersionReq, String> {
+    semver::VersionReq::parse(text).map_err(|_| format!("`{text}`, which does not parse"))
+}
+
+/// Whether the requirement `text` admits `old`, when it admits `new` just as it does `old`:
+/// else cargo could move an edge between locked versions.
+fn keeps(text: &str, old: &semver::Version, new: &semver::Version) -> Result<bool, String> {
+    let wanted = requirement(text)?;
+    match (wanted.matches(old), wanted.matches(new)) {
+        (true, false) => Err(format!("`{text}`, which does not admit {new}")),
+        (false, true) => Err(format!("`{text}`, which admits {new} but not {old}")),
+        (admits, _) => Ok(admits),
     }
 }
 
@@ -82,14 +92,16 @@ fn listed<'a>(
     Ok((line, used.collect()))
 }
 
-/// The dependencies without their requirements, in one order.
-fn shape(deps: &[&IndexDep]) -> Vec<IndexDep> {
-    let mut shape: Vec<IndexDep> = deps.iter().map(|&d| d.clone()).collect();
-    for dep in &mut shape {
-        dep.req.clear();
-        dep.features.sort();
-        dep.kind.take_if(|kind| kind == "normal");
-    }
+/// Each dependency without its requirement, and that requirement, in one order.
+fn shape<'a>(deps: &[&'a IndexDep]) -> Vec<(IndexDep, &'a str)> {
+    let without = |dep: &'a IndexDep| {
+        let mut rest = dep.clone();
+        rest.req.clear();
+        rest.features.sort();
+        rest.kind.take_if(|kind| kind == "normal");
+        (rest, dep.req.as_str())
+    };
+    let mut shape: Vec<_> = deps.iter().map(|&dep| without(dep)).collect();
     shape.sort();
     shape
 }
@@ -139,9 +151,16 @@ fn unchanged(dep: &Dependency, lock: &str, version: &str, net: &Net) -> Result<(
     }
     let (now, now_deps) = listed(&lines, name, old)?;
     let (before, after) = (shape(&now_deps), shape(&next_deps));
-    if before != after {
-        let at = (0..).find(|&i| before.get(i) != after.get(i));
-        let differ = at.and_then(|i| [before.get(i), after.get(i)].into_iter().flatten().min());
+    let rests = |shape: &[(IndexDep, &str)]| -> Vec<IndexDep> {
+        shape.iter().map(|(rest, _)| rest.clone()).collect()
+    };
+    let (rest_before, rest_after) = (rests(&before), rests(&after));
+    if rest_before != rest_after {
+        let at = (0..).find(|&i| rest_before.get(i) != rest_after.get(i));
+        let differ = at.and_then(|i| {
+            let both = [rest_before.get(i), rest_after.get(i)];
+            both.into_iter().flatten().min()
+        });
         let krate = differ.map(IndexDep::krate).unwrap_or_default();
         return Err(format!(
             "{name} {version} changes the dependency on `{krate}`"
@@ -154,32 +173,31 @@ fn unchanged(dep: &Dependency, lock: &str, version: &str, net: &Net) -> Result<(
         return Err(format!("{name} {version} changes `links`"));
     }
 
-    // What stays locked must be what the new version asks for.
+    // Cargo gives each requirement the lowest locked version that fits: one more or one fewer
+    // to choose from can move an edge.
     let locked: Vec<(String, semver::Version)> = around
-        .dependencies
+        .locked
         .iter()
         .map(|(of, at)| {
             let at = semver::Version::parse(at).map_err(|_| format!("`{at}` is not a version"))?;
             Ok((files::crate_key(of), at))
         })
         .collect::<Result<_, String>>()?;
-    for wanted in &next_deps {
-        let krate = wanted.krate();
-        let mut of_crate = locked.iter().filter(|(of, _)| *of == krate).peekable();
-        if let Some((_, at)) = of_crate.peek()
-            && !of_crate.clone().any(|(_, at)| wanted.admits(at))
-        {
-            return Err(format!(
-                "{name} {version} requires {krate} `{}`, which does not admit the locked {at}",
-                wanted.req
-            ));
+    for ((_, was), (dep, wants)) in before.iter().zip(&after) {
+        if was == wants {
+            continue;
         }
-    }
-    for (krate, at) in &locked {
-        let mut wanted = next_deps.iter();
-        if !wanted.any(|d| d.krate() == *krate && d.admits(at)) {
+        let krate = dep.krate();
+        let admitted = |text: &str| -> Result<Vec<&semver::Version>, String> {
+            let wanted = requirement(text)
+                .map_err(|why| format!("{name} {version} requires {krate} {why}"))?;
+            let of_crate = locked.iter().filter(|(of, _)| *of == krate);
+            let fits = of_crate.map(|(_, at)| at).filter(|at| wanted.matches(at));
+            Ok(fits.collect())
+        };
+        if admitted(was)? != admitted(wants)? {
             return Err(format!(
-                "no requirement of {name} {version} admits the locked {krate} {at}"
+                "{name} {version} requires {krate} `{wants}`, which admits other locked versions than `{was}`"
             ));
         }
     }
@@ -195,20 +213,15 @@ fn unchanged(dep: &Dependency, lock: &str, version: &str, net: &Net) -> Result<(
         }
         let lines = fetched(dependent)?;
         let (_, deps) = listed(&lines, dependent, at)?;
-        // Those that can be what names the old version: a renamed second one may ask for another.
-        let mut on_it = deps
-            .iter()
-            .filter(|d| d.krate() == key && d.admits(&old_version))
-            .peekable();
-        if on_it.peek().is_none() {
+        // Every requirement it has on the package: it may have several, renamed or of another kind.
+        let mut admits_old = false;
+        for wanted in deps.iter().filter(|d| d.krate() == key) {
+            admits_old |= keeps(&wanted.req, &old_version, &new)
+                .map_err(|why| format!("{dependent} {at} requires {name} {why}"))?;
+        }
+        if !admits_old {
             return Err(format!(
                 "{dependent} {at} has no requirement in the index that admits {name} {old}"
-            ));
-        }
-        if let Some(refusing) = on_it.find(|d| !d.admits(&new)) {
-            return Err(format!(
-                "{dependent} {at} requires {name} `{}`, which does not admit {new}",
-                refusing.req
             ));
         }
     }

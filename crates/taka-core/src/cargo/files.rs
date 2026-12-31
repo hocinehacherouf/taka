@@ -192,8 +192,8 @@ fn only<'a>(lock: &'a Lock, name: &str, version: &str) -> Result<(usize, &'a Loc
 
 /// What the lock file has around one of its crates.io entries.
 pub(super) struct Around {
-    /// The name and version of each package the entry names.
-    pub dependencies: Vec<(String, String)>,
+    /// The name and version of every package of the lock file.
+    pub locked: Vec<(String, String)>,
     /// Those of each package with a source that names the entry, and whether it is crates.io.
     pub dependents: Vec<(String, String, bool)>,
 }
@@ -208,12 +208,6 @@ pub(super) fn around(content: &str, name: &str, version: &str) -> Result<Around,
         p.name.get_ref() == of && at.is_none_or(|at| p.version.get_ref() == at)
     };
     let pair = |p: &Locked| (p.name.get_ref().clone(), p.version.get_ref().clone());
-    let dependencies = entry.dependencies.iter().map(|text| {
-        let found = lock.package.iter().find(|p| fits(named(text.get_ref()), p));
-        found
-            .map(pair)
-            .ok_or_else(|| format!("`{}` names no package", text.get_ref()))
-    });
     // Without a source it is the project's own: what its manifest asks is in `declared`.
     let dependents = lock.package.iter().filter_map(|p| {
         let source = p.source.as_deref()?;
@@ -223,7 +217,7 @@ pub(super) fn around(content: &str, name: &str, version: &str) -> Result<Around,
         names_it.then(|| (of, at, source == CRATES_IO[0]))
     });
     Ok(Around {
-        dependencies: dependencies.collect::<Result<_, _>>()?,
+        locked: lock.package.iter().map(pair).collect(),
         dependents: dependents.collect(),
     })
 }

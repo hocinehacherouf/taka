@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 use taka_core::actions::GithubActions;
+use taka_core::cargo::Cargo;
 use taka_core::config;
 use taka_core::docker::Docker;
 use taka_core::ecosystem::{Ecosystem, Env, Net};
@@ -518,15 +519,28 @@ fn a_package_from_elsewhere_is_reviewed_and_named_to_no_source() {
     assert!(fetch.requests().is_empty());
 }
 
-/// `check` names a package to no source when the root's settings route it elsewhere.
+/// `check` names a package to no source when the root's files route it elsewhere.
 #[test]
 fn check_follows_the_settings_of_the_root() {
     let root = tempfile::tempdir().unwrap();
-    let npmrc = "@acme:registry=https://npm.acme.example/\n";
-    fs::write(root.path().join(".npmrc"), npmrc).unwrap();
+    for (path, content) in [
+        (".npmrc", "@acme:registry=https://npm.acme.example/\n"),
+        (
+            "Cargo.toml",
+            "[patch.crates-io]\nacme_internal = { git = \"https://example.com/a\" }\n",
+        ),
+    ] {
+        fs::write(root.path().join(path), content).unwrap();
+    }
     let config = config::load(root.path(), None).unwrap();
     let npm = Npm::default();
-    for (arg, foreign) in [("@acme/secret@1.0.0", true), ("left-pad@1.0.0", false)] {
+    let cases: [(&dyn Ecosystem, &str, bool); 4] = [
+        (&npm, "@acme/secret@1.0.0", true),
+        (&npm, "left-pad@1.0.0", false),
+        (&Cargo, "acme_internal@1.0.0", true),
+        (&Cargo, "serde@1.0.0", false),
+    ];
+    for (ecosystem, arg, foreign) in cases {
         let fetch = answers_with("http/osv", &[]);
         let net = Net {
             fetch: &fetch,
@@ -534,9 +548,9 @@ fn check_follows_the_settings_of_the_root() {
             now: "2026-12-28T00:00:00Z".parse().unwrap(),
             env: &Env::new(),
         };
-        let mut dep = npm.parse_arg(arg).unwrap();
-        dep.foreign = engine::foreign_by_settings(&dep, &npm, root.path());
-        let report = engine::check(dep, &config, &npm, &net);
+        let mut dep = ecosystem.parse_arg(arg).unwrap();
+        dep.foreign = engine::foreign_by_settings(&dep, ecosystem, root.path());
+        let report = engine::check(dep, &config, ecosystem, &net);
         let rule = &report.dependencies[0].finding.rule;
         assert_eq!(rule == "source-not-assessed", foreign, "{arg}");
         assert_eq!(fetch.requests().is_empty(), foreign, "{arg}");

@@ -158,7 +158,7 @@ taka check npm @scope/name@1.2.3
 taka check pypi requests==2.32.0
 ```
 
-A reference without a version is refused. The configuration of the current directory applies (or `--config`), and its package-manager settings. The last line is
+A reference without a version is refused. The configuration of the current directory applies (or `--config`), and its package-manager settings, a `Cargo.toml`'s `[patch]` and `[replace]` included. The last line is
 `OK to download` or `Do not download: <reason>`. When something was not assessed, as for
 every Docker image, it says so: `OK to download (not assessed: exploited, malicious,
 vulnerabilities)`. The exit code, without `--exit-code`, does not tell the two apart: `0`

@@ -101,7 +101,8 @@ impl Ecosystem for Cargo {
     }
 
     fn settings(&self) -> &'static [&'static str] {
-        &[".cargo/config.toml", ".cargo/config"]
+        // The manifest for its `[patch]` and `[replace]`.
+        &[".cargo/config.toml", ".cargo/config", files::MANIFEST]
     }
 
     fn declare(&self, dep: &Dependency) -> Option<(&'static str, String)> {

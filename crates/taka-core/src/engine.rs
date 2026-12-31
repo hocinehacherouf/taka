@@ -156,9 +156,12 @@ pub fn foreign_by_settings(
         return None;
     }
     let (name, content) = ecosystem.declare(dep)?;
-    files.push(extracted(Path::new(name), Ok(content)));
+    // Below the root, so that what holds there holds for it, and in a directory no file can
+    // be in, so that it is never taken for the project's own manifest.
+    let path = Path::new("\0check").join(name);
+    files.push(extracted(&path, Ok(content)));
     ecosystem.pair(&mut files);
-    let declared = files.iter().find(|file| file.path == Path::new(name));
+    let declared = files.iter().find(|file| file.path == path);
     match declared.and_then(|file| file.dependencies.as_deref().ok()) {
         Some([declared]) => declared.foreign.clone(),
         // Not read back: the name is not sent.

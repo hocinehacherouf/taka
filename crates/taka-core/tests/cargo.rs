@@ -526,9 +526,10 @@ fn relocks_refuses() {
         ("`>=1.0.1, <3`, which admits 1.0.1 but not 1.0.0", |w| {
             w.declared = Ok(vec!["1", ">=1.0.1, <3"])
         }),
-        ("no declaration of p admits 1.0.0", |w| {
-            w.declared = Ok(vec!["^2"])
-        }),
+        (
+            "Cargo.toml requires `^2`, which does not admit 1.0.1; change that requirement first",
+            |w| w.declared = Ok(vec!["^2"]),
+        ),
         // The crate a renamed requirement is on is `package`, not its name.
         ("", |w| {
             w.e["deps"][0]["name"] = json!("q");
@@ -544,12 +545,14 @@ fn relocks_refuses() {
             }
         }),
         ("unread manifest", |w| w.declared = Err("unread manifest")),
-        ("`=1.0.0`, which does not admit 1.0.1", |w| {
-            w.declared = Ok(vec!["=1.0.0"])
-        }),
-        ("`one`, which does not parse", |w| {
-            w.declared = Ok(vec!["one"])
-        }),
+        (
+            "Cargo.toml requires `=1.0.0`, which does not admit 1.0.1; change that requirement first",
+            |w| w.declared = Ok(vec!["=1.0.0"]),
+        ),
+        (
+            "Cargo.toml requires `one`, which does not parse; change that requirement first",
+            |w| w.declared = Ok(vec!["one"]),
+        ),
         ("p 1.0.1 is not in the index", |w| drop(w.p.pop())),
         ("p 1.0.1 is yanked", |w| w.p[1]["yanked"] = json!(true)),
         ("p 1.0.0 is not in the index", |w| drop(w.p.remove(0))),
@@ -663,7 +666,9 @@ fn relocks_refuses() {
             let error = result.expect_err(why);
             assert!(error.contains(why), "{error}, not {why}");
             let command = "; run cargo update -p p@1.0.0 --precise 1.0.1";
-            assert!(error.ends_with(command), "{error}");
+            // Cargo cannot do an update a manifest keeps out either.
+            let manifest = why.ends_with("requirement first");
+            assert_eq!(!error.ends_with(command), manifest, "{error}");
         }
     }
 }

@@ -11,8 +11,8 @@ use serde::Deserialize;
 use crate::ecosystem::{Change, Ecosystem, ExtractedFile, Net};
 use crate::fetch::{Method, Request, SourceError, check_status, transport_error};
 use crate::model::{
-    DateOrigin, Dated, Dependency, EcosystemId, NO_RELEASE_DATE, PinSource, Reference, Release,
-    Signal,
+    DateOrigin, Dated, Declared, Dependency, EcosystemId, NO_RELEASE_DATE, PinSource, Reference,
+    Release, Signal,
 };
 use crate::parse::{MAX_BYTES, MAX_LOCKFILE_BYTES, made_of};
 use crate::version::VersionOrder;
@@ -239,6 +239,31 @@ fn unchanged(dep: &Dependency, lock: &str, version: &str, net: &Net) -> Result<(
     Ok(())
 }
 
+/// The requirement of a manifest that keeps `dep` from `version`: no cargo command changes that.
+fn held_back_by(dep: &Dependency, version: &str) -> Option<String> {
+    let declared = dep.locked.as_ref()?.declared.as_ref().ok()?;
+    let old = semver::Version::parse(dep.reference.version.as_deref()?).ok()?;
+    let new = semver::Version::parse(version).ok()?;
+    let change = |declared: &Declared, why: &str| {
+        let (path, text) = (declared.path.display(), &declared.requirement);
+        format!("{path} requires `{text}`, which {why}; change that requirement first")
+    };
+    let outside = format!("does not admit {new}");
+    // A declaration that admits neither version is another entry's, unless all of them do.
+    let mut ours = false;
+    for one in declared {
+        let Ok(wanted) = requirement(&one.requirement) else {
+            return Some(change(one, "does not parse"));
+        };
+        match (wanted.matches(&old), wanted.matches(&new)) {
+            (true, false) => return Some(change(one, &outside)),
+            (old, new) => ours |= old || new,
+        }
+    }
+    let first = declared.first().filter(|_| !ours);
+    first.map(|one| change(one, &outside))
+}
+
 /// `why` taka does not write the update, and the command that does it.
 fn with_command(dep: &Dependency, version: &str, why: String) -> String {
     let old = dep.reference.version.as_deref().unwrap_or_default();
@@ -430,6 +455,9 @@ impl Ecosystem for Cargo {
         version: &str,
         net: &Net,
     ) -> Result<(), String> {
+        if let Some(why) = held_back_by(dep, version) {
+            return Err(why);
+        }
         unchanged(dep, lock, version, net).map_err(|why| with_command(dep, version, why))
     }
 }

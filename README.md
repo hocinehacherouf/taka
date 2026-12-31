@@ -40,7 +40,8 @@ private registries.
 taka writes `Cargo.lock`, without running cargo, for updates that the requirement in
 `Cargo.toml` already allows and that change no other package: the version, the checksum and the
 lines that name them. About half of in-range updates pass today (measured: 47% to the newest
-version, 62% to the next). The rest is skipped with the reason and the cargo command.
+version, 62% to the next). The rest is skipped with the reason. When a requirement in
+`Cargo.toml` is what keeps the version out, change it first; other skips name the cargo command.
 
 - `Cargo.toml` is never written: an update outside its requirement is left out.
 - A new version often needs a locked dependency to move with it (`serde` with `serde_derive`,

@@ -153,7 +153,8 @@ The reasons include:
 - the new line would not read back as this dependency and version (the text on the line
   is not the reference);
 - two dependencies share the line: neither is edited;
-- a Cargo update that `Cargo.lock` alone cannot take, with the cargo command that does it
+- a Cargo update that `Cargo.lock` alone cannot take, with the cargo command to run, or, when
+  a requirement in `Cargo.toml` keeps the version out, the file and requirement to change first
   (see [Writing `Cargo.lock`](../README.md#writing-cargolock)), and one of a dependency
   without a lock file;
 - two updates of one lock file that are not safe together: the first is kept;

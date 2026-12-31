@@ -17,6 +17,7 @@ use taka_core::model::{
 use taka_core::npm::Npm;
 use taka_core::plan;
 use taka_core::policy::{Action, Verdict};
+use taka_core::pypi::Pypi;
 use taka_core::report::{DependencyReport, Report};
 use taka_core::version::{UpdateType, VersionOrder};
 
@@ -529,16 +530,23 @@ fn check_follows_the_settings_of_the_root() {
             "Cargo.toml",
             "[patch.crates-io]\nacme_internal = { git = \"https://example.com/a\" }\n",
         ),
+        (
+            "pyproject.toml",
+            "[tool.uv.sources]\nPrivate_Thing = { git = \"https://example.com/p\" }\nsibling = { workspace = true }\n",
+        ),
     ] {
         fs::write(root.path().join(path), content).unwrap();
     }
     let config = config::load(root.path(), None).unwrap();
     let npm = Npm::default();
-    let cases: [(&dyn Ecosystem, &str, bool); 4] = [
+    let cases: [(&dyn Ecosystem, &str, bool); 7] = [
         (&npm, "@acme/secret@1.0.0", true),
         (&npm, "left-pad@1.0.0", false),
         (&Cargo, "acme_internal@1.0.0", true),
         (&Cargo, "serde@1.0.0", false),
+        (&Pypi, "private-thing==1.0.0", true),
+        (&Pypi, "sibling==1.0.0", true),
+        (&Pypi, "requests==2.32.0", false),
     ];
     for (ecosystem, arg, foreign) in cases {
         let fetch = answers_with("http/osv", &[]);

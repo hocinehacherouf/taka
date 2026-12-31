@@ -61,6 +61,11 @@ pub trait Ecosystem: Sync {
     fn settings(&self) -> &'static [&'static str] {
         &[]
     }
+    /// Why `file`, one of `settings`, takes `name` from elsewhere than its public registry.
+    fn routed(&self, name: &str, file: &ExtractedFile) -> Option<String> {
+        let mut declared = file.dependencies.iter().flatten();
+        declared.find_map(|dep| dep.foreign.clone().filter(|_| dep.name == name))
+    }
     /// A manifest that declares `dep` alone, as its file name and content.
     fn declare(&self, _dep: &Dependency) -> Option<(&'static str, String)> {
         None

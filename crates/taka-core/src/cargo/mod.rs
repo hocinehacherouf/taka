@@ -105,6 +105,16 @@ impl Ecosystem for Cargo {
         &[".cargo/config.toml", ".cargo/config", files::MANIFEST]
     }
 
+    fn routed(&self, name: &str, file: &ExtractedFile) -> Option<String> {
+        // Cargo takes `a_b` for the crate `a-b`.
+        let key = |name: &str| name.replace('_', "-");
+        let mut declared = file.dependencies.iter().flatten();
+        declared.find_map(|dep| {
+            let foreign = dep.foreign.clone();
+            foreign.filter(|_| key(&dep.name) == key(name))
+        })
+    }
+
     fn declare(&self, dep: &Dependency) -> Option<(&'static str, String)> {
         let version = dep.reference.version.as_deref()?;
         // `parse_arg` let neither hold a quote.

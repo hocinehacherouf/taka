@@ -161,7 +161,15 @@ pub fn foreign_by_settings(
     let path = Path::new("\0check").join(name);
     files.push(extracted(&path, Ok(content)));
     ecosystem.pair(&mut files);
-    let declared = files.iter().find(|file| file.path == path);
+    let (declared, settings): (Vec<_>, Vec<_>) = files.iter().partition(|file| file.path == path);
+    let routed = settings.iter();
+    if let Some(why) = routed
+        .filter_map(|file| ecosystem.routed(&dep.name, file))
+        .next()
+    {
+        return Some(why);
+    }
+    let declared = declared.first();
     match declared.and_then(|file| file.dependencies.as_deref().ok()) {
         Some([declared]) => declared.foreign.clone(),
         // Not read back: the name is not sent.

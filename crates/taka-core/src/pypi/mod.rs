@@ -114,6 +114,16 @@ impl Ecosystem for Pypi {
         &ROOT_SETTINGS
     }
 
+    fn routed(&self, name: &str, file: &ExtractedFile) -> Option<String> {
+        let manifest = file_name(&file.path) == MANIFEST;
+        // A source of the project's own is not on PyPI either.
+        if manifest && project::sourced(&file.content, name) {
+            return Some(FOREIGN.into());
+        }
+        let mut declared = file.dependencies.iter().flatten();
+        declared.find_map(|dep| dep.foreign.clone().filter(|_| dep.name == name))
+    }
+
     fn declare(&self, dep: &Dependency) -> Option<(&'static str, String)> {
         let version = dep.reference.version.as_deref()?;
         Some(("requirements.txt", format!("{}=={version}\n", dep.name)))

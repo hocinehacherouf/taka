@@ -59,6 +59,10 @@ cargo test --workspace --locked
 cargo deny check advisories licenses sources  # taka's own dependencies, see deny.toml
 ```
 
+CI also runs the referee, `scripts/referee-cargo.sh <taka binary>`: real cargo must accept the
+`Cargo.lock` that taka writes for `crates/taka-core/tests/fixtures/referee/cargo` and leave it
+byte for byte (it needs the network and `jq`).
+
 A report snapshot lives in `crates/taka-core/tests/snapshots/`. When a test shows a change
 you meant to make, read the diff and accept it with `cargo insta accept`
 (`cargo install cargo-insta` if missing).

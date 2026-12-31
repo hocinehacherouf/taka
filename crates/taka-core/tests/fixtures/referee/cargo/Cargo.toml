@@ -1,0 +1,17 @@
+[package]
+name = "referee"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+# Its own root: not a member of the taka workspace.
+[workspace]
+
+[dependencies]
+cfg-if = "1"
+itoa = "1"
+memchr = "2"
+once_cell = "1"
+ryu = "1"
+scopeguard = "1"
+unicode-ident = "1"

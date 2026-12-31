@@ -845,11 +845,17 @@ fn a_paired_entry_keeps_every_declaration() {
         "{}[[package]]\nname = \"two\"\nversion = \"2.0.0\"\n{io}\n",
         lock.replace("[\"two\"]", "[\"two 1.0.0\", \"two 2.0.0\"]")
     );
+    // Members the lock file does not have yet: cargo would add them.
+    let rooted = format!("{workspace}[package]\nname = \"root\"\n");
+    let globbed = "[workspace]\nmembers = [\"a\", \"b\", \"crates/*\"]\n";
+    let excluding = format!("{globbed}exclude = [\"crates/c\"]\n");
+    let new = member("c", "");
+    let pinned = member("c", "two = \"=1.0.0\"\n");
     // The files that differ from a sound workspace, then what is declared, or why that is not
     // known.
     type Asked<'a> = Result<&'a [(&'a str, &'a str)], &'a str>;
     type Case<'a> = (&'a [(&'a str, &'a str)], Asked<'a>);
-    let cases: [Case; 14] = [
+    let cases: [Case; 18] = [
         (&[], Ok(&[("a", "1.0"), ("b", ">=1.0")])),
         (
             &[
@@ -890,6 +896,19 @@ fn a_paired_entry_keeps_every_declaration() {
                 ("Cargo.lock", &helped),
             ],
             Err("`helper` was not read"),
+        ),
+        (&[("Cargo.toml", &rooted)], Err("`root` is not in the lock")),
+        (
+            &[("Cargo.toml", globbed), ("crates/c/Cargo.toml", &new)],
+            Err("`c` is not in the lock"),
+        ),
+        (
+            &[("Cargo.toml", globbed), ("crates/c/Cargo.toml", &pinned)],
+            Err("`c` is not in the lock"),
+        ),
+        (
+            &[("Cargo.toml", &excluding), ("crates/c/Cargo.toml", &new)],
+            Ok(&[("a", "1.0"), ("b", ">=1.0")]),
         ),
     ];
     for (changed, want) in cases {

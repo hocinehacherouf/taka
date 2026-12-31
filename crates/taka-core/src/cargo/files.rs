@@ -4,9 +4,11 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use globset::GlobSet;
 use serde::Deserialize;
 use toml::{Spanned, Value};
 
+use crate::discovery::ignore_set;
 use crate::ecosystem::{ByName, ExtractedFile, by_name, lock_not_read};
 use crate::model::{Declared, Dependency, EcosystemId, Location, LockEntry, PinSource, Reference};
 use crate::parse::{Lines, inside, toml_document};
@@ -340,6 +342,36 @@ fn package_name(content: &str) -> Option<String> {
     name.as_str().map(String::from)
 }
 
+/// What a workspace's `members` and `exclude` say.
+struct Listed {
+    members: GlobSet,
+    excluded: BTreeSet<PathBuf>,
+}
+
+impl Listed {
+    fn read(dir: &Path, workspace: &Value) -> Self {
+        let paths = |key: &str| -> Vec<String> {
+            let all = workspace.get(key).and_then(Value::as_array);
+            let all = all.into_iter().flatten().filter_map(Value::as_str);
+            all.map(|p| p.trim_start_matches("./").trim_end_matches('/').into())
+                .collect()
+        };
+        let excluded = paths("exclude");
+        Self {
+            // A pattern that does not compile is one cargo refuses too.
+            members: ignore_set(&paths("members"), &mut Vec::new()),
+            excluded: excluded.iter().filter_map(|p| inside(dir, p)).collect(),
+        }
+    }
+
+    /// Whether the workspace at `root` takes the manifest of `dir` in by its path.
+    fn has(&self, root: &Path, dir: &Path) -> bool {
+        let under = dir.strip_prefix(root);
+        under.is_ok_and(|under| self.members.is_match(under))
+            && !dir.ancestors().any(|dir| self.excluded.contains(dir))
+    }
+}
+
 /// The names of the packages a lock file has no source for, its workspace, and whether it
 /// lists a patch it does not use.
 fn members(content: &str) -> (BTreeSet<String>, bool) {
@@ -417,8 +449,8 @@ pub(super) fn pair(files: &mut [ExtractedFile]) {
     let mut replaced = Vec::new();
     let mut overridden = Vec::new();
     let mut elsewhere = Elsewhere::default();
-    // The directories of the manifests that start a workspace.
-    let mut roots = BTreeSet::new();
+    // The directories of the manifests that start a workspace, with what each lists.
+    let mut roots = BTreeMap::new();
     let mut packages = BTreeSet::new();
     // The directories of the manifests that could not be read.
     let mut unread = Vec::new();
@@ -437,8 +469,8 @@ pub(super) fn pair(files: &mut [ExtractedFile]) {
             elsewhere.read(&dir, &file.content);
             packages.extend(package_name(&file.content));
             let manifest = toml_document::<toml::Table>(&file.content);
-            if manifest.is_ok_and(|m| m.contains_key("workspace")) {
-                roots.insert(dir.clone());
+            if let Some(workspace) = manifest.ok().and_then(|mut m| m.remove("workspace")) {
+                roots.insert(dir.clone(), Listed::read(&dir, &workspace));
             }
             if file.dependencies.is_err() {
                 unread.push(dir.clone());
@@ -510,11 +542,16 @@ pub(super) fn pair(files: &mut [ExtractedFile]) {
         let dir = dir_of(&file.path);
         let name = package_name(&file.content);
         // Nothing above the nearest workspace speaks for this manifest.
-        let root = dir.ancestors().find(|above| roots.contains(*above));
+        let root = dir.ancestors().find(|above| roots.contains_key(*above));
         let within = |above: &&Path| root.is_none_or(|root| above.starts_with(root));
         let lock = dir.ancestors().take_while(within).find_map(|above| {
             let (lock, (members, _)) = locks.get(above)?;
-            let covers = above == dir || name.as_ref().is_some_and(|n| members.contains(n));
+            // One the lock file does not have yet counts: cargo would add it.
+            let listed = roots
+                .get(above)
+                .is_some_and(|listed| listed.has(above, &dir));
+            let covers =
+                above == dir || listed || name.as_ref().is_some_and(|n| members.contains(n));
             covers.then_some(*lock)
         });
         if let Some(lock) = lock {
@@ -583,6 +620,7 @@ pub(super) fn pair(files: &mut [ExtractedFile]) {
         let missing = members.iter().find(|member| {
             away[index].contains(*member) || !bound.is_some_and(|names| names.contains(*member))
         });
+        let added = bound.and_then(|names| names.difference(members).next());
         // One above may be the workspace's and patch it.
         let above_or_under = |u: &PathBuf| u.starts_with(dir) || dir.starts_with(u);
         let incomplete = if unread.iter().any(above_or_under) {
@@ -591,15 +629,17 @@ pub(super) fn pair(files: &mut [ExtractedFile]) {
             Some(format!(
                 "the manifest of `{member}` was not read for this lock file"
             ))
+        } else if let Some(added) = added {
+            Some(format!("`{added}` is not in the lock file"))
         } else {
             unused.then(|| "the lock file has an unused patch".into())
         };
-        // Of any package: the graph check does not model them.
-        let near = |d: &PathBuf| d.starts_with(dir) || dir.starts_with(d);
         // The lock keeps the source crates.io, but cargo reads the packages elsewhere.
         let mirrored = replaced.iter().any(|r| dir.starts_with(r));
         let incomplete =
             incomplete.or_else(|| mirrored.then(|| "a configuration may replace crates.io".into()));
+        // Of any package: the graph check does not model them.
+        let near = |d: &PathBuf| d.starts_with(dir) || dir.starts_with(d);
         let patched = elsewhere.overrides.iter().any(near);
         let incomplete =
             incomplete.or_else(|| patched.then(|| "a package is patched or replaced".into()));

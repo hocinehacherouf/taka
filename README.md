@@ -52,16 +52,18 @@ newest such version that fits, among the 20 newest that do, and need not be the 
 `cargo update` takes. With the presets,
 a version with any known advisory never enters, even when the locked one has the same advisory,
 nor does one younger than the cooldown. Neither does a yanked one, or one that needs a newer Rust
-than the `rust-version` the project declares. `--accept` does not reach the entering versions. A
-policy that extends no preset and has no `on: current` rule that allows them lets nothing enter.
+than the `rust-version` the project declares. A version that the report holds back for a direct
+dependency does not enter through the update of another package either. `--accept` does not reach
+the entering versions. A policy that extends no preset and has no `on: current` rule that allows
+them lets nothing enter.
 
 An update is skipped, with the reason, when no allowed version fits, when more than 20 packages
 would have to move or be added, or when a package that does not move holds another back. The
 reason comes with the cargo command that does the update when there is one to propose: not when
-the policy or `rust-version` is why. When a requirement in `Cargo.toml` is what keeps the version
-out, change it first: `Cargo.toml` is never written, and the newest allowed version that its
-requirement admits is proposed. When there is none, the newest allowed one is reported and left
-out.
+the policy or `rust-version` is why, nor when a source failed to answer. When a requirement in
+`Cargo.toml` is what keeps the version out, change it first: `Cargo.toml` is never written, and
+the newest allowed version that its requirement admits is proposed. When there is none, the newest
+allowed one is reported and left out.
 
 No `Cargo.lock` is written, for any of its packages, when:
 
@@ -72,7 +74,7 @@ No `Cargo.lock` is written, for any of its packages, when:
   above the scanned directory is not read, see below), and likewise `paths` or `include`;
 - a package that the lock file has from a path is not a member of the workspace;
 - the lock file is in format 1 or 2, or is not byte for byte what taka would write back;
-- it has more than 2,000 packages, or is larger than 4 MiB;
+- it has more than 2,000 packages, or would have, or is larger than 4 MiB;
 - a manifest or the index answer for a locked package cannot be read, or the lock file is already
   out of date with its manifests.
 

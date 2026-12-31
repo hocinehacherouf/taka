@@ -8,6 +8,7 @@ use serde::Deserialize;
 
 use super::{NOT_NPM, dependency, directory, inside};
 use crate::model::Dependency;
+use crate::parse::Lines;
 
 const NO_LOCK: &str = "no lockfile: the version in use is not known";
 
@@ -16,23 +17,6 @@ pub(super) struct Declared {
     pub name: String,
     spec: String,
     pub line: u32,
-}
-
-/// Where each line of a text starts, to place many borrowed keys without reading it again.
-pub(super) struct Lines<'a>(&'a str, Vec<usize>);
-
-impl<'a> Lines<'a> {
-    pub fn new(content: &'a str) -> Self {
-        let ends = content.match_indices('\n').map(|(at, _)| at);
-        Lines(content, ends.collect())
-    }
-
-    /// The 1-based line of `part`, which is borrowed from the content.
-    pub fn of(&self, part: &str) -> u32 {
-        let offset = part.as_ptr() as usize - self.0.as_ptr() as usize;
-        let line = 1 + self.1.partition_point(|end| *end < offset);
-        u32::try_from(line).unwrap_or(u32::MAX)
-    }
 }
 
 /// What the manifest installs. `peerDependencies` are asked of the host, not installed.

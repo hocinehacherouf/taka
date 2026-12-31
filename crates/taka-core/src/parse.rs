@@ -6,7 +6,6 @@ use std::path::Path;
 
 pub(crate) const MAX_BYTES: u64 = 1024 * 1024;
 /// For the lock file of a package manager.
-#[allow(dead_code)] // For the package ecosystems, whose files are not read yet.
 pub(crate) const MAX_LOCKFILE_BYTES: u64 = 32 * 1024 * 1024;
 
 /// A text file of at most 1 MiB. What is refused is an `InvalidData` error.
@@ -48,20 +47,37 @@ pub(crate) fn yaml_documents<T: serde::de::DeserializeOwned>(
 }
 
 /// The `toml` crate bounds nesting. `toml::Spanned` gives the place of a value, as a byte
-/// range that [`line_at`] turns into a line.
-#[allow(dead_code)] // For the package ecosystems, whose files are not read yet.
+/// range that [`Lines`] turns into a line.
 pub(crate) fn toml_document<T: serde::de::DeserializeOwned>(content: &str) -> Result<T, String> {
     toml::from_str(content).map_err(|error| match error.span() {
-        Some(at) => format!("line {}: {}", line_at(content, at.start), error.message()),
+        Some(at) => format!(
+            "line {}: {}",
+            Lines::new(content).at(at.start),
+            error.message()
+        ),
         None => error.message().into(),
     })
 }
 
-/// The 1-based line of the byte at `offset`.
-pub(crate) fn line_at(content: &str, offset: usize) -> u32 {
-    let before = content.as_bytes().iter().take(offset);
-    let line = 1 + before.filter(|byte| **byte == b'\n').count();
-    u32::try_from(line).unwrap_or(u32::MAX)
+/// Where each line of a text ends, to place many entries without reading it again for each.
+pub(crate) struct Lines<'a>(&'a str, Vec<usize>);
+
+impl<'a> Lines<'a> {
+    pub fn new(content: &'a str) -> Self {
+        let ends = content.match_indices('\n').map(|(at, _)| at);
+        Lines(content, ends.collect())
+    }
+
+    /// The 1-based line of the byte at `offset`.
+    pub fn at(&self, offset: usize) -> u32 {
+        let line = 1 + self.1.partition_point(|end| *end < offset);
+        u32::try_from(line).unwrap_or(u32::MAX)
+    }
+
+    /// The 1-based line of `part`, which is borrowed from the content.
+    pub fn of(&self, part: &str) -> u32 {
+        self.at(part.as_ptr() as usize - self.0.as_ptr() as usize)
+    }
 }
 
 /// Whether `s` is not empty and holds only ASCII letters, digits and `extra`.

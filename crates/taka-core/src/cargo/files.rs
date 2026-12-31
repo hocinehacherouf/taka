@@ -8,7 +8,7 @@ use toml::{Spanned, Value};
 
 use crate::ecosystem::ExtractedFile;
 use crate::model::{Dependency, EcosystemId, Location, PinSource, Reference};
-use crate::parse::{line_at, toml_document};
+use crate::parse::{Lines, toml_document};
 
 pub(super) const MANIFEST: &str = "Cargo.toml";
 pub(super) const LOCK: &str = "Cargo.lock";
@@ -96,6 +96,7 @@ pub(super) fn lockfile(
             direct.insert((name, version, source.map(without_commit)));
         }
     }
+    let lines = Lines::new(content);
     let found = lock.package.iter().filter_map(|package| {
         if own(&package) {
             return None;
@@ -104,7 +105,7 @@ pub(super) fn lockfile(
         let source = package.source.as_deref().unwrap_or_default();
         let name = package.name.get_ref().as_str();
         let version = package.version.as_str();
-        let line = line_at(content, package.name.span().start);
+        let line = lines.at(package.name.span().start);
         let mut dep = dependency(name, path, line);
         dep.raw = version.into();
         dep.reference.version = Some(version.into());
@@ -229,6 +230,7 @@ pub(super) fn manifest(path: &Path, content: &str) -> Result<Vec<Dependency>, St
     let rest: Manifest = toml_document(content)?;
     let dir = path.parent().unwrap_or(Path::new(""));
     let tables = [top].into_iter().chain(rest.target.into_values());
+    let lines = Lines::new(content);
     let found = tables
         .chain(rest.workspace)
         .flat_map(|t| [t.dependencies, t.dev, t.build])
@@ -247,7 +249,7 @@ pub(super) fn manifest(path: &Path, content: &str) -> Result<Vec<Dependency>, St
             }
             let name = text("package").unwrap_or(key.get_ref());
             let requirement = spec.as_str().or_else(|| text("version"));
-            let mut dep = dependency(name, path, line_at(content, key.span().start));
+            let mut dep = dependency(name, path, lines.at(key.span().start));
             dep.raw = requirement.unwrap_or_default().into();
             let exact = dep.raw.trim().strip_prefix('=').map(str::trim);
             let exact = exact.filter(|v| semver::Version::parse(v).is_ok());

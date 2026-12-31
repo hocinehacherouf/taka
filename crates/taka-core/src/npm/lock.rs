@@ -6,8 +6,8 @@ use std::path::Path;
 use serde::Deserialize;
 use serde::de::IgnoredAny;
 
-use super::manifest::Lines;
 use super::{Lock, NOT_NPM, dependency, directory, file_name, inside, is_public};
+use crate::parse::Lines;
 
 const MODULES: &str = "node_modules/";
 

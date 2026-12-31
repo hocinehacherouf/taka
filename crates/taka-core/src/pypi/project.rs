@@ -9,7 +9,7 @@ use toml::Spanned;
 use super::{FOREIGN, LOCK, MANIFEST, declared, dependency, file_name, normalise, unresolve};
 use crate::ecosystem::ExtractedFile;
 use crate::model::{Dependency, Location, PinSource};
-use crate::parse::{line_at, toml_document};
+use crate::parse::{Lines, toml_document};
 
 const REGISTRY: &str = "https://pypi.org/simple";
 
@@ -95,13 +95,14 @@ fn declarations(
         .chain(project.optional_dependencies.values())
         .chain(manifest.dependency_groups.values());
     let mut found = Vec::new();
+    let lines = Lines::new(content);
     for value in lists.flatten() {
         let Some(text) = value.get_ref().as_str() else {
             continue;
         };
         let location = Location {
             path: path.into(),
-            line: line_at(content, value.span().start),
+            line: lines.at(value.span().start),
         };
         let mut dep = declared(text.trim(), location);
         let mut own = own_name.as_ref() == Some(&dep.name);
@@ -249,10 +250,11 @@ pub(super) fn lock(path: &Path, content: &str) -> Result<Vec<Dependency>, String
         versions.push(edge.version.as_deref());
     }
     let mut found = Vec::new();
+    let lines = Lines::new(content);
     for package in lock.package.iter().filter(|p| p.own(directory).is_none()) {
         let location = Location {
             path: path.into(),
-            line: line_at(content, package.name.span().start),
+            line: lines.at(package.name.span().start),
         };
         let name = package.name.get_ref();
         let version = package.version.as_deref();

@@ -219,6 +219,7 @@ fn dependency(name: &str, raw: &str, location: Option<Location>) -> Dependency {
         transitive: false,
         unresolved_reason: None,
         foreign: None,
+        locked: None,
     }
 }
 

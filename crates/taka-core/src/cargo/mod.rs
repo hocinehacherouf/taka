@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use serde::Deserialize;
 
-use crate::ecosystem::{Ecosystem, ExtractedFile, Net};
+use crate::ecosystem::{Change, Ecosystem, ExtractedFile, Net};
 use crate::fetch::{Method, Request, SourceError, check_status, transport_error};
 use crate::model::{
     DateOrigin, Dated, Dependency, EcosystemId, NO_RELEASE_DATE, PinSource, Reference, Release,
@@ -143,6 +143,7 @@ impl Ecosystem for Cargo {
             transitive: false,
             unresolved_reason: None,
             foreign: None,
+            locked: None,
         })
     }
 
@@ -190,5 +191,15 @@ impl Ecosystem for Cargo {
             _ => files::MANIFEST,
         };
         Err(format!("taka does not write {file} yet"))
+    }
+
+    fn relock(
+        &self,
+        dep: &Dependency,
+        lock: &str,
+        version: &str,
+        pin: Option<&str>,
+    ) -> Result<Vec<Change>, String> {
+        files::relock(dep, lock, version, pin)
     }
 }

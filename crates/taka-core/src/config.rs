@@ -520,6 +520,7 @@ mod tests {
             transitive: false,
             unresolved_reason: None,
             foreign: None,
+            locked: None,
         };
         for name in ["balanced", "strict"] {
             for (scope, key) in [

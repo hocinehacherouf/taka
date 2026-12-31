@@ -1,0 +1,9 @@
+[package]
+name = "golden"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+itoa = "1"
+itoa04 = { package = "itoa", version = "0.4" }
+serde_json = "1"

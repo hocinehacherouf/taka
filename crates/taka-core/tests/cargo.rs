@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use taka_core::cargo::Cargo;
 use taka_core::config;
 use taka_core::discovery::discover;
-use taka_core::ecosystem::{Ecosystem, Env, Net};
+use taka_core::ecosystem::{Change, Ecosystem, Env, Net};
 use taka_core::engine::{self, Mode};
 use taka_core::fetch::FixtureFetch;
 use taka_core::model::{Dependency, Signal};
@@ -277,6 +277,223 @@ fn manifests_and_lock_files_are_paired() {
     engine::run(repo.path(), &config, &[&Cargo], &net, Mode::Plan);
     assert_not_sent(&fetch, "acme");
     assert_not_sent(&fetch, "secret");
+}
+
+/// The dependency `name` at `version`, as the lock file alone reads.
+fn locked(lock: &str, name: &str, version: &str) -> Dependency {
+    let found = Cargo.extract(Path::new("Cargo.lock"), lock).unwrap();
+    let mut found = found.into_iter();
+    let dep = |d: &Dependency| d.name == name && d.reference.version.as_deref() == Some(version);
+    found.find(dep).unwrap()
+}
+
+/// `lock` with the changed lines, each keeping its ending.
+fn applied(lock: &str, changes: &[Change]) -> String {
+    let mut lines: Vec<String> = lock.split_inclusive('\n').map(Into::into).collect();
+    for change in changes {
+        let line = &mut lines[change.line as usize - 1];
+        assert_eq!(line.trim_end_matches(['\r', '\n']), change.before);
+        line.replace_range(..change.before.len(), &change.after);
+    }
+    lines.concat()
+}
+
+#[test]
+fn relock_writes_what_cargo_writes() {
+    for case in ["plain", "two-versions", "changed-requirement"] {
+        let dir = fixtures("relock").join(case);
+        let read = |path: &str| fs::read_to_string(dir.join(path)).unwrap();
+        let (lock, after) = (read("before/Cargo.lock"), read("after.lock"));
+        let update = read("case.txt");
+        let [name, a, b] = update.split_whitespace().collect::<Vec<_>>()[..] else {
+            panic!("{case}: case.txt is not `P A B`");
+        };
+        let checksum = locked(&after, name, b).reference.pin;
+        let changes = Cargo.relock(&locked(&lock, name, a), &lock, b, checksum.as_deref());
+        assert_eq!(applied(&lock, &changes.unwrap()), after, "{case}");
+    }
+}
+
+#[test]
+fn relock_refuses() {
+    let plain = fs::read_to_string(fixtures("relock/plain/before/Cargo.lock")).unwrap();
+    let pin = "f".repeat(64);
+    let package = |version: &str| {
+        format!(
+            "[[package]]\nname = \"p\"\nversion = \"{version}\"\nsource = \"{IO}\"\n\
+             checksum = \"{pin}\"\n\n"
+        )
+    };
+    // `p` locked at each of `versions`, in that order, and the root naming them as `named`.
+    let two = |versions: [&str; 2], named: &str| {
+        let packages = versions.map(package).concat();
+        format!(
+            "version = 4\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\n\
+             dependencies = [\n{named}]\n\n{packages}"
+        )
+    };
+    let relock = |lock: &str, name: &str, a: &str, b: &str, pin: Option<&str>| {
+        Cargo.relock(&locked(lock, name, a), lock, b, pin)
+    };
+    let itoa = |lock: &str, b: &str| relock(lock, "itoa", "1.0.14", b, Some(&pin));
+    let refused = |result: Result<Vec<Change>, String>, why: &str| {
+        let error = result.expect_err(why);
+        assert!(error.contains(why), "{error}, not {why}");
+    };
+
+    let mirror = plain.replace(IO, "registry+https://mirror.example/index");
+    refused(itoa(&mirror, "1.0.15"), "not from crates.io");
+    for not_newer in ["1.0.13", "1.0.14"] {
+        refused(itoa(&plain, not_newer), "is not newer than");
+    }
+    for bad in [None, Some("F".repeat(64)), Some("f".repeat(63))] {
+        let result = relock(&plain, "itoa", "1.0.14", "1.0.15", bad.as_deref());
+        refused(result, "checksum");
+    }
+
+    // Another `p` in the range of the new version: itself, or one a major, minor or patch
+    // away that cargo takes for the same.
+    for [a, other, b] in [
+        ["1.0.0", "1.0.1", "1.0.1"],
+        ["1.0.0", "2.1.0", "2.0.0"],
+        ["0.1.0", "0.2.1", "0.2.0"],
+    ] {
+        let lock = two([a, other], &format!(" \"p {a}\",\n \"p {other}\",\n"));
+        refused(relock(&lock, "p", a, b, Some(&pin)), "is also locked");
+    }
+    // As versions 10.0.0 stays after 2.0.0, as text it does not.
+    let lock = two(["2.0.0", "9.0.0"], " \"p 2.0.0\",\n \"p 9.0.0\",\n");
+    refused(
+        relock(&lock, "p", "9.0.0", "10.0.0", Some(&pin)),
+        "would move",
+    );
+    let lock = two(["0.1.0", "0.2.0"], "");
+    refused(
+        relock(&lock, "p", "0.1.0", "0.3.0", Some(&pin)),
+        "would move",
+    );
+
+    let checksum = "checksum = \"d75a";
+    for (cargo, other) in [
+        ("version = \"1.0.14\"", "version = '1.0.14'"),
+        (checksum, "checksum=\"d75a"),
+        (" \"itoa\",\n", " \"itoa 1.0.14\", \n"),
+    ] {
+        assert!(plain.contains(cargo), "{cargo}");
+        refused(
+            itoa(&plain.replace(cargo, other), "1.0.15"),
+            "cargo's spelling",
+        );
+    }
+
+    // Endings are kept.
+    let lock = plain.replace('\n', "\r\n");
+    let changes = itoa(&lock, "1.0.15").unwrap();
+    let new = applied(&lock, &changes);
+    assert_eq!(new.matches("\r\n").count(), lock.matches('\n').count());
+    assert!(new.contains("version = \"1.0.15\"\r\n"));
+}
+
+#[test]
+fn a_lock_file_with_a_dangling_dependency_is_an_error() {
+    let package = |name: &str, version: &str, rest: &str| {
+        format!("[[package]]\nname = \"{name}\"\nversion = \"{version}\"\n{rest}\n")
+    };
+    let io = format!("source = \"{IO}\"");
+    for (named, read) in [
+        ("p 1.0.0", true),
+        ("p 2.0.0", true),
+        ("gone", false),
+        ("p 3.0.0", false),
+        ("p", false),
+        ("p 1.0.0 (registry+https://mirror.example/index)", false),
+        // A member beside the crate of its name and version is written without a source.
+        ("app 0.1.0", true),
+    ] {
+        let lock = [
+            "version = 4\n".into(),
+            package("app", "0.1.0", &format!("dependencies = [\"{named}\"]")),
+            package("app", "0.1.0", &io),
+            package("p", "1.0.0", &io),
+            package("p", "2.0.0", &io),
+        ]
+        .concat();
+        let found = Cargo.extract(Path::new("Cargo.lock"), &lock);
+        assert_eq!(found.is_ok(), read, "{named}: {found:?}");
+    }
+}
+
+#[test]
+fn a_paired_entry_keeps_every_declaration() {
+    let member =
+        |name: &str, deps: &str| format!("[package]\nname = \"{name}\"\n[dependencies]\n{deps}");
+    let package = |name: &str, rest: &str| {
+        format!("[[package]]\nname = \"{name}\"\nversion = \"1.0.0\"\n{rest}\n")
+    };
+    let io = format!("source = \"{IO}\"");
+    let lock = [
+        "version = 4\n".into(),
+        package("a", "dependencies = [\"two\"]"),
+        package("b", "dependencies = [\"two\"]"),
+        package("deep", &io),
+        package("two", &format!("{io}\ndependencies = [\"deep\"]")),
+    ]
+    .concat();
+    let workspace = "[workspace]\nmembers = [\"a\", \"b\"]\n";
+    let patched = format!("{workspace}[patch.crates-io]\ntwo = {{ path = \"two\" }}\n");
+    let ghost = format!("{lock}{}", package("ghost", ""));
+    let unused = format!("{lock}[[patch.unused]]\nname = \"x\"\nversion = \"1.0.0\"\n");
+    // The files that differ from a sound workspace, and why the declarations are not known.
+    type Case<'a> = (&'a [(&'a str, &'a str)], Option<&'a str>);
+    let cases: [Case; 6] = [
+        (&[], None),
+        (&[("c/Cargo.toml", "=")], Some("could not be read")),
+        (&[("Cargo.lock", &ghost)], Some("`ghost`")),
+        (&[("Cargo.toml", &patched)], Some("patched")),
+        (&[("Cargo.lock", &unused)], Some("unused patch")),
+        // Its own lock file takes `b`'s declarations away from the workspace's.
+        (&[("b/Cargo.lock", &lock)], Some("`b`")),
+    ];
+    for (changed, unknown) in cases {
+        let repo = tempfile::tempdir().unwrap();
+        let sound = [
+            ("Cargo.toml", workspace.to_string()),
+            ("a/Cargo.toml", member("a", "two = \"1.0\"\n")),
+            ("b/Cargo.toml", member("b", "two = \">=1.0\"\n")),
+            ("Cargo.lock", lock.clone()),
+        ];
+        let changed = changed.iter().map(|&(path, text)| (path, text.to_string()));
+        for (path, text) in sound.into_iter().chain(changed) {
+            let path = repo.path().join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        }
+        let config = config::load(repo.path(), None).unwrap();
+        let found = discover(repo.path(), &config, &[&Cargo]).dependencies;
+        let named = |name: &str| found.iter().find(|d| d.name == name).unwrap();
+        assert!(named("deep").locked.is_none());
+        let entry = named("two").locked.as_ref().unwrap();
+        assert_eq!(
+            (entry.at.path.as_path(), entry.at.line),
+            (Path::new("Cargo.lock"), 15)
+        );
+        match unknown {
+            Some(why) => {
+                let reason = entry.declared.as_ref().unwrap_err();
+                assert!(reason.contains(why), "{reason}, not {why}");
+            }
+            None => {
+                let declared = entry.declared.as_ref().unwrap().iter();
+                let declared: Vec<_> = declared
+                    .map(|d| (d.path.to_str().unwrap(), d.requirement.as_str()))
+                    .collect();
+                assert_eq!(
+                    declared,
+                    [("a/Cargo.toml", "1.0"), ("b/Cargo.toml", ">=1.0")]
+                );
+            }
+        }
+    }
 }
 
 fn assert_not_sent(fetch: &FixtureFetch, name: &str) {

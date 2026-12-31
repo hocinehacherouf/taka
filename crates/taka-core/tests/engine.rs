@@ -395,6 +395,7 @@ impl Ecosystem for Stub {
                 transitive: kind == "transitive",
                 unresolved_reason: None,
                 foreign: (kind == "foreign").then(|| "not from the stub registry".into()),
+                locked: None,
             })
         };
         (1..).zip(content.lines()).map(dependency).collect()

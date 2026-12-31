@@ -16,7 +16,7 @@ const CRATES_IO: [&str; 2] = [
     "registry+https://github.com/rust-lang/crates.io-index",
     "sparse+https://index.crates.io/",
 ];
-const FOREIGN: &str = "not from crates.io";
+pub(super) const FOREIGN: &str = "not from crates.io";
 const NO_LOCK: &str = "no lockfile: the version in use is not known";
 const NOT_LOCKED: &str = "not in Cargo.lock";
 
@@ -167,6 +167,8 @@ struct Elsewhere {
     patched: Vec<(PathBuf, String)>,
     /// By a path that leaves the scanned root: a lock file has no source for these.
     outside: Vec<(PathBuf, String)>,
+    /// By any path, wherever it leads: `check` sends none of these names anywhere.
+    local: Vec<String>,
 }
 
 impl Elsewhere {
@@ -188,6 +190,9 @@ impl Elsewhere {
         for table in tables.chain([Some(&file), workspace]).flatten() {
             for kind in ["dependencies", "dev-dependencies", "build-dependencies"] {
                 for (key, spec) in entries(table.get(kind)) {
+                    if spec.get("path").is_some() {
+                        self.local.push(name_of(key, spec));
+                    }
                     if !from_registry_or_git(spec) && leaves_root(dir, spec) {
                         self.outside.push((dir.into(), name_of(key, spec)));
                     }
@@ -198,6 +203,9 @@ impl Elsewhere {
         let patches = entries(file.get("patch"));
         let patches = patches.flat_map(|(_, of)| entries(Some(of)));
         for (key, spec) in patches.chain(entries(file.get("replace"))) {
+            if spec.get("path").is_some() {
+                self.local.push(name_of(key, spec));
+            }
             let outside = leaves_root(dir, spec);
             if outside {
                 self.outside.push((dir.into(), name_of(key, spec)));
@@ -207,6 +215,13 @@ impl Elsewhere {
             }
         }
     }
+}
+
+/// The names a manifest or configuration takes from a path, as `crate_key`s.
+pub(super) fn from_path(content: &str) -> BTreeSet<String> {
+    let mut elsewhere = Elsewhere::default();
+    elsewhere.read(Path::new(""), content);
+    elsewhere.local.iter().map(|name| crate_key(name)).collect()
 }
 
 /// Every declaration but those of the project's own code. A version is known only when the
@@ -280,7 +295,7 @@ fn members(content: &str) -> BTreeSet<String> {
 }
 
 /// Cargo takes `a_b` for the crate `a-b`.
-fn crate_key(name: &str) -> String {
+pub(super) fn crate_key(name: &str) -> String {
     name.replace('_', "-")
 }
 

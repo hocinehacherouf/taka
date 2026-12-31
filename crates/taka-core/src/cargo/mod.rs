@@ -106,12 +106,14 @@ impl Ecosystem for Cargo {
     }
 
     fn routed(&self, name: &str, file: &ExtractedFile) -> Option<String> {
-        // Cargo takes `a_b` for the crate `a-b`.
-        let key = |name: &str| name.replace('_', "-");
+        let key = files::crate_key(name);
+        if files::from_path(&file.content).contains(&key) {
+            return Some(files::FOREIGN.into());
+        }
         let mut declared = file.dependencies.iter().flatten();
         declared.find_map(|dep| {
             let foreign = dep.foreign.clone();
-            foreign.filter(|_| key(&dep.name) == key(name))
+            foreign.filter(|_| files::crate_key(&dep.name) == key)
         })
     }
 

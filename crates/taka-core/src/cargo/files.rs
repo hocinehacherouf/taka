@@ -345,6 +345,11 @@ fn package_name(content: &str) -> Option<String> {
 /// What a workspace's `members` and `exclude` say.
 struct Listed {
     members: GlobSet,
+    /// The members written without a pattern, as directories; None for one outside the root.
+    ///
+    /// shortcut: a member that only a pattern matches and `ignore.paths` hides is not seen.
+    /// Check those too once discovery reports what it ignored.
+    named: Vec<Option<PathBuf>>,
     excluded: BTreeSet<PathBuf>,
 }
 
@@ -357,9 +362,12 @@ impl Listed {
                 .collect()
         };
         let excluded = paths("exclude");
+        let members = paths("members");
+        let named = members.iter().filter(|m| !m.contains(['*', '?', '[']));
         Self {
+            named: named.map(|m| inside(dir, m)).collect(),
             // A pattern that does not compile is one cargo refuses too.
-            members: ignore_set(&paths("members"), &mut Vec::new()),
+            members: ignore_set(&members, &mut Vec::new()),
             excluded: excluded.iter().filter_map(|p| inside(dir, p)).collect(),
         }
     }
@@ -367,8 +375,20 @@ impl Listed {
     /// Whether the workspace at `root` takes the manifest of `dir` in by its path.
     fn has(&self, root: &Path, dir: &Path) -> bool {
         let under = dir.strip_prefix(root);
-        under.is_ok_and(|under| self.members.is_match(under))
-            && !dir.ancestors().any(|dir| self.excluded.contains(dir))
+        under.is_ok_and(|under| self.members.is_match(under)) && !self.excludes(dir)
+    }
+
+    fn excludes(&self, dir: &Path) -> bool {
+        dir.ancestors().any(|dir| self.excluded.contains(dir))
+    }
+
+    /// Whether a member written without a pattern has no manifest among those of `read`.
+    fn misses(&self, read: &BTreeSet<PathBuf>) -> bool {
+        let mut named = self.named.iter();
+        named.any(|dir| match dir {
+            Some(dir) => !read.contains(dir) && !self.excludes(dir),
+            None => true,
+        })
     }
 }
 
@@ -452,6 +472,8 @@ pub(super) fn pair(files: &mut [ExtractedFile]) {
     // The directories of the manifests that start a workspace, with what each lists.
     let mut roots = BTreeMap::new();
     let mut packages = BTreeSet::new();
+    // The directories of all manifests.
+    let mut manifest_dirs = BTreeSet::new();
     // The directories of the manifests that could not be read.
     let mut unread = Vec::new();
     // Those of `elsewhere.outside` a configuration says: Cargo also reads it from above.
@@ -466,6 +488,7 @@ pub(super) fn pair(files: &mut [ExtractedFile]) {
             }
         } else if file.path.ends_with(MANIFEST) {
             let dir = dir_of(&file.path);
+            manifest_dirs.insert(dir.clone());
             elsewhere.read(&dir, &file.content);
             packages.extend(package_name(&file.content));
             let manifest = toml_document::<toml::Table>(&file.content);
@@ -623,7 +646,11 @@ pub(super) fn pair(files: &mut [ExtractedFile]) {
         let added = bound.and_then(|names| names.difference(members).next());
         // One above or under: it may be the workspace's and patch it.
         let near = |d: &PathBuf| d.starts_with(dir) || dir.starts_with(d);
-        let incomplete = if unread.iter().any(near) {
+        // A member that was skipped, as by `ignore.paths`, is not read either.
+        let skipped = roots
+            .get(dir)
+            .is_some_and(|listed| listed.misses(&manifest_dirs));
+        let incomplete = if unread.iter().any(near) || skipped {
             Some("a manifest could not be read".into())
         } else if let Some(member) = missing {
             Some(format!(

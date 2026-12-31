@@ -851,11 +851,15 @@ fn a_paired_entry_keeps_every_declaration() {
     let excluding = format!("{globbed}exclude = [\"crates/c\"]\n");
     let new = member("c", "");
     let pinned = member("c", "two = \"=1.0.0\"\n");
+    // Listed by name, but `ignore.paths` hides it and the lock file does not have it yet.
+    let listing = "[workspace]\nmembers = [\"a\", \"b\", \"c\"]\n";
+    let hidden = "ignore:\n  paths: [\"c/**\"]\n";
+    let left_out = "[workspace]\nmembers = [\"./a\", \"b/\", \"c\"]\nexclude = [\"c\"]\n";
     // The files that differ from a sound workspace, then what is declared, or why that is not
     // known.
     type Asked<'a> = Result<&'a [(&'a str, &'a str)], &'a str>;
     type Case<'a> = (&'a [(&'a str, &'a str)], Asked<'a>);
-    let cases: [Case; 18] = [
+    let cases: [Case; 20] = [
         (&[], Ok(&[("a", "1.0"), ("b", ">=1.0")])),
         (
             &[
@@ -908,6 +912,18 @@ fn a_paired_entry_keeps_every_declaration() {
         ),
         (
             &[("Cargo.toml", &excluding), ("crates/c/Cargo.toml", &new)],
+            Ok(&[("a", "1.0"), ("b", ">=1.0")]),
+        ),
+        (
+            &[
+                (".taka.yaml", hidden),
+                ("Cargo.toml", listing),
+                ("c/Cargo.toml", &new),
+            ],
+            Err("could not be read"),
+        ),
+        (
+            &[("Cargo.toml", left_out)],
             Ok(&[("a", "1.0"), ("b", ">=1.0")]),
         ),
     ];

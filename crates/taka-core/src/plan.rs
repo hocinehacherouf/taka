@@ -433,6 +433,10 @@ fn lock_edit(
                 && alone.location.as_ref() == Some(at)
         })
         .ok_or("the lock file no longer has this entry")?;
+    // `apply` reads the lock file alone and refuses these, whatever a manifest pairs with them.
+    if alone.transitive {
+        return Err("a transitive package is not updated".into());
+    }
     let pin = update.pin.as_deref();
     let also = ecosystem.relock(&alone, text, &proposal.version, pin)?;
     ecosystem.relocks(dep, text, &proposal.version, net)?;

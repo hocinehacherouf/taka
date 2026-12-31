@@ -960,7 +960,7 @@ fn clean_answers() -> FixtureFetch {
             entry["body_file"] = json!(dir.join(file));
         }
     }
-    for name in ["itoa", "serde_json"] {
+    for name in ["itoa", "serde_json", "quote"] {
         index.push(
             json!({"method": "POST", "url": "https://api.osv.dev/v1/query",
             "body_contains": format!("\"{name}\""), "status": 200, "body": "{}"}),
@@ -1130,4 +1130,48 @@ fn a_second_update_sees_the_first() {
     let why = &skipped.reason;
     assert!(why.contains("admits other locked versions"), "{why}");
     assert!(why.ends_with("; run cargo update -p q@1.0.0 --precise 1.0.1"));
+}
+
+/// `itoa` is locked for `serde_json` alone, but an unused `[workspace.dependencies]` line pairs
+/// it: `apply`, which reads the lock file alone, would refuse the whole plan.
+#[test]
+fn a_transitive_entry_paired_with_a_manifest_line_is_left_out() {
+    let repo = tempfile::tempdir().unwrap();
+    let manifest = "[package]\nname = \"golden\"\nversion = \"0.1.0\"\n\n\
+                    [dependencies]\nquote = \"1\"\nserde_json = \"1\"\n\n\
+                    [workspace.dependencies]\nitoa = \"1\"\n";
+    let package = |name: &str, version: &str, checksum: &str, deps: &str| {
+        format!(
+            "\n[[package]]\nname = \"{name}\"\nversion = \"{version}\"\nsource = \"{IO}\"\n\
+             checksum = \"{checksum}\"\n{deps}"
+        )
+    };
+    let other = "a".repeat(64);
+    let quoted = read(&fixtures("relock/changed-requirement/before"), "Cargo.lock");
+    let lock = quoted.replace(" \"quote\",\n", " \"quote\",\n \"serde_json\",\n")
+        + &package(
+            "itoa",
+            "1.0.14",
+            "d75a2a4b1b190afb6f5425f10f6a8f959d2ea0b9c2b1d79553551850539e4674",
+            "",
+        )
+        + &package(
+            "serde_json",
+            "1.0.158",
+            &other,
+            "dependencies = [\n \"itoa\",\n]\n",
+        );
+    fs::write(repo.path().join("Cargo.toml"), manifest).unwrap();
+    fs::write(repo.path().join("Cargo.lock"), &lock).unwrap();
+
+    let plan = planned(repo.path(), &clean_answers(), None);
+    let names: Vec<_> = plan.edits.iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(names, ["quote"], "{:?}", plan.skipped);
+    let skipped: Vec<_> = plan
+        .skipped
+        .iter()
+        .map(|s| (s.name.as_str(), s.reason.as_str()))
+        .collect();
+    assert_eq!(skipped, [("itoa", "a transitive package is not updated")]);
+    assert_eq!(written(repo.path(), &plan).unwrap().len(), 1);
 }

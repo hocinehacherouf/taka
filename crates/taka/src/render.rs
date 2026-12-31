@@ -60,6 +60,7 @@ pub fn terminal(report: &Report) -> String {
     for one in &report.dependencies {
         if one.dependency.transitive
             && one.finding.action == Action::Allow
+            && !one.facts.values().any(|f| matches!(f, Fact::Unknown(_)))
             && let Some(at) = &one.dependency.location
         {
             *folded.entry(at.path.display().to_string()).or_default() += 1;
@@ -372,13 +373,17 @@ mod tests {
                 one("o/fine", Action::Allow, true),
                 one("o/fine-too", Action::Allow, true),
                 one("o/bad", Action::Review, true),
+                DependencyReport {
+                    facts: Facts::from([(fact::VULNERABILITIES, Fact::Unknown("x".into()))]),
+                    ..one("o/unread", Action::Allow, true)
+                },
             ],
             errors: Vec::new(),
             plan: None,
         };
         let shown = terminal(&report);
         assert!(
-            shown.contains("o/direct") && shown.contains("o/bad"),
+            shown.contains("o/direct") && shown.contains("o/bad") && shown.contains("o/unread"),
             "{shown}"
         );
         assert!(!shown.contains("o/fine"), "{shown}");

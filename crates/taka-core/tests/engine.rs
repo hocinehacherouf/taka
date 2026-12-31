@@ -557,11 +557,11 @@ fn check_follows_the_settings_of_the_root() {
         (&npm, "listed@1.0.0", false),
         (&npm, "@acme/secret@1.0.0", true),
         (&npm, "left-pad@1.0.0", false),
-        (&Cargo, "acme_internal@1.0.0", true),
-        (&Cargo, "acme_git@1.0.0", true),
-        (&Cargo, "acme_path@1.0.0", true),
-        (&Cargo, "acme-patch@1.0.0", true),
-        (&Cargo, "serde@1.0.0", false),
+        (&Cargo::default(), "acme_internal@1.0.0", true),
+        (&Cargo::default(), "acme_git@1.0.0", true),
+        (&Cargo::default(), "acme_path@1.0.0", true),
+        (&Cargo::default(), "acme-patch@1.0.0", true),
+        (&Cargo::default(), "serde@1.0.0", false),
         (&Pypi, "private-thing==1.0.0", true),
         (&Pypi, "sibling==1.0.0", true),
         (&Pypi, "acme-line==1.0.0", true),
@@ -595,8 +595,8 @@ fn check_does_not_trust_a_linked_settings_directory() {
     )
     .unwrap();
     std::os::unix::fs::symlink("elsewhere", root.path().join(".cargo")).unwrap();
-    let dep = Cargo.parse_arg("acme@1.0.0").unwrap();
-    assert!(engine::foreign_by_settings(&dep, &Cargo, root.path()).is_some());
+    let dep = Cargo::default().parse_arg("acme@1.0.0").unwrap();
+    assert!(engine::foreign_by_settings(&dep, &Cargo::default(), root.path()).is_some());
 }
 
 /// pip takes the options of the files a `requirements.txt` includes for all it installs.

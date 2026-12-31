@@ -2,24 +2,26 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
+use globset::GlobSet;
 use serde::Deserialize;
 use toml::{Spanned, Value};
 
-use crate::ecosystem::{ByName, Change, ExtractedFile, by_name, lock_not_read};
+use crate::discovery::ignore_set;
+use crate::ecosystem::{ByName, ExtractedFile, by_name, lock_not_read};
 use crate::model::{Declared, Dependency, EcosystemId, Location, LockEntry, PinSource, Reference};
 use crate::parse::{Lines, inside, toml_document};
 
 pub(super) const MANIFEST: &str = "Cargo.toml";
 pub(super) const LOCK: &str = "Cargo.lock";
-const CRATES_IO: [&str; 2] = [
+pub(super) const CRATES_IO: [&str; 2] = [
     "registry+https://github.com/rust-lang/crates.io-index",
     "sparse+https://index.crates.io/",
 ];
 pub(super) const FOREIGN: &str = "not from crates.io";
 const NO_LOCK: &str = "no lockfile: the version in use is not known";
 const NOT_LOCKED: &str = "not in Cargo.lock";
-const MOVED: &str = "the entry would move";
 
 pub(super) fn is_config(path: &Path) -> bool {
     path.parent().is_some_and(|p| p.ends_with(".cargo"))
@@ -29,22 +31,22 @@ pub(super) fn is_config(path: &Path) -> bool {
 }
 
 #[derive(Deserialize)]
-struct Lock {
+pub(super) struct Lock {
     version: Option<i64>,
     #[serde(default)]
-    package: Vec<Locked>,
+    pub(super) package: Vec<Locked>,
     #[serde(default)]
     patch: BTreeMap<String, Value>,
 }
 
 #[derive(Deserialize)]
-struct Locked {
-    name: Spanned<String>,
-    version: Spanned<String>,
-    source: Option<String>,
-    checksum: Option<Spanned<String>>,
+pub(super) struct Locked {
+    pub(super) name: Spanned<String>,
+    pub(super) version: Spanned<String>,
+    pub(super) source: Option<String>,
+    pub(super) checksum: Option<Spanned<String>>,
     #[serde(default)]
-    dependencies: Vec<Spanned<String>>,
+    pub(super) dependencies: Vec<Spanned<String>>,
 }
 
 fn dependency(name: &str, path: &Path, line: u32) -> Dependency {
@@ -70,15 +72,15 @@ fn dependency(name: &str, path: &Path, line: u32) -> Dependency {
 }
 
 /// A source without the commit that a `dependencies` entry leaves out.
-fn without_commit(source: &str) -> &str {
+pub(super) fn without_commit(source: &str) -> &str {
     source.split_once('#').map_or(source, |(url, _)| url)
 }
 
 /// What a `dependencies` string names: `name`, `name version` or `name version (source)`, as
 /// short as is unambiguous. In the order cargo sorts a list.
-type Named<'a> = (&'a str, Option<&'a str>, Option<&'a str>);
+pub(super) type Named<'a> = (&'a str, Option<&'a str>, Option<&'a str>);
 
-fn named(text: &str) -> Named<'_> {
+pub(super) fn named(text: &str) -> Named<'_> {
     let mut parts = text.split(' ');
     let name = parts.next().unwrap_or_default();
     let version = parts.next();
@@ -90,7 +92,7 @@ fn named(text: &str) -> Named<'_> {
     (name, version, source.map(without_commit))
 }
 
-fn parsed(content: &str) -> Result<Lock, String> {
+pub(super) fn parsed(content: &str) -> Result<Lock, String> {
     let lock: Lock = toml_document(content)?;
     match lock.version {
         Some(3 | 4) => Ok(lock),
@@ -100,7 +102,7 @@ fn parsed(content: &str) -> Result<Lock, String> {
 }
 
 /// A `dependencies` string that does not name exactly one package: cargo writes none such.
-fn dangling(packages: &[Locked]) -> Option<&str> {
+pub(super) fn dangling(packages: &[Locked]) -> Option<&str> {
     // For each spelling, how many packages it fits, and how many of those have no source.
     let mut fits: HashMap<Named, (usize, usize)> = HashMap::new();
     for package in packages {
@@ -171,177 +173,27 @@ pub(super) fn lockfile(
     Ok(found.collect())
 }
 
-/// Cargo locks one version of a crate per range: a major, or under 0 a minor or a patch.
-fn range(version: &semver::Version) -> (u64, u64, u64) {
-    match (version.major, version.minor) {
-        (0, 0) => (0, 0, version.patch),
-        (0, minor) => (0, minor, 0),
-        (major, _) => (major, 0, 0),
-    }
-}
-
-/// The one entry of `name` at `version`, and its place among the packages.
-fn only<'a>(lock: &'a Lock, name: &str, version: &str) -> Result<(usize, &'a Locked), String> {
-    let is_it = |p: &Locked| p.name.get_ref() == name && p.version.get_ref() == version;
-    let mut entries = lock.package.iter().enumerate().filter(|(_, p)| is_it(p));
-    match (entries.next(), entries.next()) {
-        (Some(entry), None) => Ok(entry),
-        _ => Err(format!("`{name} {version}` is not locked exactly once")),
-    }
-}
-
-/// What the lock file has around one of its crates.io entries.
-pub(super) struct Around {
-    /// The name and version of every package of the lock file.
-    pub locked: Vec<(String, String)>,
-    /// Those of each package with a source that names the entry, and whether it is crates.io.
-    pub dependents: Vec<(String, String, bool)>,
-}
-
-pub(super) fn around(content: &str, name: &str, version: &str) -> Result<Around, String> {
-    let lock = parsed(content)?;
-    let (_, entry) = only(&lock, name, version)?;
-    if entry.source.as_deref() != Some(CRATES_IO[0]) {
-        return Err(FOREIGN.into());
-    }
-    let fits = |(of, at, _): Named, p: &Locked| {
-        p.name.get_ref() == of && at.is_none_or(|at| p.version.get_ref() == at)
-    };
-    let pair = |p: &Locked| (p.name.get_ref().clone(), p.version.get_ref().clone());
-    // Without a source it is the project's own: what its manifest asks is in `declared`.
-    let dependents = lock.package.iter().filter_map(|p| {
-        let source = p.source.as_deref()?;
-        let mut list = p.dependencies.iter();
-        let names_it = list.any(|text| fits(named(text.get_ref()), entry));
-        let (of, at) = pair(p);
-        names_it.then(|| (of, at, source == CRATES_IO[0]))
-    });
-    Ok(Around {
-        locked: lock.package.iter().map(pair).collect(),
-        dependents: dependents.collect(),
-    })
-}
-
-/// The lines of the lock file `content` that take `dep` to `version`, when only its entry and
-/// the strings that name it change. Lines are replaced, never moved.
-pub(super) fn relock(
-    dep: &Dependency,
-    content: &str,
-    version: &str,
-    pin: Option<&str>,
-) -> Result<Vec<Change>, String> {
-    let lock = parsed(content)?;
-    let name = dep.name.as_str();
-    let old = dep.reference.version.as_deref().unwrap_or_default();
-    let (at, entry) = only(&lock, name, old)?;
-    if entry.source.as_deref() != Some(CRATES_IO[0]) {
-        return Err(FOREIGN.into());
-    }
-    let checksum = entry.checksum.as_ref().ok_or("the entry has no checksum")?;
-    let parse =
-        |text: &str| semver::Version::parse(text).map_err(|_| format!("`{text}` is not a version"));
-    let new = parse(version)?;
-    if !new.cmp_precedence(&parse(old)?).is_gt() {
-        return Err(format!("{version} is not newer than {old}"));
-    }
-    let hex = |b: u8| matches!(b, b'0'..=b'9' | b'a'..=b'f');
-    let pin = pin
-        .filter(|pin| pin.len() == 64 && pin.bytes().all(hex))
-        .ok_or("the new checksum is not 64 lowercase hexadecimal characters")?;
-    for (index, other) in lock.package.iter().enumerate() {
-        if index == at || other.name.get_ref() != name {
-            continue;
-        }
-        let other = parse(other.version.get_ref())?;
-        if range(&other) == range(&new) {
-            return Err(format!(
-                "`{name} {other}` is also locked, in the range of {new}"
-            ));
-        }
-        // Packages of one name are sorted by version.
-        if (index < at) != (other < new) {
-            return Err(MOVED.into());
-        }
-    }
-
-    let lines = Lines::new(content);
-    let text: Vec<&str> = content.lines().collect();
-    let mut changes = Vec::new();
-    let mut change = |offset: usize, before: String, after: String| {
-        let line = lines.at(offset);
-        if text.get(line as usize - 1) != Some(&before.as_str()) {
-            return Err(format!("line {line} is not in cargo's spelling"));
-        }
-        changes.push(Change {
-            line,
-            before,
-            after,
-        });
-        Ok(())
-    };
-    let field = |key: &str, value: &str| format!("{key} = \"{value}\"");
-    change(
-        entry.version.span().start,
-        field("version", old),
-        field("version", version),
-    )?;
-    change(
-        checksum.span().start,
-        field("checksum", checksum.get_ref()),
-        field("checksum", pin),
-    )?;
-    // How a `dependencies` list may name the entry other than by its name alone.
-    let source = format!(" ({})", CRATES_IO[0]);
-    let spellings = ["", &source].map(|source| {
-        (
-            format!("{name} {old}{source}"),
-            format!("{name} {version}{source}"),
-        )
-    });
-    for package in &lock.package {
-        let mut list = Vec::new();
-        let mut renamed = false;
-        for dependency in &package.dependencies {
-            let was = dependency.get_ref();
-            let Some((_, now)) = spellings.iter().find(|(old, _)| old == was) else {
-                list.push(named(was));
-                continue;
-            };
-            let item = |text: &str| format!(" \"{text}\",");
-            change(dependency.span().start, item(was), item(now))?;
-            list.push(named(now));
-            renamed = true;
-        }
-        // Sources are left as they are, and cargo does not order them as text.
-        if renamed && !list.is_sorted_by_key(|&(name, version, _)| (name, version)) {
-            return Err(MOVED.into());
-        }
-    }
-    changes.sort_by_key(|change| change.line);
-    Ok(changes)
-}
-
-type Table = BTreeMap<Spanned<String>, Value>;
+pub(super) type Table = BTreeMap<Spanned<String>, Value>;
 
 #[derive(Deserialize)]
-struct Tables {
+pub(super) struct Tables {
     #[serde(default)]
-    dependencies: Table,
+    pub(super) dependencies: Table,
     #[serde(default, rename = "dev-dependencies", alias = "dev_dependencies")]
-    dev: Table,
+    pub(super) dev: Table,
     #[serde(default, rename = "build-dependencies", alias = "build_dependencies")]
-    build: Table,
+    pub(super) build: Table,
 }
 
 /// The rest of a manifest. `serde(flatten)` would lose the places `Spanned` gives.
 #[derive(Deserialize)]
-struct Manifest {
+pub(super) struct Manifest {
     #[serde(default)]
-    target: BTreeMap<String, Tables>,
-    workspace: Option<Tables>,
+    pub(super) target: BTreeMap<String, Tables>,
+    pub(super) workspace: Option<Tables>,
 }
 
-fn from_registry_or_git(spec: &Value) -> bool {
+pub(super) fn from_registry_or_git(spec: &Value) -> bool {
     // `crates-io` is the name cargo gives crates.io itself.
     let registry = spec.get("registry");
     registry.is_some_and(|name| name.as_str() != Some("crates-io"))
@@ -366,8 +218,9 @@ fn entries(table: Option<&Value>) -> impl Iterator<Item = (&String, &Value)> {
 struct Elsewhere {
     /// By `[patch]` or `[replace]`: declarations of these names are foreign.
     patched: Vec<(PathBuf, String)>,
-    /// By `[patch]` or `[replace]`, wherever to: a lock file may not follow the requirements.
-    overrides: Vec<(PathBuf, String)>,
+    /// The directory of each `[patch]` or `[replace]` entry, wherever to: a lock file may not
+    /// follow the requirements.
+    overrides: Vec<PathBuf>,
     /// By a path that leaves the scanned root: a lock file has no source for these.
     outside: Vec<(PathBuf, String)>,
     /// By any path, wherever it leads: `check` sends none of these names anywhere.
@@ -413,7 +266,7 @@ impl Elsewhere {
             if outside {
                 self.outside.push((dir.into(), name_of(key, spec)));
             }
-            self.overrides.push((dir.into(), name_of(key, spec)));
+            self.overrides.push(dir.into());
             if outside || from_registry_or_git(spec) {
                 self.patched.push((dir.into(), name_of(key, spec)));
             }
@@ -479,14 +332,64 @@ fn may_override(content: &str) -> bool {
 pub(super) fn replaces_crates_io(content: &str) -> Result<bool, String> {
     let config: toml::Table = toml_document(content)?;
     let source = config.get("source").and_then(|s| s.get("crates-io"));
-    let replaced = source.is_some_and(|s| s.get("replace-with").is_some());
-    Ok(replaced || may_override(content))
+    // Any key: `registry`, `directory` or `local-registry` move it as `replace-with` does.
+    Ok(source.is_some() || may_override(content))
 }
 
 fn package_name(content: &str) -> Option<String> {
     let manifest: toml::Table = toml_document(content).ok()?;
     let name = manifest.get("package")?.get("name")?;
     name.as_str().map(String::from)
+}
+
+/// What a workspace's `members` and `exclude` say.
+struct Listed {
+    members: GlobSet,
+    /// The members written without a pattern, as directories; None for one outside the root.
+    ///
+    /// shortcut: a member that only a pattern matches and `ignore.paths` hides is not seen.
+    /// Check those too once discovery reports what it ignored.
+    named: Vec<Option<PathBuf>>,
+    excluded: BTreeSet<PathBuf>,
+}
+
+impl Listed {
+    fn read(dir: &Path, workspace: &Value) -> Self {
+        let paths = |key: &str| -> Vec<String> {
+            let all = workspace.get(key).and_then(Value::as_array);
+            let all = all.into_iter().flatten().filter_map(Value::as_str);
+            all.map(|p| p.trim_start_matches("./").trim_end_matches('/').into())
+                .collect()
+        };
+        let excluded = paths("exclude");
+        let members = paths("members");
+        let named = members.iter().filter(|m| !m.contains(['*', '?', '[']));
+        Self {
+            named: named.map(|m| inside(dir, m)).collect(),
+            // A pattern that does not compile is one cargo refuses too.
+            members: ignore_set(&members, &mut Vec::new()),
+            excluded: excluded.iter().filter_map(|p| inside(dir, p)).collect(),
+        }
+    }
+
+    /// Whether the workspace at `root` takes the manifest of `dir` in by its path.
+    fn has(&self, root: &Path, dir: &Path) -> bool {
+        let under = dir.strip_prefix(root);
+        under.is_ok_and(|under| self.members.is_match(under)) && !self.excludes(dir)
+    }
+
+    fn excludes(&self, dir: &Path) -> bool {
+        dir.ancestors().any(|dir| self.excluded.contains(dir))
+    }
+
+    /// Whether a member written without a pattern has no manifest among those of `read`.
+    fn misses(&self, read: &BTreeSet<PathBuf>) -> bool {
+        let mut named = self.named.iter();
+        named.any(|dir| match dir {
+            Some(dir) => !read.contains(dir) && !self.excludes(dir),
+            None => true,
+        })
+    }
 }
 
 /// The names of the packages a lock file has no source for, its workspace, and whether it
@@ -566,9 +469,11 @@ pub(super) fn pair(files: &mut [ExtractedFile]) {
     let mut replaced = Vec::new();
     let mut overridden = Vec::new();
     let mut elsewhere = Elsewhere::default();
-    // The directories of the manifests that start a workspace.
-    let mut roots = BTreeSet::new();
+    // The directories of the manifests that start a workspace, with what each lists.
+    let mut roots = BTreeMap::new();
     let mut packages = BTreeSet::new();
+    // The directories of all manifests.
+    let mut manifest_dirs = BTreeSet::new();
     // The directories of the manifests that could not be read.
     let mut unread = Vec::new();
     // Those of `elsewhere.outside` a configuration says: Cargo also reads it from above.
@@ -583,11 +488,12 @@ pub(super) fn pair(files: &mut [ExtractedFile]) {
             }
         } else if file.path.ends_with(MANIFEST) {
             let dir = dir_of(&file.path);
+            manifest_dirs.insert(dir.clone());
             elsewhere.read(&dir, &file.content);
             packages.extend(package_name(&file.content));
             let manifest = toml_document::<toml::Table>(&file.content);
-            if manifest.is_ok_and(|m| m.contains_key("workspace")) {
-                roots.insert(dir.clone());
+            if let Some(workspace) = manifest.ok().and_then(|mut m| m.remove("workspace")) {
+                roots.insert(dir.clone(), Listed::read(&dir, &workspace));
             }
             if file.dependencies.is_err() {
                 unread.push(dir.clone());
@@ -639,6 +545,8 @@ pub(super) fn pair(files: &mut [ExtractedFile]) {
             (*index, by_name(locked, crate_key))
         })
         .collect();
+    // For each lock file, its manifests.
+    let mut covering: BTreeMap<usize, Vec<PathBuf>> = BTreeMap::new();
     // For each lock file, the packages whose manifest's declarations are bound to it.
     let mut covered: BTreeMap<usize, BTreeSet<String>> = BTreeMap::new();
     // For each lock file and name, every declaration of the manifests it covers.
@@ -657,15 +565,21 @@ pub(super) fn pair(files: &mut [ExtractedFile]) {
         let dir = dir_of(&file.path);
         let name = package_name(&file.content);
         // Nothing above the nearest workspace speaks for this manifest.
-        let root = dir.ancestors().find(|above| roots.contains(*above));
+        let root = dir.ancestors().find(|above| roots.contains_key(*above));
         let within = |above: &&Path| root.is_none_or(|root| above.starts_with(root));
         let lock = dir.ancestors().take_while(within).find_map(|above| {
             let (lock, (members, _)) = locks.get(above)?;
-            let covers = above == dir || name.as_ref().is_some_and(|n| members.contains(n));
+            // One the lock file does not have yet counts: cargo would add it.
+            let listed = roots
+                .get(above)
+                .is_some_and(|listed| listed.has(above, &dir));
+            let covers =
+                above == dir || listed || name.as_ref().is_some_and(|n| members.contains(n));
             covers.then_some(*lock)
         });
         if let Some(lock) = lock {
             covered.entry(lock).or_default().extend(name.clone());
+            covering.entry(lock).or_default().push(file.path.clone());
         }
         let under_replaced = replaced.iter().any(|r| dir.starts_with(r));
         let patched = elsewhere.patched.iter();
@@ -691,6 +605,7 @@ pub(super) fn pair(files: &mut [ExtractedFile]) {
                             entry.locked = Some(LockEntry {
                                 at: at.clone(),
                                 declared: Ok(Vec::new()),
+                                manifests: Default::default(),
                             });
                             entry.location = dep.location.clone();
                             entry.raw = dep.raw.clone();
@@ -728,27 +643,40 @@ pub(super) fn pair(files: &mut [ExtractedFile]) {
         let missing = members.iter().find(|member| {
             away[index].contains(*member) || !bound.is_some_and(|names| names.contains(*member))
         });
-        let incomplete = if unread.iter().any(|u| u.starts_with(dir)) {
+        let added = bound.and_then(|names| names.difference(members).next());
+        // One above or under: it may be the workspace's and patch it.
+        let near = |d: &PathBuf| d.starts_with(dir) || dir.starts_with(d);
+        // A member that was skipped, as by `ignore.paths`, is not read either.
+        let skipped = roots
+            .get(dir)
+            .is_some_and(|listed| listed.misses(&manifest_dirs));
+        let incomplete = if unread.iter().any(near) || skipped {
             Some("a manifest could not be read".into())
         } else if let Some(member) = missing {
             Some(format!(
                 "the manifest of `{member}` was not read for this lock file"
             ))
+        } else if let Some(added) = added {
+            Some(format!("`{added}` is not in the lock file"))
         } else {
             unused.then(|| "the lock file has an unused patch".into())
         };
-        let near = |d: &PathBuf| d.starts_with(dir) || dir.starts_with(d);
-        let overrides = elsewhere.overrides.iter().filter(|(d, _)| near(d));
-        let overrides: BTreeSet<String> = overrides.map(|(_, name)| crate_key(name)).collect();
+        // The lock keeps the source crates.io, but cargo reads the packages elsewhere.
+        let mirrored = replaced.iter().any(|r| dir.starts_with(r));
+        let incomplete =
+            incomplete.or_else(|| mirrored.then(|| "a configuration may replace crates.io".into()));
+        // Of any package: the graph check does not model them.
+        let patched = elsewhere.overrides.iter().any(near);
+        let incomplete =
+            incomplete.or_else(|| patched.then(|| "a package is patched or replaced".into()));
+        let manifests: Arc<[PathBuf]> = covering.remove(index).unwrap_or_default().into();
         for dep in files[*index].dependencies.iter_mut().flatten() {
             let Some(entry) = &mut dep.locked else {
                 continue;
             };
             let key = crate_key(&dep.name);
+            entry.manifests = manifests.clone();
             let by_name = || {
-                if overrides.contains(&key) {
-                    return Some(format!("`{}` is patched or replaced", dep.name));
-                }
                 let missed = unbound.get(index).is_some_and(|names| names.contains(&key));
                 missed.then(|| format!("a declaration of `{}` is bound to no entry", dep.name))
             };

@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize, Serializer};
@@ -72,6 +73,9 @@ pub struct LockEntry {
     /// Every declaration bound to the entry, or why they cannot all be known.
     #[serde(serialize_with = "declarations")]
     pub declared: Result<Vec<Declared>, String>,
+    /// Every manifest the lock file covers, the root one included, sorted.
+    #[serde(skip)]
+    pub manifests: Arc<[PathBuf]>,
 }
 
 fn declarations<S: Serializer>(

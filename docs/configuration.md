@@ -112,7 +112,9 @@ cannot resolve, such as `${BASE}`, is `review` (`unresolved-reference`).
 For an image or an action, a candidate is a newer tag of the same format: as many number
 parts and the same suffix. For a package, it is a newer version that is not withdrawn (a
 pre-release only when one is in use). Transitive packages get no candidate: only their
-`vulnerabilities`, `malicious`, `exploited` and `pinned` facts are assessed. At most 20 are judged per dependency, newest first. With the presets, a candidate
+`vulnerabilities`, `malicious`, `exploited` and `pinned` facts are assessed. At most 20 are judged per dependency, newest first;
+when the requirements in `Cargo.toml` admit none of those, up to 20 older ones that they admit are
+judged too. With the presets, a candidate
 that is itself known to be exploited is `block`; one that keeps a known vulnerability of the
 version in use, not exploited, can be allowed, and the report shows how many it has.
 
@@ -128,8 +130,9 @@ and `.github/workflows/actions.lock` is looked up under the scanned directory an
 
 The plan is the `plan` field of the JSON report: `files` (with their SHA-256), `edits`
 (the line `before` and `after`) and `skipped`. An update of `Cargo.lock` is at the
-entry's `name` line, which does not change, and lists its other lines in `also`; `files` then
-has the manifests that declare the package too. In the report, a Cargo dependency paired with a
+entry's `name` line, which does not change. Its `lock` names, as `name version`, the packages the
+entry depends on from now on (`added`), those it no longer does (`dropped`) and the entries that go
+(`removed`); `files` then has every manifest the lock file covers too. In the report, a Cargo dependency paired with a
 lock file has `locked`: where the lock file names it (`at`) and what declares it
 (`declared`, or why that is not known). Read it like a diff: whoever can edit it
 can point an edit at another version. `--out` does not write through a symbolic link.
@@ -157,7 +160,7 @@ The reasons include:
   a requirement in `Cargo.toml` keeps the version out, the file and requirement to change first
   (see [Writing `Cargo.lock`](../README.md#writing-cargolock)), and one of a dependency
   without a lock file;
-- two updates of one lock file that are not safe together: the first is kept;
+- an update of a lock file that an earlier one removes, or no longer leaves possible;
 - any update of an npm, pnpm, pip or uv dependency: taka does not write these files yet;
 - an action to pin whose version does not start with `v`: taka only reads `# v…`
   comments, so the next scan would lose the version.
@@ -176,8 +179,9 @@ It also refuses:
 - a path that is not relative to `PATH`, goes through a symbolic link, is under `.git`,
   is ignored by `ignore.paths`, or is not a file an enabled ecosystem reads;
 - an edit whose verdict is not `allow`, or `review` with `accepted`;
-- an update of a lock file whose lines are not the ones taka computes from the file, that
-  is of a transitive package, or `also` on another kind of edit;
+- an update of a lock file whose `lock` is not what taka computes from the file, that
+  is of a transitive package, or `lock` on another kind of edit, or line edits and lock file
+  updates in one file;
 - an edit that does not match its file, is not a plain version and pin, would drop a
   pin written in the file or required by `pin`, or gives a file that does not read back
   as the plan says;

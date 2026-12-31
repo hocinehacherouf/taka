@@ -28,7 +28,8 @@ pub enum Mode {
     Plan,
 }
 
-/// The most candidates judged for one dependency.
+/// The most candidates judged for one dependency, newest first. When the declarations admit
+/// none of those, as many of the older ones that they admit are judged too.
 pub const CANDIDATE_CAP: usize = 20;
 const WORKERS: usize = 8;
 const DAYS_PER_YEAR: f64 = 365.25;
@@ -630,7 +631,14 @@ impl Judge<'_> {
         let mut held_back = None;
         // The newest allowed candidate, when the declarations do not admit it.
         let mut outside = None;
-        for (index, release) in newer.iter().take(CANDIDATE_CAP).enumerate() {
+        let (ecosystem, dep) = (self.ecosystem, self.dep);
+        let admitted = |release: &&&Release| ecosystem.admits(dep, &release.version);
+        let (first, older) = newer.split_at(newer.len().min(CANDIDATE_CAP));
+        // Only when the declarations admit none of the first ones.
+        let past = (!first.iter().any(|release| admitted(&release)))
+            .then(|| older.iter().filter(admitted).take(CANDIDATE_CAP));
+        let judged = first.iter().chain(past.into_iter().flatten());
+        for (index, release) in judged.enumerate() {
             let date = match index {
                 0 => newest_date.clone(),
                 _ => {

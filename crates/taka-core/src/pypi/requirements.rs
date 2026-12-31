@@ -1,0 +1,208 @@
+//! `requirements*.txt`, written by hand or compiled by `pip-compile` or `uv pip compile`.
+
+use std::collections::BTreeSet;
+use std::path::Path;
+
+use super::project::inside;
+use super::{FOREIGN, LOCK, MANIFEST, declared, file_name, is_name, is_vcs};
+use crate::ecosystem::ExtractedFile;
+use crate::model::{Dependency, Location, PinSource};
+
+pub(super) fn extract(path: &Path, content: &str) -> Vec<Dependency> {
+    let mut found: Vec<Dependency> = Vec::new();
+    let mut other_index = false;
+    // While the lines of a `# via` comment are read: whether one names a file or the project.
+    let mut via: Option<bool> = None;
+    // The dependency a `# via` comment would speak of.
+    let mut current: Option<usize> = None;
+    for (number, text) in logical_lines(content) {
+        let (code, comment) = split_comment(&text);
+        let code = code.trim();
+        let mut entries = "";
+        if let Some(rest) = via_start(comment) {
+            via = Some(false);
+            entries = rest;
+        } else if code.is_empty() && comment.starts_with("  ") && via.is_some() {
+            entries = comment;
+        } else {
+            via = None;
+        }
+        if !code.is_empty() {
+            let location = Location {
+                path: path.into(),
+                line: number,
+            };
+            other_index |= names_index(code);
+            current = line(code, location).map(|dep| {
+                found.push(dep);
+                found.len() - 1
+            });
+        }
+        if let (Some(direct), Some(dep)) = (&mut via, current.map(|at| &mut found[at])) {
+            for entry in entries.split(',').map(str::trim).filter(|e| !e.is_empty()) {
+                // Only a package is named by its name alone.
+                *direct |= !is_name(entry.split('[').next().unwrap_or(entry));
+                dep.transitive = !*direct;
+            }
+        }
+    }
+    if other_index {
+        for dep in &mut found {
+            dep.foreign = Some(FOREIGN.into());
+        }
+    }
+    found
+}
+
+/// pip takes the index options of a file for everything it installs, the files it includes
+/// too: all of them are then read from that index.
+pub(super) fn inherit(files: &mut [ExtractedFile]) {
+    let read: Vec<(bool, Vec<usize>)> = files
+        .iter()
+        .map(|file| {
+            if matches!(file_name(&file.path), LOCK | MANIFEST) {
+                return (false, Vec::new());
+            }
+            let (other_index, included) = options(&file.content);
+            let directory = file.path.parent().unwrap_or(Path::new(""));
+            let paths = included.iter().filter_map(|path| inside(directory, path));
+            let found = paths.filter_map(|path| files.iter().position(|f| f.path == path));
+            (other_index, found.collect())
+        })
+        .collect();
+    for start in 0..files.len() {
+        // The file and all it installs.
+        let mut installed = BTreeSet::from([start]);
+        let mut pending = vec![start];
+        while let Some(at) = pending.pop() {
+            pending.extend(read[at].1.iter().filter(|&&next| installed.insert(next)));
+        }
+        if installed.iter().any(|&at| read[at].0) {
+            for &at in &installed {
+                for dep in files[at].dependencies.iter_mut().flatten() {
+                    dep.foreign = Some(FOREIGN.into());
+                }
+            }
+        }
+    }
+}
+
+/// The lines of the file, those a backslash continues joined, under the number of the first.
+fn logical_lines(content: &str) -> impl Iterator<Item = (u32, String)> {
+    // pip reads past a byte order mark.
+    let mut lines = (1..).zip(content.trim_start_matches('\u{feff}').lines());
+    std::iter::from_fn(move || {
+        let (number, first) = lines.next()?;
+        let mut text = first.to_string();
+        while !text.trim_start().starts_with('#') && text.ends_with('\\') {
+            text.pop();
+            match lines.next() {
+                Some((_, next)) => text.push_str(next),
+                None => break,
+            }
+        }
+        Some((number, text))
+    })
+}
+
+/// The words of a line, comment left out.
+fn words(code: &str) -> impl Iterator<Item = &str> {
+    code.split([' ', '\t']).filter(|word| !word.is_empty())
+}
+
+/// Whether an option of the line makes pip look somewhere else than PyPI.
+fn names_index(code: &str) -> bool {
+    let long = [
+        "--index-url",
+        "--extra-index-url",
+        "--pypi-url",
+        "--find-links",
+    ];
+    words(code).any(|word| {
+        let option = word.split('=').next().unwrap_or(word);
+        // A short option can carry its value without a space.
+        long.contains(&option) || word.starts_with("-i") || word.starts_with("-f")
+    })
+}
+
+/// Whether the file names another index, and the files it installs with `-r` and `-c`.
+fn options(content: &str) -> (bool, Vec<String>) {
+    let mut other_index = false;
+    let mut included = Vec::new();
+    for (_, text) in logical_lines(content) {
+        let code = split_comment(&text).0;
+        other_index |= names_index(code);
+        let mut words = words(code);
+        while let Some(word) = words.next() {
+            let long = ["--requirement", "--constraint"];
+            let value = match word.split_once('=') {
+                Some((option, value)) if long.contains(&option) => Some(value),
+                _ if long.contains(&word) || word == "-r" || word == "-c" => words.next(),
+                _ => word.strip_prefix("-r").or(word.strip_prefix("-c")),
+            };
+            // pip reads the line as a shell would, quotes and all.
+            let value = value.map(|path| path.trim_matches(['"', '\'']));
+            included.extend(value.map(String::from));
+        }
+    }
+    (other_index, included)
+}
+
+/// What is before and after the `#` that starts a comment.
+fn split_comment(text: &str) -> (&str, &str) {
+    let starts = |&(at, _): &(usize, &str)| at == 0 || text[..at].ends_with(char::is_whitespace);
+    match text.match_indices('#').find(starts) {
+        Some((at, _)) => (&text[..at], &text[at + 1..]),
+        None => (text, ""),
+    }
+}
+
+/// What follows `via` when the comment starts with it.
+fn via_start(comment: &str) -> Option<&str> {
+    let rest = comment.trim().strip_prefix("via")?;
+    (rest.is_empty() || rest.starts_with(char::is_whitespace)).then_some(rest)
+}
+
+/// The dependency of a line. `None` for an option or a line that is skipped.
+fn line(mut code: &str, location: Location) -> Option<Dependency> {
+    if code.starts_with('-') {
+        let editable = code.strip_prefix("--editable").or(code.strip_prefix("-e"));
+        code = editable?.trim_start_matches([' ', '\t', '=']);
+    }
+    let requirement = code.split(" --").next().unwrap_or(code);
+    let requirement = requirement
+        .split("\t--")
+        .next()
+        .unwrap_or(requirement)
+        .trim();
+    // A marker can hold a slash.
+    let before_marker = requirement.split(';').next().unwrap_or(requirement);
+    let first = before_marker.split_whitespace().next()?;
+    let named_url = super::requirement(requirement).is_some_and(|r| r.url);
+    let url = first.contains("://") || is_vcs(first);
+    if url && !named_url {
+        if first.starts_with("file:") {
+            return None;
+        }
+        return Some(declared(requirement, location));
+    }
+    let path = first.starts_with(['.', '/', '~'])
+        || first.contains(['/', '\\'])
+        || [".whl", ".tar.gz", ".zip"]
+            .iter()
+            .any(|e| first.ends_with(e));
+    if path && !named_url {
+        return None;
+    }
+    let mut dep = declared(requirement, location);
+    // `--hash=x` or `--hash x`.
+    let mut words = code.split([' ', '\t', '=']).filter(|word| !word.is_empty());
+    let hash = words
+        .find(|word| *word == "--hash")
+        .and_then(|_| words.next());
+    if let Some(hash) = hash {
+        dep.reference.pin = Some(hash.into());
+        dep.reference.pin_source = Some(PinSource::Inline);
+    }
+    Some(dep)
+}

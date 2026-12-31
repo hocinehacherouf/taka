@@ -95,7 +95,10 @@ pub(super) fn inherit(files: &mut [ExtractedFile], held: impl Fn(&Path) -> bool)
         while let Some(at) = pending.pop() {
             pending.extend(read[at].1.iter().filter(|&&next| installed.insert(next)));
         }
-        if held(&files[start].path) || installed.iter().any(|&at| read[at].0) {
+        // The settings are for what pip and `uv pip` install: a lock file says its own.
+        let path = &files[start].path;
+        let held = file_name(path).ends_with(".txt") && held(path);
+        if held || installed.iter().any(|&at| read[at].0) {
             for &at in &installed {
                 all_foreign(files[at].dependencies.as_deref_mut().unwrap_or_default());
             }

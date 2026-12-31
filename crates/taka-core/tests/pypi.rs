@@ -397,6 +397,19 @@ fn another_index_holds_across_files() {
         "requirements.txt:2 a 1",
     ];
     assert_eq!(discovered(&files), want);
+
+    // What a lock file says holds against the settings beside it.
+    let files = [
+        (
+            "pyproject.toml",
+            "[[tool.uv.index]]\nurl = \"https://example.com\"\nexplicit = true\n",
+        ),
+        (
+            "uv.lock",
+            "version = 1\n[[package]]\nname = \"requests\"\nversion = \"2.32.0\"\nsource = { registry = \"https://pypi.org/simple\" }\n",
+        ),
+    ];
+    assert_eq!(discovered(&files), ["uv.lock:3 requests 2.32.0 transitive"]);
 }
 
 /// A declaration leaves the report only when the lock file speaks for it.

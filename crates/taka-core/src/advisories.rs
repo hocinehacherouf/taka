@@ -203,6 +203,21 @@ fn withdrawn(record: &Value) -> bool {
     !record["withdrawn"].is_null()
 }
 
+/// The records of one answer and its next page token. Another shape is not a clean answer.
+fn osv_page(answer: &Value) -> Result<(&[Value], Option<&str>), SourceError> {
+    let malformed = || SourceError::Unexpected("OSV: malformed answer".into());
+    let answer = answer.as_object().ok_or_else(malformed)?;
+    let records = match answer.get("vulns") {
+        Some(records) => records.as_array().ok_or_else(malformed)?.as_slice(),
+        None => &[],
+    };
+    let token = match answer.get("next_page_token") {
+        Some(token) => Some(token.as_str().ok_or_else(malformed)?),
+        None => None,
+    };
+    Ok((records, token.filter(|t| !t.is_empty())))
+}
+
 /// Every record OSV returns for `query`, all pages.
 fn osv_query(
     mut query: Value,
@@ -212,12 +227,13 @@ fn osv_query(
     let mut found = Vec::new();
     for _ in 0..MAX_PAGES {
         let answer = osv_post(OSV_URL, &query, net)?;
-        for record in items(&answer["vulns"]).filter(|r| !withdrawn(r)) {
+        let (records, token) = osv_page(&answer)?;
+        for record in records.iter().filter(|r| !withdrawn(r)) {
             found.push(parse(record).ok_or_else(no_id)?);
         }
-        match answer["next_page_token"].as_str() {
-            Some(token) if !token.is_empty() => query["page_token"] = token.into(),
-            _ => return Ok(found),
+        match token {
+            Some(token) => query["page_token"] = token.into(),
+            None => return Ok(found),
         }
     }
     // A cut list could hide an advisory: no answer rather than a clean one.
@@ -339,7 +355,14 @@ fn osv_batch<'a>(packages: &'a BTreeSet<Package>, net: &Net) -> Batch<'a> {
                 }
             };
             for ((package, _), result) in batch.iter().zip(results) {
-                for record in items(&result["vulns"]) {
+                let (records, token) = match osv_page(&result) {
+                    Ok(page) => page,
+                    Err(error) => {
+                        errors.insert(*package, error.to_string());
+                        continue;
+                    }
+                };
+                for record in records {
                     match record["id"].as_str() {
                         Some(id) => {
                             ids.entry(*package).or_default().insert(id.into());
@@ -349,8 +372,7 @@ fn osv_batch<'a>(packages: &'a BTreeSet<Package>, net: &Net) -> Batch<'a> {
                         }
                     }
                 }
-                let token = result["next_page_token"].as_str();
-                if let Some(token) = token.filter(|t| !t.is_empty()) {
+                if let Some(token) = token {
                     next.push((*package, Some(token.into())));
                 }
             }
@@ -383,8 +405,8 @@ fn osv_batch_page(
     };
     let queries: Vec<Value> = batch.iter().map(query).collect();
     let mut answer = osv_post(OSV_BATCH_URL, &json!({ "queries": queries }), net)?;
-    match answer["results"].take() {
-        Value::Array(results) if results.len() == batch.len() => Ok(results),
+    match answer.get_mut("results").map(Value::take) {
+        Some(Value::Array(results)) if results.len() == batch.len() => Ok(results),
         // An answer that cannot be told whose it is would hide an advisory.
         _ => Err(SourceError::Unexpected(
             "OSV: not one answer per query".into(),
@@ -703,6 +725,50 @@ mod tests {
         assert!(known.advisories.is_empty() && known.error.is_none());
         let direct = for_package("npm", "a", VersionOrder::Semver, &net).unwrap();
         assert!(direct.is_empty(), "{direct:?}");
+    }
+
+    #[test]
+    fn malformed_osv_answers_are_errors() {
+        let package = Package {
+            ecosystem: "npm",
+            order: VersionOrder::Semver,
+            name: "a".into(),
+            version: "1.0.0".into(),
+        };
+        let packages = BTreeSet::from([package]);
+        for answer in [
+            json!([]),
+            json!("no"),
+            json!([{}]),
+            json!({"vulns": {}}),
+            json!({"next_page_token": 1}),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            // As the answer to one query, and as one result of a batch or the whole of it.
+            let batch = match &answer {
+                Value::Object(_) => json!({"results": [answer]}),
+                _ => answer.clone(),
+            };
+            let index = json!([
+                {"method": "POST", "url": OSV_URL, "status": 200, "body": answer.to_string()},
+                {"method": "POST", "url": OSV_BATCH_URL, "status": 200, "body": batch.to_string()},
+            ]);
+            std::fs::write(dir.path().join("index.json"), index.to_string()).unwrap();
+            let (fetch, env) = (FixtureFetch::new(dir.path()), Env::new());
+            let net = net(&fetch, &env);
+            let found = for_locked(&packages, &net);
+            assert!(found.values().next().unwrap().error.is_some(), "{answer}");
+            let direct = for_package("npm", "a", VersionOrder::Semver, &net);
+            assert!(direct.is_err(), "{answer}");
+        }
+        // A result that is not an object, in a batch of the right length.
+        let dir = tempfile::tempdir().unwrap();
+        let index = json!([{"method": "POST", "url": OSV_BATCH_URL, "status": 200,
+            "body": "{\"results\": [[]]}"}]);
+        std::fs::write(dir.path().join("index.json"), index.to_string()).unwrap();
+        let (fetch, env) = (FixtureFetch::new(dir.path()), Env::new());
+        let found = for_locked(&packages, &net(&fetch, &env));
+        assert!(found.values().next().unwrap().error.is_some());
     }
 
     #[test]

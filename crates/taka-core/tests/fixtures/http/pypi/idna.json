@@ -1,0 +1,41 @@
+{
+ "meta": {
+  "_last-serial": 44917849,
+  "api-version": "1.4"
+ },
+ "name": "idna",
+ "files": [
+  {
+   "filename": "idna-3.6-py3-none-any.whl",
+   "hashes": {
+    "sha256": "c05567e9c24a6b9faaa835c4821bad0590fbb9d5779e7caa6e1cc4978e7eb24f"
+   },
+   "upload-time": "2023-11-25T15:40:52.604388Z",
+   "yanked": false
+  },
+  {
+   "filename": "idna-3.6.tar.gz",
+   "hashes": {
+    "sha256": "9ecdbbd083b06798ae1e86adcbfe8ab1479cf864e4ee30fe4e46a003d12491ca"
+   },
+   "upload-time": "2023-11-25T15:40:54.902155Z",
+   "yanked": false
+  },
+  {
+   "filename": "idna-3.7-py3-none-any.whl",
+   "hashes": {
+    "sha256": "82fee1fc78add43492d3a1898bfa6d8a904cc97d8427f683ed8e798d07761aa0"
+   },
+   "upload-time": "2024-04-11T03:34:41.447563Z",
+   "yanked": false
+  },
+  {
+   "filename": "idna-3.7.tar.gz",
+   "hashes": {
+    "sha256": "028ff3aadf0609c1fd278d8ea3089299412a7a8b9bd005dd08b9f8285bcb5cfc"
+   },
+   "upload-time": "2024-04-11T03:34:43.276991Z",
+   "yanked": false
+  }
+ ]
+}

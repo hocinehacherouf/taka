@@ -1,0 +1,10 @@
+[project]
+name = "uv-app"
+version = "0.1.0"
+dependencies = [
+    "Requests>=2.31",
+    "private-thing",
+]
+
+[tool.uv.sources]
+private-thing = { git = "https://github.com/example/private-thing" }

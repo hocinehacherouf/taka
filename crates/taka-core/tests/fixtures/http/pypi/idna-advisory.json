@@ -1,0 +1,30 @@
+{
+ "id": "GHSA-jjg7-2v4v-x38h",
+ "aliases": [
+  "CVE-2024-3651",
+  "PYSEC-2024-60"
+ ],
+ "summary": "Internationalized Domain Names in Applications (IDNA) vulnerable to denial of service from specially crafted inputs to idna.encode",
+ "affected": [
+  {
+   "package": {
+    "name": "idna",
+    "ecosystem": "PyPI",
+    "purl": "pkg:pypi/idna"
+   },
+   "ranges": [
+    {
+     "type": "ECOSYSTEM",
+     "events": [
+      {
+       "introduced": "0"
+      },
+      {
+       "fixed": "3.7"
+      }
+     ]
+    }
+   ]
+  }
+ ]
+}

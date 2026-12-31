@@ -1,0 +1,264 @@
+//! pip and uv: the files read, and two projects over recorded answers.
+
+use std::path::{Path, PathBuf};
+
+use taka_core::config;
+use taka_core::ecosystem::{Ecosystem, Env, Net};
+use taka_core::engine::{self, Mode};
+use taka_core::fetch::FixtureFetch;
+use taka_core::model::{Dependency, Fact, PinSource, fact};
+use taka_core::plan;
+use taka_core::policy::Action;
+use taka_core::pypi::Pypi;
+use taka_core::report::{DependencyReport, Report};
+
+fn fixtures(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(name)
+}
+
+/// One line per dependency: name, version, then what else is said of it.
+fn said(path: &str, content: &str) -> Vec<String> {
+    let found = Pypi.extract(Path::new(path), content).unwrap();
+    found.iter().map(line).collect()
+}
+
+fn line(dep: &Dependency) -> String {
+    let version = dep.reference.version.as_deref().unwrap_or("-");
+    let at = dep.location.as_ref().unwrap().line;
+    let mut line = format!("{at} {} {version}", dep.name);
+    for (flag, said) in [
+        (dep.reference.pin.is_some(), "pinned"),
+        (dep.reference.unresolved, "unresolved"),
+        (dep.foreign.is_some(), "foreign"),
+        (dep.transitive, "transitive"),
+    ] {
+        if flag {
+            line = format!("{line} {said}");
+        }
+    }
+    line
+}
+
+#[test]
+fn requirement_lines() {
+    let content = r#"# a comment
+-r base.txt
+-c constraints.txt
+-e ./local
+./wheels/a.whl
+--no-binary :all:
+Typing_Extensions[x, y] == 4.1.0 ; python_version < "3.9"  # why
+hashed==1.0 \
+    --hash=sha256:aa \
+    --hash=sha256:bb
+    # via
+    #   httpx
+    #   requests
+direct==2.0
+    # via
+    #   -r requirements.in
+    #   requests
+own==3.0 # via my-app (pyproject.toml)
+inline==4.0 # via requests
+loose>=1.0
+wild==1.*
+bare
+url-dep @ https://token:secret@example.com/url-dep.tar.gz
+git+https://token@example.com/o/repo.git@v1#egg=from_git
+-e git+https://token@example.com
+"#;
+    let want = [
+        "7 typing-extensions 4.1.0",
+        "8 hashed 1.0 pinned transitive",
+        "14 direct 2.0",
+        "18 own 3.0",
+        "19 inline 4.0 transitive",
+        "20 loose - unresolved",
+        "21 wild - unresolved",
+        "22 bare - unresolved",
+        "23 url-dep - foreign",
+        "24 from-git - foreign",
+        "25 example-com - foreign",
+    ];
+    assert_eq!(said("requirements.txt", content), want);
+    let deps = Pypi
+        .extract(Path::new("requirements.txt"), content)
+        .unwrap();
+    assert!(!format!("{deps:?}").contains("token"));
+    assert_eq!(deps[1].reference.pin_source, Some(PinSource::Inline));
+
+    // Another index anywhere in the file: no name of it is told to PyPI.
+    for option in [
+        "--index-url https://example.com/simple",
+        "--extra-index-url=https://example.com/simple",
+        "--find-links ./wheels",
+        "-ihttps://example.com/simple",
+    ] {
+        let content = format!("a==1.0\n{option}\n");
+        assert_eq!(said("requirements.txt", &content), ["1 a 1.0 foreign"]);
+    }
+}
+
+#[test]
+fn files_read() {
+    for (path, read) in [
+        ("requirements.txt", true),
+        ("app/requirements-dev.txt", true),
+        ("requirements/base.txt", true),
+        ("requirements/sub/base.txt", false),
+        ("constraints.txt", false),
+        ("pyproject.toml", true),
+        ("app/uv.lock", true),
+    ] {
+        assert_eq!(Pypi.matches(Path::new(path)), read, "{path}");
+    }
+}
+
+#[test]
+fn uv_lock_sources() {
+    let package = |name: &str, source: &str| {
+        format!("[[package]]\nname = \"{name}\"\nversion = \"1\"\nsource = {{ {source} }}\n")
+    };
+    let mut lock = String::from("version = 1\n");
+    for (name, source) in [
+        ("public", r#"registry = "https://pypi.org/simple""#),
+        ("mirror", r#"registry = "https://example.com/simple""#),
+        ("git", r#"git = "https://example.com/r""#),
+        ("url", r#"url = "https://example.com/a.tar.gz""#),
+        ("outside", r#"directory = "../../elsewhere""#),
+        ("member", r#"editable = "packages/member""#),
+        ("root", r#"virtual = ".""#),
+        ("sibling", r#"path = "../sibling""#),
+    ] {
+        lock += &package(name, source);
+    }
+    let want = [
+        "3 public 1 transitive",
+        "7 mirror 1 foreign transitive",
+        "11 git 1 foreign transitive",
+        "15 url 1 foreign transitive",
+        "19 outside 1 foreign transitive",
+    ];
+    // `sibling` is beside `app`, so still inside the root.
+    assert_eq!(said("app/uv.lock", &lock), want);
+    let error = Pypi.extract(Path::new("uv.lock"), "version = 2\n");
+    assert_eq!(error.unwrap_err(), "version 2 is not read");
+}
+
+#[test]
+fn pyproject_without_a_lockfile() {
+    let content = r#"[project]
+name = "My.App"
+dependencies = ["Exact==1.0", "loose>=1", "fork", "sibling", "my-app[x]", "git+https://token@example.com/o/bare"]
+[project.optional-dependencies]
+x = ["extra===2.0"]
+[dependency-groups]
+dev = ["grouped==3.0", { include-group = "other" }]
+[tool.uv.sources]
+fork = [{ git = "https://example.com/fork" }]
+sibling = { workspace = true }
+"#;
+    let want = [
+        "3 exact 1.0",
+        "3 loose - unresolved",
+        "3 fork - unresolved foreign",
+        "3 bare - foreign",
+        "5 extra 2.0",
+        "7 grouped 3.0",
+    ];
+    assert_eq!(said("pyproject.toml", content), want);
+    let deps = Pypi.extract(Path::new("pyproject.toml"), content).unwrap();
+    assert!(!format!("{deps:?}").contains("token"));
+    for index in [
+        "[[tool.uv.index]]\nurl = \"https://example.com\"",
+        "[tool.uv]\nindex-url = \"https://example.com\"",
+    ] {
+        let content = format!("[project]\ndependencies = [\"a==1\"]\n{index}\n");
+        assert_eq!(said("pyproject.toml", &content), ["2 a 1 foreign"]);
+    }
+}
+
+fn plan_of(repo: &str) -> (Report, FixtureFetch, Vec<String>) {
+    let root = fixtures("repos").join(repo);
+    let config = config::load(&root, None).unwrap();
+    let fetch = FixtureFetch::new(&fixtures("http/pypi"));
+    let net = Net {
+        fetch: &fetch,
+        github_api_url: &config.github_api_url,
+        now: "2026-12-28T00:00:00Z".parse().unwrap(),
+        env: &Env::new(),
+    };
+    let report = engine::run(&root, &config, &[&Pypi], &net, Mode::Plan);
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    let plan = plan::build(&root, &report, &config, &[&Pypi], &[]).unwrap();
+    let skipped = plan.skipped.into_iter().map(|s| s.reason).collect();
+    (report, fetch, skipped)
+}
+
+fn find<'a>(report: &'a Report, name: &str) -> &'a DependencyReport {
+    let found = report
+        .dependencies
+        .iter()
+        .find(|d| d.dependency.name == name);
+    found.unwrap_or_else(|| panic!("{name} is not in the report"))
+}
+
+fn at(one: &DependencyReport) -> (String, u32) {
+    let location = one.dependency.location.as_ref().unwrap();
+    (location.path.display().to_string(), location.line)
+}
+
+/// The direct package gets the newest version that is not yanked, the transitive one its
+/// advisory.
+fn judged(report: &Report) {
+    let requests = find(report, "requests");
+    assert_eq!(requests.finding.rule, "vulnerable-current");
+    assert_eq!(requests.facts[fact::PINNED], Fact::Bool(true));
+    assert_eq!(requests.newest.as_deref(), Some("2.32.3"));
+    let proposal = requests.proposal.as_ref().unwrap();
+    assert_eq!(proposal.version, "2.32.3");
+    assert_eq!(proposal.verdict.action, Action::Allow);
+    assert_eq!(proposal.fixes, ["GHSA-9wx4-h78v-vm56"]);
+    let idna = find(report, "idna");
+    assert!(idna.dependency.transitive);
+    assert_eq!(idna.finding.rule, "vulnerable-current");
+    assert_eq!(idna.advisories[0].id, "GHSA-jjg7-2v4v-x38h");
+}
+
+#[test]
+fn uv_project() {
+    let (report, fetch, skipped) = plan_of("uv-app");
+    assert_eq!(report.dependencies.len(), 3);
+    judged(&report);
+    assert_eq!(at(find(&report, "requests")), ("pyproject.toml".into(), 5));
+    assert_eq!(at(find(&report, "idna")), ("uv.lock".into(), 5));
+    let private = find(&report, "private-thing");
+    assert_eq!(private.finding.rule, "source-not-assessed");
+    for request in fetch.requests() {
+        let body = String::from_utf8_lossy(request.body.as_deref().unwrap_or_default());
+        assert!(!request.url.contains("private") && !body.contains("private"));
+    }
+    assert_eq!(skipped, ["taka does not write uv.lock yet"]);
+}
+
+#[test]
+fn pip_compiled_requirements() {
+    let (report, _, skipped) = plan_of("pip-compiled");
+    assert_eq!(report.dependencies.len(), 2);
+    judged(&report);
+    assert_eq!(skipped, ["taka does not write requirements.txt yet"]);
+}
+
+#[test]
+fn check_argument() {
+    for arg in ["Requests==2.32.0", "requests@2.32.0"] {
+        let dep = Pypi.parse_arg(arg).unwrap();
+        assert_eq!(dep.name, "requests");
+        assert_eq!(dep.reference.version.as_deref(), Some("2.32.0"));
+    }
+    for arg in ["requests", "requests>=2", "requests==", "a/b==1.0"] {
+        assert!(Pypi.parse_arg(arg).is_none(), "{arg}");
+    }
+}

@@ -1,0 +1,40 @@
+[
+  {
+    "method": "GET",
+    "url": "https://pypi.org/simple/requests/",
+    "status": 200,
+    "body_file": "requests.json"
+  },
+  {
+    "method": "GET",
+    "url": "https://pypi.org/simple/idna/",
+    "status": 200,
+    "body_file": "idna.json"
+  },
+  {
+    "method": "POST",
+    "url": "https://api.osv.dev/v1/query",
+    "body_contains": "\"requests\"",
+    "status": 200,
+    "body_file": "query-requests.json"
+  },
+  {
+    "method": "POST",
+    "url": "https://api.osv.dev/v1/querybatch",
+    "body_contains": "\"idna\"",
+    "status": 200,
+    "body_file": "batch.json"
+  },
+  {
+    "method": "GET",
+    "url": "https://api.osv.dev/v1/vulns/GHSA-jjg7-2v4v-x38h",
+    "status": 200,
+    "body_file": "idna-advisory.json"
+  },
+  {
+    "method": "GET",
+    "url": "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json",
+    "status": 200,
+    "body_file": "../advisories/kev.json"
+  }
+]

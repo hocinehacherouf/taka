@@ -167,16 +167,16 @@ fn read_workspace(content: &str, registries: &mut Registries) -> Result<(), Stri
 }
 
 /// Marks what comes from another registry, for a dependency whose file does not say where it
-/// comes from: the `.npmrc` and `pnpm-workspace.yaml` at the root and in `dir` do.
+/// comes from: the `.npmrc` and `pnpm-workspace.yaml` from the root down to `dir` do.
 fn apply_registries<'a>(
     files: &[ExtractedFile],
     dir: &Path,
     dependencies: impl IntoIterator<Item = &'a mut Dependency>,
 ) {
     let (mut npmrc, mut workspace) = (Registries::new(), Registries::new());
-    let mut dirs = vec![Path::new(""), dir];
-    dirs.dedup();
-    for dir in dirs {
+    // The nearest comes last, so that it wins.
+    let dirs: Vec<&Path> = dir.ancestors().collect();
+    for dir in dirs.into_iter().rev() {
         for name in [NPMRC, WORKSPACE] {
             let path = dir.join(name);
             let Some(file) = files.iter().find(|f| f.path == path) else {
@@ -207,12 +207,15 @@ fn apply_registries<'a>(
     }
 }
 
+/// For a manifest: the directory of its lock file, and the names that file accounts for.
+type Accounted = (PathBuf, BTreeSet<String>);
+
 /// Gives the direct dependencies of the lock file at `index` their line in a manifest, and notes
 /// in `accounted` what it speaks for in each manifest.
 fn pair_lock(
     files: &mut [ExtractedFile],
     index: usize,
-    accounted: &mut BTreeMap<usize, BTreeSet<String>>,
+    accounted: &mut BTreeMap<usize, Accounted>,
 ) {
     let path = files[index].path.clone();
     // Read again for what `extract` cannot answer: which manifest declares what.
@@ -240,7 +243,8 @@ fn pair_lock(
         let Ok(declared) = manifest::declared(&files[at_file].content) else {
             continue;
         };
-        let names = accounted.entry(at_file).or_default();
+        let (lock_dir, names) = accounted.entry(at_file).or_default();
+        *lock_dir = directory(&path).to_path_buf();
         for (_, name, at) in lock.direct.iter().filter(|(dir, ..)| dir == importer) {
             names.insert(name.clone());
             let found = declared.iter().find(|d| d.name == *name);
@@ -310,12 +314,17 @@ impl Ecosystem for Npm {
             };
             let path = file.path.clone();
             // What a lock file does not account for is judged as without one.
-            if let Some(names) = accounted.get(&index) {
+            let lock = accounted.get(&index);
+            if let Some((_, names)) = lock {
                 dependencies = manifest::read(&path, &file.content, names).unwrap_or(dependencies);
             } else if refused.iter().any(|dir| path.starts_with(dir)) {
                 manifest::unread(&mut dependencies);
             }
             apply_registries(files, directory(&path), &mut dependencies);
+            // A manifest can be outside its lock file's directory.
+            if let Some((lock_dir, _)) = lock {
+                apply_registries(files, lock_dir, &mut dependencies);
+            }
             files[index].dependencies = Ok(dependencies);
         }
     }

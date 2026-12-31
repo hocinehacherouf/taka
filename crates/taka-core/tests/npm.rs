@@ -303,6 +303,40 @@ packages:
     );
 }
 
+/// The settings beside a lock file hold for the manifests below it, locked yet or not.
+#[test]
+fn settings_beside_a_lockfile_reach_the_manifests_below() {
+    for (name, content) in [
+        (".npmrc", "@acme:registry=https://npm.acme.example/\n"),
+        (
+            "pnpm-workspace.yaml",
+            "registries:\n  '@acme': https://npm.acme.example/\n",
+        ),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let member = root.path().join("frontend/packages/a");
+        fs::create_dir_all(&member).unwrap();
+        let lock = "lockfileVersion: '9.0'\nimporters:\n  packages/a: {}\n";
+        fs::write(root.path().join("frontend/pnpm-lock.yaml"), lock).unwrap();
+        fs::write(root.path().join("frontend").join(name), content).unwrap();
+        let manifest = r#"{"dependencies": {"@acme/added": "1.0.0"}}"#;
+        fs::write(member.join("package.json"), manifest).unwrap();
+        let fetch = FixtureFetch::new(&fixtures("http/npm"));
+        let config = config::load(root.path(), None).unwrap();
+        let env = Env::new();
+        let net = Net {
+            fetch: &fetch,
+            github_api_url: &config.github_api_url,
+            now: "2026-12-31T00:00:00Z".parse().unwrap(),
+            env: &env,
+        };
+        let report = engine::run(root.path(), &config, &[&Npm], &net, Mode::Plan);
+        let added = find(&report, "@acme/added");
+        assert_eq!(added.finding.rule, "source-not-assessed", "{name}");
+        assert!(fetch.requests().is_empty(), "{name}");
+    }
+}
+
 /// A bundled package is no more public than what bundles it.
 #[test]
 fn bundled_packages_follow_their_parent() {

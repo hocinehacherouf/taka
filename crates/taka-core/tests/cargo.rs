@@ -448,9 +448,13 @@ fn a_paired_entry_keeps_every_declaration() {
         let two = format!("two = {{ version = \"=1.0.0\", registry = \"{registry}\" }}\n");
         member("b", &two)
     });
+    let many: String = (0..100)
+        .map(|n| format!("x{n} = {{ package = \"two\", version = \"1\" }}\n"))
+        .collect();
+    let many = member("b", &many);
     // The files that differ from a sound workspace, and why the declarations are not known.
     type Case<'a> = (&'a [(&'a str, &'a str)], Option<&'a str>);
-    let cases: [Case; 8] = [
+    let cases: [Case; 9] = [
         (&[], None),
         (&[("c/Cargo.toml", "=")], Some("could not be read")),
         (&[("Cargo.lock", &ghost)], Some("`ghost`")),
@@ -460,6 +464,7 @@ fn a_paired_entry_keeps_every_declaration() {
         (&[("b/Cargo.lock", &lock)], Some("`b`")),
         (&[("b/Cargo.toml", &aliased[0])], Some("bound to no entry")),
         (&[("b/Cargo.toml", &aliased[1])], Some("bound to no entry")),
+        (&[("b/Cargo.toml", &many)], Some("too many declarations")),
     ];
     for (changed, unknown) in cases {
         let repo = tempfile::tempdir().unwrap();

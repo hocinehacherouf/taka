@@ -485,6 +485,21 @@ fn locked_as(declared: &Dependency, locked: &[Dependency], places: &ByName) -> V
     found
 }
 
+/// A crafted manifest can declare one package many thousand times, and each declaration is
+/// copied into every entry it names.
+///
+/// shortcut: at most 100 declarations for an entry. Raise it if a real workspace has more.
+fn declare(declared: &mut Result<Vec<Declared>, String>, path: &Path, requirement: &str) {
+    match declared {
+        Ok(all) if all.len() < 100 => all.push(Declared {
+            path: path.into(),
+            requirement: requirement.into(),
+        }),
+        Ok(_) => *declared = Err("too many declarations".into()),
+        Err(_) => {}
+    }
+}
+
 /// The lock file of a manifest's own directory, else of its workspace above that lists it,
 /// gives its direct dependencies their manifest line; the declarations it covers are then
 /// left out. Under a replaced crates.io, what no lock file covers is foreign, as it is under a
@@ -620,12 +635,8 @@ pub(super) fn pair(files: &mut [ExtractedFile]) {
                             entry.location = dep.location.clone();
                             entry.raw = dep.raw.clone();
                         }
-                        let declared = entry.locked.as_mut().map(|l| &mut l.declared);
-                        if let (Some(Ok(declared)), Some(at)) = (declared, &dep.location) {
-                            declared.push(Declared {
-                                path: at.path.clone(),
-                                requirement: dep.raw.clone(),
-                            });
+                        if let (Some(entry), Some(at)) = (&mut entry.locked, &dep.location) {
+                            declare(&mut entry.declared, &at.path, &dep.raw);
                         }
                     }
                     if !found.is_empty() {

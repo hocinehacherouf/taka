@@ -1189,7 +1189,7 @@ fn hand_made(declared: &[&str], locked: &[(&str, &[&str])]) -> tempfile::TempDir
         lock += &format!(
             "\n[[package]]\nname = \"{name}\"\nversion = \"1.0.0\"\nsource = \"{IO}\"\n\
              checksum = \"{}\"\n{}",
-            "a".repeat(64),
+            "b".repeat(64),
             list(deps)
         );
     }
@@ -1347,7 +1347,7 @@ fn the_newest_version_the_requirement_admits_is_proposed() {
         "version = 4\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\n\
          dependencies = [\n \"p\",\n]\n\n[[package]]\nname = \"p\"\nversion = \"0.6.3\"\n\
          source = \"{IO}\"\nchecksum = \"{}\"\n",
-        "a".repeat(64)
+        "b".repeat(64)
     );
     fs::write(repo.path().join("Cargo.toml"), manifest).unwrap();
     fs::write(repo.path().join("Cargo.lock"), &lock).unwrap();

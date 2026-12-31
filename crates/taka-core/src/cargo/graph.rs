@@ -18,6 +18,8 @@ pub(super) struct Package {
     /// Each feature and what it turns on, with those that optional dependencies are.
     features: BTreeMap<String, Vec<String>>,
     links: Option<String>,
+    /// None for a member.
+    checksum: Option<String>,
 }
 
 struct Needs {
@@ -68,6 +70,7 @@ impl Package {
             dependencies,
             features,
             links,
+            checksum: None,
         }
     }
 
@@ -350,7 +353,10 @@ pub(super) fn listed(line: &IndexLine) -> Result<Package, String> {
         let all = features.entry(name.clone()).or_default();
         all.extend_from_slice(on);
     }
-    Ok(Package::new(dependencies, features, line.links.clone()))
+    Ok(Package {
+        checksum: Some(line.cksum.clone()),
+        ..Package::new(dependencies, features, line.links.clone())
+    })
 }
 
 /// Every entry of the lock, and P at its new version.
@@ -416,6 +422,12 @@ fn checked<'a>(
     let mut own = packages.keys().filter(|id| id.source.is_none());
     if let Some(id) = own.find(|id| !lock.packages.contains_key(id)) {
         return Err(format!("{} is not locked", id.label()));
+    }
+    for (id, entry) in &lock.packages {
+        if entry.checksum != package(packages, id)?.checksum {
+            let id = id.label();
+            return Err(format!("the checksum of {id} is not that of the index"));
+        }
     }
     let found = walk(lock, packages)?;
     for (id, Found { takes, .. }) in &found {
@@ -749,6 +761,18 @@ mod tests {
         }
         let why = check(&Lock::read(&sparse).unwrap(), &packages(&members, &index));
         assert!(why.unwrap_err().contains("needs d"));
+        // No checksum, another one, and one on a member.
+        let text = locked(with_o).text();
+        let pin = format!("checksum = \"{PIN}\"\n");
+        let index = super::tests::index(&strong);
+        for text in [
+            text.replacen(&pin, "", 1),
+            text.replacen(PIN, &"b".repeat(64), 1),
+            text.replacen("0.1.0\"\n", &format!("0.1.0\"\n{pin}"), 1),
+        ] {
+            let why = check(&Lock::read(&text).unwrap(), &packages(&members, &index));
+            assert!(why.unwrap_err().contains("checksum"), "{text}");
+        }
     }
 
     #[test]

@@ -10,7 +10,7 @@ use std::path::Path;
 use crate::advisories::Advisory;
 use crate::ecosystem::{Ecosystem, Net};
 use crate::fetch::SourceError;
-use crate::model::{Dated, Dependency, EcosystemId, Fact, Facts, Release, Signal, fact};
+use crate::model::{Dated, Dependency, EcosystemId, Fact, Facts, PinSource, Release, Signal, fact};
 use image_ref::{ImageRef, parse_image};
 use registry::Tokens;
 
@@ -63,7 +63,11 @@ impl Ecosystem for Docker {
         let tags = registry::list_tags(&image_of(dep)?, net, &self.tokens)?;
         let releases = tags.into_iter();
         Ok(releases
-            .map(|version| Release { version, pin: None })
+            .map(|version| Release {
+                version,
+                pin: None,
+                withdrawn: false,
+            })
             .collect())
     }
 
@@ -74,6 +78,13 @@ impl Ecosystem for Docker {
             Ok(digest) => Signal::Value(digest),
             Err(error) => Signal::Unknown(error.to_string()),
         }
+    }
+
+    /// A tag can be pushed again. A digest that only a lock file holds is not rewritten.
+    fn repins(&self, dep: &Dependency, _: &str, _: &[Release]) -> bool {
+        let reference = &dep.reference;
+        reference.pin.is_none()
+            || (reference.pin_source == Some(PinSource::Inline) && reference.version.is_some())
     }
 
     fn date(&self, dep: &Dependency, version: &str, net: &Net) -> Signal<Dated> {

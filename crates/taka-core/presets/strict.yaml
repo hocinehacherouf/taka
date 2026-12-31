@@ -20,8 +20,10 @@ rules:
   - { name: unknown-vulnerabilities, on: current, when: { vulnerabilities: unknown }, action: review }
   - { name: unknown-exploitation, on: current, when: { exploited: unknown }, action: review }
   - { name: unknown-moved-tag, on: current, when: { moved_tag: unknown }, action: review }
+  - { name: unknown-withdrawn, on: current, when: { withdrawn: unknown }, action: review }
   - { name: vulnerable-current, on: current, when: { vulnerabilities: any }, action: review }
   - { name: end-of-life, on: current, when: { eol: "true" }, action: review }
   - { name: archived, on: current, when: { archived: "true" }, action: review }
+  - { name: withdrawn, on: current, when: { withdrawn: "true" }, action: review }
   - { name: unpinned, on: current, when: { pinned: "false" }, action: review }
   - { name: default-current, on: current, action: allow }

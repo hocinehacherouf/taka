@@ -7,9 +7,9 @@ use ignore::WalkBuilder;
 
 use crate::actions::{LOCK_PATH, lockfile};
 use crate::config::Config;
-use crate::ecosystem::Ecosystem;
+use crate::ecosystem::{Ecosystem, ExtractedFile, max_bytes};
 use crate::model::{Dependency, EcosystemId};
-use crate::parse::read_text;
+use crate::parse::read_text_up_to;
 
 /// Something that could not be read, so its dependencies are unknown.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,6 +30,7 @@ pub fn discover(root: &Path, config: &Config, ecosystems: &[&dyn Ecosystem]) -> 
     let ignored = ignore_set(&config.ignore_paths, &mut found.errors);
     let enabled: Vec<_> = ecosystems
         .iter()
+        .copied()
         .filter(|e| config.is_enabled(e.id()))
         .collect();
     let walk = WalkBuilder::new(root)
@@ -39,6 +40,8 @@ pub fn discover(root: &Path, config: &Config, ecosystems: &[&dyn Ecosystem]) -> 
         .filter_entry(|entry| entry.file_name() != ".git")
         .build();
     let mut lock = None;
+    // The files of each ecosystem in `enabled`.
+    let mut read: Vec<Vec<ExtractedFile>> = enabled.iter().map(|_| Vec::new()).collect();
     for entry in walk {
         let entry = match entry {
             Ok(entry) => entry,
@@ -57,27 +60,39 @@ pub fn discover(root: &Path, config: &Config, ecosystems: &[&dyn Ecosystem]) -> 
         if kind.is_dir() || ignored.is_match(path) {
             continue;
         }
-        let matching: Vec<_> = enabled.iter().filter(|e| e.matches(path)).collect();
+        let readers = enabled.iter().zip(&mut read);
+        let matching: Vec<_> = readers.filter(|(e, _)| e.matches(path)).collect();
         if matching.is_empty() {
             continue;
         }
-        let content = read_text(entry.path()).map_err(|e| e.to_string());
+        let max = max_bytes(&enabled, path);
+        let content = read_text_up_to(entry.path(), max).map_err(|e| e.to_string());
         if path == Path::new(LOCK_PATH)
             && matching
                 .iter()
-                .any(|e| e.id() == EcosystemId::GithubActions)
+                .any(|(e, _)| e.id() == EcosystemId::GithubActions)
         {
             lock = content.as_ref().ok().cloned();
         }
-        for ecosystem in matching {
-            let extracted = content
+        for (ecosystem, files) in matching {
+            let dependencies = content
                 .as_ref()
                 .map_err(Clone::clone)
                 .and_then(|text| ecosystem.extract(path, text));
-            match extracted {
+            files.push(ExtractedFile {
+                path: path.to_path_buf(),
+                content: content.clone().unwrap_or_default(),
+                dependencies,
+            });
+        }
+    }
+    for (ecosystem, mut files) in enabled.iter().zip(read) {
+        ecosystem.pair(&mut files);
+        for file in files {
+            match file.dependencies {
                 Ok(dependencies) => found.dependencies.extend(dependencies),
                 Err(message) => found.errors.push(FileError {
-                    path: path.to_path_buf(),
+                    path: file.path,
                     message,
                 }),
             }
@@ -133,7 +148,10 @@ mod tests {
     use super::*;
     use crate::config;
     use crate::docker::Docker;
-    use crate::model::EcosystemId;
+    use crate::ecosystem::Net;
+    use crate::fetch::SourceError;
+    use crate::model::{Dated, EcosystemId, Release, Signal};
+    use crate::parse::{MAX_BYTES, MAX_LOCKFILE_BYTES};
 
     fn fixture(case: &str) -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -172,6 +190,69 @@ mod tests {
 
         config.enabled.insert(EcosystemId::Docker, false);
         assert!(run(&root, &config).dependencies.is_empty());
+    }
+
+    /// Reads `stub.lock`, however large for a manifest, and drops what it says is locked.
+    struct Paired;
+
+    impl Ecosystem for Paired {
+        fn id(&self) -> EcosystemId {
+            EcosystemId::Cargo
+        }
+        fn matches(&self, path: &Path) -> bool {
+            path == Path::new("stub.lock") || path == Path::new("stub.toml")
+        }
+        fn max_bytes(&self, path: &Path) -> u64 {
+            match path.extension() {
+                Some(e) if e == "lock" => MAX_LOCKFILE_BYTES,
+                _ => MAX_BYTES,
+            }
+        }
+        fn extract(&self, path: &Path, content: &str) -> Result<Vec<Dependency>, String> {
+            Docker::default().extract(path, content)
+        }
+        fn pair(&self, files: &mut [ExtractedFile]) {
+            let locked = files.iter().any(|f| f.path == Path::new("stub.lock"));
+            let manifests = files.iter_mut().filter(|f| f.path.ends_with("stub.toml"));
+            // What could not be read stays an error.
+            for file in manifests.filter(|f| locked && f.dependencies.is_ok()) {
+                file.dependencies = Ok(Vec::new());
+            }
+        }
+        fn parse_arg(&self, _: &str) -> Option<Dependency> {
+            None
+        }
+        fn versions(&self, _: &Dependency, _: &Net) -> Result<Vec<Release>, SourceError> {
+            Ok(Vec::new())
+        }
+        fn date(&self, _: &Dependency, _: &str, _: &Net) -> Signal<Dated> {
+            Signal::NotAssessed
+        }
+        fn rewrite(
+            &self,
+            _: &Dependency,
+            _: &str,
+            _: &str,
+            _: Option<&str>,
+        ) -> Result<String, String> {
+            Err(String::new())
+        }
+    }
+
+    #[test]
+    fn a_large_lock_file_is_read_and_speaks_for_its_manifest() {
+        let root = tempfile::tempdir().unwrap();
+        let large = format!("FROM alpine:3\n{}", "#".repeat(MAX_BYTES as usize));
+        fs::write(root.path().join("stub.lock"), &large).unwrap();
+        fs::write(root.path().join("stub.toml"), "FROM alpine:2\n").unwrap();
+        let config = config::load(root.path(), None).unwrap();
+        let found = discover(root.path(), &config, &[&Paired]);
+        assert_eq!(paths(&found), ["stub.lock"]);
+        assert!(found.errors.is_empty(), "{:?}", found.errors);
+
+        fs::write(root.path().join("stub.toml"), large).unwrap();
+        let found = discover(root.path(), &config, &[&Paired]);
+        assert_eq!(found.errors[0].path, Path::new("stub.toml"));
     }
 
     #[test]

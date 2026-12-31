@@ -23,7 +23,10 @@
     "EcosystemId": {
       "enum": [
         "docker",
-        "github-actions"
+        "github-actions",
+        "cargo",
+        "npm",
+        "pypi"
       ],
       "type": "string"
     },
@@ -157,10 +160,19 @@
     "ecosystems": {
       "additionalProperties": false,
       "properties": {
+        "cargo": {
+          "$ref": "#/$defs/EcosystemConfig"
+        },
         "docker": {
           "$ref": "#/$defs/EcosystemConfig"
         },
         "github-actions": {
+          "$ref": "#/$defs/EcosystemConfig"
+        },
+        "npm": {
+          "$ref": "#/$defs/EcosystemConfig"
+        },
+        "pypi": {
           "$ref": "#/$defs/EcosystemConfig"
         }
       },
@@ -187,10 +199,19 @@
       "additionalProperties": false,
       "default": {},
       "properties": {
+        "cargo": {
+          "type": "boolean"
+        },
         "docker": {
           "type": "boolean"
         },
         "github-actions": {
+          "type": "boolean"
+        },
+        "npm": {
+          "type": "boolean"
+        },
+        "pypi": {
           "type": "boolean"
         }
       },

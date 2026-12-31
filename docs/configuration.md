@@ -202,6 +202,7 @@ records for Docker images, whose contents are `not_assessed`, and few for Action
 | `moved_tag` | current | the tag no longer points to the pinned commit | `true`, `false` |
 | `eol` | current | the release line reached its end of life | `true`, `false` |
 | `archived` | current | the repository is archived | `true`, `false` |
+| `withdrawn` | both | the registry withdrew the version (yanked, deprecated) | `true`, `false` |
 
 ### The four states
 
@@ -245,9 +246,11 @@ rules:
   - { name: unknown-vulnerabilities, on: current, when: { vulnerabilities: unknown }, action: review }
   - { name: unknown-exploitation, on: current, when: { exploited: unknown }, action: review }
   - { name: unknown-moved-tag, on: current, when: { moved_tag: unknown }, action: review }
+  - { name: unknown-withdrawn, on: current, when: { withdrawn: unknown }, action: review }
   - { name: vulnerable-current, on: current, when: { vulnerabilities: any }, action: review }
   - { name: end-of-life, on: current, when: { eol: "true" }, action: review }
   - { name: archived, on: current, when: { archived: "true" }, action: review }
+  - { name: withdrawn, on: current, when: { withdrawn: "true" }, action: review }
   - { name: unpinned-action, on: current, match: { ecosystem: github-actions }, when: { pinned: "false" }, action: review }
   - { name: default-current, on: current, action: allow }
 ```
@@ -277,9 +280,11 @@ rules:
   - { name: unknown-vulnerabilities, on: current, when: { vulnerabilities: unknown }, action: review }
   - { name: unknown-exploitation, on: current, when: { exploited: unknown }, action: review }
   - { name: unknown-moved-tag, on: current, when: { moved_tag: unknown }, action: review }
+  - { name: unknown-withdrawn, on: current, when: { withdrawn: unknown }, action: review }
   - { name: vulnerable-current, on: current, when: { vulnerabilities: any }, action: review }
   - { name: end-of-life, on: current, when: { eol: "true" }, action: review }
   - { name: archived, on: current, when: { archived: "true" }, action: review }
+  - { name: withdrawn, on: current, when: { withdrawn: "true" }, action: review }
   - { name: unpinned, on: current, when: { pinned: "false" }, action: review }
   - { name: default-current, on: current, action: allow }
 ```

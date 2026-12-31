@@ -1,24 +1,24 @@
 //! Discovery, sources, facts and policy put together into a report.
 
+use std::cmp::Ordering;
 use std::collections::BTreeSet;
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{self, AtomicUsize};
 
 use jiff::SignedDuration;
 use jiff::tz::TimeZone;
 
-use crate::actions::github::exact_version_for;
-use crate::advisories::{Advisory, kev};
+use crate::advisories::{Advisory, Known, Package, for_locked, kev};
 use crate::config::Config;
 use crate::discovery::discover;
 use crate::ecosystem::{Ecosystem, Net};
 use crate::fetch::OFFLINE_MISS;
 use crate::model::{
-    Dated, Dependency, EcosystemId, Fact, Facts, NO_RELEASE_DATE, PinSource, Release, Signal, fact,
+    Dated, Dependency, Fact, Facts, NO_RELEASE_DATE, PinSource, Release, Signal, fact,
 };
 use crate::policy::{Action, Scope, Verdict, evaluate, wait_days};
 use crate::report::{DependencyReport, Proposal, Report, ReportError, SCHEMA_VERSION, Summary};
-use crate::version::{TagVersion, UpdateType, candidates, update_type};
+use crate::version::UpdateType;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -32,6 +32,7 @@ const WORKERS: usize = 8;
 const DAYS_PER_YEAR: f64 = 365.25;
 const UNMATCHED: &str = "version cannot be matched against advisories";
 const NO_KEV: &str = "exploited-vulnerability list unavailable";
+const UNLISTED: &str = "the registry does not list this version";
 
 /// Leaves out the dependencies of an ecosystem that is disabled or not in `ecosystems`: a
 /// workflow can name an image.
@@ -43,7 +44,7 @@ pub fn run(
     mode: Mode,
 ) -> Report {
     let found = discover(root, config, ecosystems);
-    let errors: Vec<ReportError> = found
+    let mut errors: Vec<ReportError> = found
         .errors
         .into_iter()
         .map(|e| ReportError {
@@ -57,8 +58,20 @@ pub fn run(
         .filter(|dep| config.is_enabled(dep.ecosystem))
         .filter_map(|dep| Some((dep, *ecosystems.iter().find(|e| e.id() == dep.ecosystem)?)))
         .collect();
-    let assessed = in_parallel(&covered, |(dep, ecosystem)| {
-        assess(dep, config, *ecosystem, net, mode)
+    let packages: BTreeSet<Package> = covered
+        .iter()
+        .filter_map(|(dep, ecosystem)| locked(dep, *ecosystem))
+        .collect();
+    let known = for_locked(&packages, net);
+    // Once for the many packages that share it.
+    let gaps: BTreeSet<&String> = known.values().filter_map(|k| k.error.as_ref()).collect();
+    errors.extend(gaps.into_iter().map(|message| ReportError {
+        scope: "OSV".into(),
+        message: message.clone(),
+    }));
+    let assessed = in_parallel(&covered, |(dep, ecosystem)| match locked(dep, *ecosystem) {
+        Some(package) => assess_locked(dep, config, *ecosystem, net, &known[&package]),
+        None => assess(dep, config, *ecosystem, net, mode),
     });
     let command = match mode {
         Mode::Scan => "scan",
@@ -122,13 +135,18 @@ pub fn check(dep: Dependency, config: &Config, ecosystem: &dyn Ecosystem, net: &
         }
     }
     // An unresolved reference was not assessed: its verdict stands.
-    if !dep.reference.unresolved {
+    if fixed_rule(&dep).is_none() {
         // There is no file to pin it in.
         report.facts.insert(fact::PINNED, Fact::NotApplicable);
         report.finding = evaluate(&config.rules, Scope::Current, &dep, &report.facts);
         // The facts about an update are left out: nothing is being updated.
         let mut facts = Facts::from([(fact::AGE, age(&report.release_date, net.now))]);
-        for key in [fact::VULNERABILITIES, fact::MALICIOUS, fact::EXPLOITED] {
+        for key in [
+            fact::VULNERABILITIES,
+            fact::MALICIOUS,
+            fact::EXPLOITED,
+            fact::WITHDRAWN,
+        ] {
             facts.extend(report.facts.get(key).map(|f| (key, f.clone())));
         }
         report.adoption = Some(evaluate(&config.rules, Scope::Candidate, &dep, &facts));
@@ -142,12 +160,12 @@ pub fn failed(report: &Report) -> bool {
 }
 
 /// `work` on every item, by a few threads; the results keep the order of the items.
-fn in_parallel<T: Sync, R: Send>(items: &[T], work: impl Fn(&T) -> R + Sync) -> Vec<R> {
+pub(crate) fn in_parallel<T: Sync, R: Send>(items: &[T], work: impl Fn(&T) -> R + Sync) -> Vec<R> {
     let next = AtomicUsize::new(0);
     let worker = || {
         let mut done = Vec::new();
         loop {
-            let index = next.fetch_add(1, Ordering::Relaxed);
+            let index = next.fetch_add(1, atomic::Ordering::Relaxed);
             let Some(item) = items.get(index) else {
                 return done;
             };
@@ -173,6 +191,8 @@ struct Assessed {
     errors: BTreeSet<String>,
     /// Whether an advisory came without knowing if it is exploited.
     kev_missing: bool,
+    /// Whether no source but the advisories was asked.
+    advisories_only: bool,
 }
 
 /// `signal`, its reason added to `errors` when a source failed to answer.
@@ -193,8 +213,8 @@ fn assess(
     mode: Mode,
 ) -> Assessed {
     let reference = &dep.reference;
-    if reference.unresolved {
-        return unresolved(dep);
+    if let Some(rule) = fixed_rule(dep) {
+        return not_assessed(dep, rule);
     }
     let mut errors = BTreeSet::new();
     let (versions, listing_error) = match ecosystem.versions(dep, net) {
@@ -202,7 +222,7 @@ fn assess(
         Err(error) => (Vec::new(), Some(error.to_string())),
     };
     let pin = reference.pin.as_deref();
-    let exact = exact_version(dep, reference.version.as_deref(), pin, &versions);
+    let exact = ecosystem.exact_version(reference.version.as_deref(), pin, &versions);
     let mut facts = ecosystem.current_facts(dep, &versions, net);
     let advisories = noted(ecosystem.advisories(dep, net), &mut errors);
     errors.extend(listing_error.clone());
@@ -218,15 +238,19 @@ fn assess(
     facts.extend(advisory_facts(&advisories, &affecting));
 
     let current = reference.version.clone().or_else(|| exact.clone());
+    let gap = listing_error.as_deref().unwrap_or(UNLISTED);
+    let withdrawn = withdrawn(ecosystem, current.as_deref(), &versions, gap);
+    facts.insert(fact::WITHDRAWN, withdrawn);
     let undated = || Signal::Unknown(listing_error.clone().unwrap_or("version not known".into()));
     let release_date = match &current {
         Some(version) => noted(ecosystem.date(dep, version, net), &mut errors),
         None => undated(),
     };
-    let newer = match &current {
-        Some(version) => candidates(version, &versions),
+    let mut newer = match &current {
+        Some(version) => ecosystem.version_order().candidates(version, &versions),
         None => Vec::new(),
     };
+    newer.retain(|release| !release.withdrawn);
     let (newest, newest_date) = match newer.first() {
         Some(release) => {
             let date = ecosystem.date(dep, &release.version, net);
@@ -281,10 +305,98 @@ fn assess(
         libyears,
         errors,
         kev_missing,
+        advisories_only: false,
     }
 }
 
-fn unresolved(dep: &Dependency) -> Assessed {
+/// Whether the version in use was withdrawn. One that is not listed may have been removed:
+/// `gap` is then the reason.
+fn withdrawn(
+    ecosystem: &dyn Ecosystem,
+    version: Option<&str>,
+    versions: &[Release],
+    gap: &str,
+) -> Fact {
+    if ecosystem.osv_ecosystem().is_none() {
+        return Fact::NotApplicable;
+    }
+    let same = |r: &&Release| {
+        let order = version.and_then(|v| ecosystem.version_order().compare(&r.version, v));
+        order == Some(Ordering::Equal)
+    };
+    let exact = versions
+        .iter()
+        .find(|r| Some(r.version.as_str()) == version);
+    match exact.or_else(|| versions.iter().find(same)) {
+        Some(release) => Fact::Bool(release.withdrawn),
+        None => Fact::Unknown(gap.into()),
+    }
+}
+
+/// The package to look up in the OSV batch, when that is all a dependency is judged from: a
+/// registry document for each transitive package would be too much to ask.
+fn locked(dep: &Dependency, ecosystem: &dyn Ecosystem) -> Option<Package> {
+    if !dep.transitive || fixed_rule(dep).is_some() {
+        return None;
+    }
+    Some(Package {
+        ecosystem: ecosystem.osv_ecosystem()?,
+        order: ecosystem.version_order(),
+        name: dep.name.clone(),
+        version: dep.reference.version.clone()?,
+    })
+}
+
+fn assess_locked(
+    dep: &Dependency,
+    config: &Config,
+    ecosystem: &dyn Ecosystem,
+    net: &Net,
+    known: &Known,
+) -> Assessed {
+    // OSV matched the version itself.
+    let affecting = Signal::Value(known.advisories.iter().collect());
+    let mut facts = Facts::from(advisory_facts(&Signal::Value(Vec::new()), &affecting));
+    if let Some(reason) = &known.error {
+        for fact in facts.values_mut() {
+            // What was found stands; what was not proves nothing.
+            if !matches!(fact, Fact::Bool(true) | Fact::Count(1..)) {
+                *fact = Fact::Unknown(reason.clone());
+            }
+        }
+    }
+    facts.extend(ecosystem.current_facts(dep, &[], net));
+    facts.extend([
+        (fact::AGE, Fact::NotAssessed),
+        (fact::WITHDRAWN, Fact::NotAssessed),
+    ]);
+    let kev_missing =
+        known.error.is_none() && known.advisories.iter().any(|a| a.exploited.is_none());
+    Assessed {
+        report: DependencyReport {
+            exact_version: dep.reference.version.clone(),
+            release_date: Signal::NotAssessed,
+            finding: evaluate(&config.rules, Scope::Current, dep, &facts),
+            facts,
+            advisories: known.advisories.iter().map(Into::into).collect(),
+            ..not_assessed(dep, "").report
+        },
+        libyears: None,
+        errors: BTreeSet::new(),
+        kev_missing,
+        advisories_only: true,
+    }
+}
+
+/// The rule behind the verdict of a dependency that no source is asked about.
+fn fixed_rule(dep: &Dependency) -> Option<&'static str> {
+    if dep.foreign.is_some() {
+        return Some("source-not-assessed");
+    }
+    dep.reference.unresolved.then_some("unresolved-reference")
+}
+
+fn not_assessed(dep: &Dependency, rule: &str) -> Assessed {
     let report = DependencyReport {
         dependency: dep.clone(),
         exact_version: None,
@@ -292,7 +404,7 @@ fn unresolved(dep: &Dependency) -> Assessed {
         facts: Facts::new(),
         finding: Verdict {
             action: Action::Review,
-            rule: "unresolved-reference".into(),
+            rule: rule.into(),
             origin: "taka".into(),
         },
         adoption: None,
@@ -307,19 +419,7 @@ fn unresolved(dep: &Dependency) -> Assessed {
         libyears: None,
         errors: BTreeSet::new(),
         kev_missing: false,
-    }
-}
-
-/// For an image, its tag: a registry does not say which release a tag stands for.
-fn exact_version(
-    dep: &Dependency,
-    version: Option<&str>,
-    pin: Option<&str>,
-    versions: &[Release],
-) -> Option<String> {
-    match dep.ecosystem {
-        EcosystemId::Docker => version.map(String::from),
-        EcosystemId::GithubActions => exact_version_for(version, pin, versions),
+        advisories_only: false,
     }
 }
 
@@ -450,7 +550,9 @@ impl Judge<'_> {
                     noted(date, self.errors)
                 }
             };
-            let mut proposal = self.judge(release, self.update_type(&release.version), &date);
+            let order = self.ecosystem.version_order();
+            let kind = order.update_type(self.current, &release.version);
+            let mut proposal = self.judge(release, kind, &date);
             let allowed = proposal.verdict.action == Action::Allow;
             // Asked only for what is shown: it may cost a request.
             if index == 0 || allowed {
@@ -479,19 +581,10 @@ impl Judge<'_> {
         let reference = &self.dep.reference;
         let kind = match &reference.pin {
             None if self.pinning() => UpdateType::Pin,
-            // For an action, a tag that no longer matches its pin is the `moved_tag` fact.
-            Some(_)
-                if self.dep.ecosystem == EcosystemId::Docker
-                    && reference.pin_source == Some(PinSource::Inline)
-                    && reference.version.is_some() =>
-            {
-                UpdateType::Digest
-            }
-            _ => return None,
+            None => return None,
+            Some(_) => UpdateType::Digest,
         };
-        let listed = self.versions.iter().any(|r| r.version == self.current);
-        if self.dep.ecosystem == EcosystemId::GithubActions && !listed {
-            // A branch has no pin to propose. A listing that failed is already an error.
+        if !(self.ecosystem).repins(self.dep, self.current, self.versions) {
             return None;
         }
         let pin = self.pin_of(self.current);
@@ -504,6 +597,7 @@ impl Judge<'_> {
         let release = Release {
             version: self.current.into(),
             pin: Some(now.clone()),
+            withdrawn: false,
         };
         Some(Proposal {
             pin,
@@ -514,13 +608,20 @@ impl Judge<'_> {
     /// Leaves the pin out.
     fn judge(&self, release: &Release, kind: UpdateType, date: &Signal<Dated>) -> Proposal {
         let (version, commit) = (release.version.as_str(), release.pin.as_deref());
-        let exact = exact_version(self.dep, Some(version), commit, self.versions);
+        let exact = (self.ecosystem).exact_version(Some(version), commit, self.versions);
         let affecting = affecting(self.advisories, exact.as_deref(), commit, UNMATCHED);
         let introduced = only_in(&affecting, self.affecting);
         let fixed = only_in(self.affecting, &affecting);
         let mut facts = Facts::from([
             (fact::AGE, age(date, self.net.now)),
             (fact::UPDATE_TYPE, Fact::Kind(kind)),
+            (
+                fact::WITHDRAWN,
+                match self.ecosystem.osv_ecosystem() {
+                    Some(_) => Fact::Bool(release.withdrawn),
+                    None => Fact::NotApplicable,
+                },
+            ),
             (
                 fact::INTRODUCES_VULNERABILITY,
                 fact_of(&introduced, |found| Fact::Bool(!found.is_empty())),
@@ -544,12 +645,6 @@ impl Judge<'_> {
                 _ => Vec::new(),
             },
         }
-    }
-
-    /// Candidates always parse: a tag that does not is never one.
-    fn update_type(&self, version: &str) -> UpdateType {
-        let parse = |tag| TagVersion::parse(tag).expect("a candidate is a version");
-        update_type(&parse(self.current), &parse(version))
     }
 
     fn pinning(&self) -> bool {
@@ -590,9 +685,13 @@ fn summarise(assessed: &[Assessed]) -> Summary {
     };
     let mut not_assessed = BTreeSet::new();
     for Assessed {
-        report, libyears, ..
+        report,
+        libyears,
+        advisories_only,
+        ..
     } in assessed
     {
+        summary.advisories_only += usize::from(*advisories_only);
         let id = report.dependency.ecosystem;
         summary.unresolved += usize::from(report.dependency.reference.unresolved);
         *summary.findings.entry(report.finding.action).or_default() += 1;

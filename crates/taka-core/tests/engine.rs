@@ -9,11 +9,14 @@ use taka_core::config;
 use taka_core::docker::Docker;
 use taka_core::ecosystem::{Ecosystem, Env, Net};
 use taka_core::engine::{self, CANDIDATE_CAP, Mode, failed};
-use taka_core::fetch::{CachedFetch, Fetch, FixtureFetch, OFFLINE_MISS};
-use taka_core::model::{Fact, Signal, fact};
+use taka_core::fetch::{CachedFetch, Fetch, FixtureFetch, OFFLINE_MISS, SourceError, get_json};
+use taka_core::model::{
+    DateOrigin, Dated, Dependency, EcosystemId, Fact, Location, Reference, Release, Signal, fact,
+};
+use taka_core::plan;
 use taka_core::policy::{Action, Verdict};
 use taka_core::report::{DependencyReport, Report};
-use taka_core::version::UpdateType;
+use taka_core::version::{UpdateType, VersionOrder};
 
 const NGINX: &str = "docker.io/library/nginx";
 const NGINX_TAGS: &str = "https://registry-1.docker.io/v2/library/nginx/tags/list?n=1000";
@@ -44,7 +47,11 @@ fn mixed(mode: Mode) -> Report {
 
 /// The mixed answers, with `first` taking precedence.
 fn mixed_with(first: &[Value]) -> FixtureFetch {
-    let dir = fixtures("http/mixed");
+    answers_with("http/mixed", first)
+}
+
+fn answers_with(recorded: &str, first: &[Value]) -> FixtureFetch {
+    let dir = fixtures(recorded);
     let text = fs::read(dir.join("index.json")).unwrap();
     let mut index: Vec<Value> = serde_json::from_slice(&text).unwrap();
     for entry in &mut index {
@@ -348,4 +355,184 @@ fn check_flags_a_malicious_record() {
         (Action::Block, "malicious-candidate"),
     ];
     assert_eq!(rulings(&one), want);
+}
+
+/// A package ecosystem over `stub.lock`, which has a `<kind> <name> <version>` a line. Its
+/// registry answers `{"<version>": <withdrawn>}`.
+struct Stub;
+
+impl Ecosystem for Stub {
+    fn id(&self) -> EcosystemId {
+        EcosystemId::Npm
+    }
+
+    fn matches(&self, path: &Path) -> bool {
+        path == Path::new("stub.lock")
+    }
+
+    fn extract(&self, path: &Path, content: &str) -> Result<Vec<Dependency>, String> {
+        let dependency = |(line, text): (u32, &str)| {
+            let [kind, name, version] = text.split(' ').collect::<Vec<_>>()[..] else {
+                return Err(format!("not a package: {text}"));
+            };
+            Ok(Dependency {
+                ecosystem: self.id(),
+                name: name.into(),
+                reference: Reference {
+                    version: Some(version.into()),
+                    pin: None,
+                    pin_source: None,
+                    unresolved: false,
+                },
+                location: Some(Location {
+                    path: path.into(),
+                    line,
+                }),
+                raw: text.into(),
+                transitive: kind == "transitive",
+                unresolved_reason: None,
+                foreign: (kind == "foreign").then(|| "not from the stub registry".into()),
+            })
+        };
+        (1..).zip(content.lines()).map(dependency).collect()
+    }
+
+    fn parse_arg(&self, _: &str) -> Option<Dependency> {
+        None
+    }
+
+    fn version_order(&self) -> VersionOrder {
+        VersionOrder::Semver
+    }
+
+    fn osv_ecosystem(&self) -> Option<&'static str> {
+        Some("npm")
+    }
+
+    fn versions(&self, dep: &Dependency, net: &Net) -> Result<Vec<Release>, SourceError> {
+        let url = format!("https://registry.example/{}", dep.name);
+        let listed = get_json(net.fetch, &url, vec![], std::time::Duration::ZERO)?;
+        let listed = listed.as_object().unwrap().iter();
+        Ok(listed
+            .map(|(version, withdrawn)| Release {
+                version: version.clone(),
+                pin: None,
+                withdrawn: withdrawn == true,
+            })
+            .collect())
+    }
+
+    fn date(&self, _: &Dependency, _: &str, _: &Net) -> Signal<Dated> {
+        Signal::Value(Dated {
+            at: "2026-01-01T00:00:00Z".parse().unwrap(),
+            origin: DateOrigin::Registry,
+        })
+    }
+
+    fn rewrite(&self, _: &Dependency, _: &str, _: &str, _: Option<&str>) -> Result<String, String> {
+        Err("taka does not write stub.lock yet".into())
+    }
+}
+
+/// A `plan` of a directory that holds only this `stub.lock`, and the reasons of what the plan
+/// leaves out.
+fn run_stub(lock: &str, fetch: &dyn Fetch) -> (Report, Vec<String>) {
+    let repo = tempfile::tempdir().unwrap();
+    fs::write(repo.path().join("stub.lock"), lock).unwrap();
+    let config = config::load(repo.path(), None).unwrap();
+    let net = Net {
+        fetch,
+        github_api_url: &config.github_api_url,
+        now: "2026-12-28T00:00:00Z".parse().unwrap(),
+        env: &Env::new(),
+    };
+    let report = engine::run(repo.path(), &config, &[&Stub], &net, Mode::Plan);
+    let plan = plan::build(repo.path(), &report, &config, &[&Stub], &[]).unwrap();
+    (report, plan.skipped.into_iter().map(|s| s.reason).collect())
+}
+
+fn registry(name: &str, versions: Value) -> [Value; 2] {
+    [
+        json!({"method": "GET", "url": format!("https://registry.example/{name}"),
+            "status": 200, "body": versions.to_string()}),
+        json!({"method": "POST", "url": "https://api.osv.dev/v1/query",
+            "body_contains": name, "status": 200, "body": "{}"}),
+    ]
+}
+
+#[test]
+fn transitive_packages_are_judged_from_osv_alone() {
+    let clean: Vec<String> = (0..999).map(|n| format!("a{n}")).collect();
+    let mut lock = String::from("direct left-pad 1.0.0\n");
+    // Neither in the order of the queries nor in that of the answers.
+    lock += "transitive minimist 1.2.5\ntransitive chalk 5.6.1\n";
+    for name in &clean {
+        lock += &format!("transitive {name} 1.0.0\n");
+    }
+    // The packages are asked for by name: `chalk` ends the first batch.
+    let hit = fs::read(fixtures("http/osv/batch-first.json")).unwrap();
+    let mut results = vec![json!({}); 999];
+    results.push(serde_json::from_slice(&hit).unwrap());
+    let batch = "https://api.osv.dev/v1/querybatch";
+    let mut first = registry("left-pad", json!({"1.0.0": false})).to_vec();
+    first.push(
+        json!({"method": "POST", "url": batch, "body_contains": "\"chalk\"",
+        "status": 200, "body": json!({"results": results}).to_string()}),
+    );
+    let fetch = answers_with("http/osv", &first);
+    let (report, _) = run_stub(&lock, &fetch);
+
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert_eq!(report.summary.advisories_only, 1001);
+    let chalk = find(&report, "chalk");
+    assert_eq!(ruling(&chalk.finding), (Action::Block, "malicious-current"));
+    let minimist = find(&report, "minimist");
+    let want = (Action::Review, "vulnerable-current");
+    assert_eq!(ruling(&minimist.finding), want);
+    assert_eq!(minimist.advisories[0].fixed_in, ["0.2.4", "1.2.6"]);
+    assert_eq!(minimist.advisories[0].exploited, Some(false));
+    for key in [fact::AGE, fact::WITHDRAWN] {
+        assert_eq!(minimist.facts[key], Fact::NotAssessed, "{key}");
+    }
+    assert_eq!(minimist.facts[fact::PINNED], Fact::Bool(false));
+    for name in &clean {
+        assert_eq!(find(&report, name).finding.action, Action::Allow, "{name}");
+    }
+
+    let requests = fetch.requests();
+    let count = |start: &str| requests.iter().filter(|r| r.url.starts_with(start)).count();
+    assert_eq!(count(batch), 2);
+    assert_eq!(count("https://api.osv.dev/v1/vulns/"), 2);
+    assert_eq!(count("https://registry.example/"), 1);
+}
+
+#[test]
+fn a_package_from_elsewhere_is_reviewed_and_named_to_no_source() {
+    let fetch = answers_with("http/osv", &[]);
+    let (report, _) = run_stub("foreign secret 1.0.0\n", &fetch);
+    let secret = find(&report, "secret");
+    let want = (Action::Review, "source-not-assessed");
+    assert_eq!(ruling(&secret.finding), want);
+    assert!(secret.facts.is_empty());
+    assert!(fetch.requests().is_empty());
+}
+
+#[test]
+fn withdrawn_versions_are_reviewed_and_never_proposed() {
+    let versions = json!({"1.0.0": true, "1.1.0": false, "1.2.0": true, "1.3.0-rc.1": false});
+    let fetch = answers_with("http/osv", &registry("left-pad", versions));
+    let (report, skipped) = run_stub("direct left-pad 1.0.0\n", &fetch);
+    let one = find(&report, "left-pad");
+    assert_eq!(ruling(&one.finding), (Action::Review, "withdrawn"));
+    assert_eq!(one.newest.as_deref(), Some("1.1.0"));
+    let proposal = one.proposal.as_ref().unwrap();
+    assert_eq!(proposal.version, "1.1.0");
+    assert_eq!(proposal.facts[fact::WITHDRAWN], Fact::Bool(false));
+    assert!(one.held_back.is_none());
+    assert_eq!(skipped, ["taka does not write stub.lock yet"]);
+
+    // A version the registry no longer lists may have been removed for a reason.
+    let (report, _) = run_stub("direct left-pad 0.9.0\n", &fetch);
+    let finding = &find(&report, "left-pad").finding;
+    assert_eq!(ruling(finding), (Action::Review, "unknown-withdrawn"));
 }

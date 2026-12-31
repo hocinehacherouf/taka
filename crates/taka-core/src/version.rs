@@ -1,9 +1,12 @@
-//! Version tags: parsing and comparison.
+//! Versions: parsing and comparison.
+
+use std::cmp::Ordering;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::model::Release;
+use crate::pep440;
 
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
@@ -81,11 +84,101 @@ pub fn newer(a: &TagVersion, than: &TagVersion) -> bool {
 
 /// Named after the first part that differs.
 pub fn update_type(from: &TagVersion, to: &TagVersion) -> UpdateType {
-    match from.parts.iter().zip(&to.parts).position(|(a, b)| a != b) {
+    first_difference(&from.parts, &to.parts)
+}
+
+/// A missing part counts as zero.
+fn first_difference(from: &[u64], to: &[u64]) -> UpdateType {
+    let part = |v: &[u64], i| v.get(i).copied().unwrap_or(0);
+    match (0..2).find(|&i| part(from, i) != part(to, i)) {
         Some(0) => UpdateType::Major,
-        Some(1) => UpdateType::Minor,
-        _ => UpdateType::Patch,
+        Some(_) => UpdateType::Minor,
+        None => UpdateType::Patch,
     }
+}
+
+/// How the versions of an ecosystem compare.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum VersionOrder {
+    /// Tags, compared with those of the same format only.
+    #[default]
+    Tag,
+    /// Semantic Versioning 2.0.
+    Semver,
+    /// PEP 440, for Python.
+    Pep440,
+}
+
+impl VersionOrder {
+    /// Whether `version` is one. Any text can be a tag.
+    pub fn reads(self, version: &str) -> bool {
+        self == VersionOrder::Tag || self.compare(version, version).is_some()
+    }
+
+    /// `None` when `a` or `b` is not a version.
+    pub fn compare(self, a: &str, b: &str) -> Option<Ordering> {
+        Some(match self {
+            VersionOrder::Tag => TagVersion::parse(a)?
+                .parts
+                .cmp(&TagVersion::parse(b)?.parts),
+            VersionOrder::Semver => semver(a)?.cmp_precedence(&semver(b)?),
+            VersionOrder::Pep440 => pep440::Version::parse(a)?.cmp(&pep440::Version::parse(b)?),
+        })
+    }
+
+    fn is_prerelease(self, version: &str) -> bool {
+        match self {
+            VersionOrder::Tag => false,
+            VersionOrder::Semver => semver(version).is_some_and(|v| !v.pre.is_empty()),
+            VersionOrder::Pep440 => {
+                pep440::Version::parse(version).is_some_and(|v| v.is_prerelease())
+            }
+        }
+    }
+
+    /// The releases that can replace `current`, newest first. A pre-release only replaces
+    /// another one.
+    pub fn candidates<'a>(self, current: &str, all: &'a [Release]) -> Vec<&'a Release> {
+        if self == VersionOrder::Tag {
+            return candidates(current, all);
+        }
+        let prerelease = self.is_prerelease(current);
+        let mut found: Vec<&Release> = all
+            .iter()
+            .filter(|r| self.compare(&r.version, current) == Some(Ordering::Greater))
+            .filter(|r| prerelease || !self.is_prerelease(&r.version))
+            .collect();
+        found.sort_by(|a, b| {
+            let order = self.compare(&b.version, &a.version);
+            order.expect("a candidate is a version")
+        });
+        found
+    }
+
+    /// Between two versions that `compare` reads.
+    pub fn update_type(self, from: &str, to: &str) -> UpdateType {
+        let parts = |version: &str| {
+            let parts = match self {
+                VersionOrder::Tag => TagVersion::parse(version).map(|v| (0, v.parts)),
+                VersionOrder::Semver => {
+                    semver(version).map(|v| (0, vec![v.major, v.minor, v.patch]))
+                }
+                VersionOrder::Pep440 => {
+                    pep440::Version::parse(version).map(|v| (v.epoch, v.release))
+                }
+            };
+            parts.expect("a candidate is a version")
+        };
+        let ((from_epoch, from), (to_epoch, to)) = (parts(from), parts(to));
+        if from_epoch != to_epoch {
+            return UpdateType::Major;
+        }
+        first_difference(&from, &to)
+    }
+}
+
+fn semver(version: &str) -> Option<semver::Version> {
+    semver::Version::parse(version).ok()
 }
 
 /// A first part such as 20240807 is a snapshot date, not a major version.
@@ -136,6 +229,7 @@ mod tests {
         let rel = |v: &str| Release {
             version: v.into(),
             pin: None,
+            withdrawn: false,
         };
         let all: Vec<Release> = [
             "1.26-alpine",
@@ -176,6 +270,58 @@ mod tests {
         assert_eq!(got("20240101", &["20240807", "4"]), ["20240807"]);
         assert_eq!(got("1.9", &["1.10"]), ["1.10"]);
         assert_eq!(got("v1.2.3", &["1.3.0"]), ["1.3.0"]);
+    }
+
+    #[test]
+    fn version_orders() {
+        use Ordering::{Equal, Greater, Less};
+        use VersionOrder::{Pep440, Semver};
+        for (order, a, b, want) in [
+            (Semver, "1.0.0-rc.1", "1.0.0", Some(Less)),
+            (Semver, "1.0.0+a", "1.0.0+b", Some(Equal)),
+            (Semver, "1.10.0", "1.9.0", Some(Greater)),
+            (Semver, "1.0", "1.0.0", None),
+            (Pep440, "1.0.dev1", "1.0a1", Some(Less)),
+            (Pep440, "1.0a1.dev2", "1.0a1", Some(Less)),
+            (Pep440, "1.0a1", "1.0rc1", Some(Less)),
+            (Pep440, "1.0rc1", "1.0", Some(Less)),
+            (Pep440, "1.0", "1.0.post1", Some(Less)),
+            (Pep440, "1.0.post1.dev1", "1.0.post1", Some(Less)),
+            (Pep440, "1.0", "1.0+local.1", Some(Less)),
+            (Pep440, "1.10", "1.9", Some(Greater)),
+            (Pep440, "1!0.5", "2.0", Some(Greater)),
+            (Pep440, "1.0", "1.0.0", Some(Equal)),
+            (Pep440, "v1.0", "1.0", Some(Equal)),
+            (Pep440, "1.0-1", "1.0.post1", Some(Equal)),
+            (Pep440, "1.0-Preview_2", "1.0rc2", Some(Equal)),
+            (Pep440, "1.0a.dev1", "1.0a0.dev1", Some(Equal)),
+            (Pep440, "1.0-final", "1.0", None),
+            (Pep440, "1.*", "1.0", None),
+            (Pep440, "", "1.0", None),
+        ] {
+            assert_eq!(order.compare(a, b), want, "{a} {b}");
+        }
+
+        // A pre-release is a candidate only for a pre-release.
+        let got = |order: VersionOrder, current: &str, all: &[&str]| {
+            let release = |v: &&str| Release {
+                version: v.to_string(),
+                pin: None,
+                withdrawn: false,
+            };
+            let all: Vec<Release> = all.iter().map(release).collect();
+            let found = order.candidates(current, &all);
+            Vec::from_iter(found.iter().map(|r| r.version.clone()))
+        };
+        let all = ["1.9.0", "2.0.0-rc.1", "1.10.0", "1.0.0"];
+        assert_eq!(got(Semver, "1.0.0", &all), ["1.10.0", "1.9.0"]);
+        assert_eq!(got(Semver, "2.0.0-beta", &all), ["2.0.0-rc.1"]);
+        let all = ["1.1", "2.0.dev1", "2.0b1", "1.1.post1"];
+        assert_eq!(got(Pep440, "1.0", &all), ["1.1.post1", "1.1"]);
+
+        assert_eq!(Pep440.update_type("1.0", "1.0.1"), UpdateType::Patch);
+        assert_eq!(Pep440.update_type("1", "1.2"), UpdateType::Minor);
+        assert_eq!(Pep440.update_type("1.0", "1!1.0"), UpdateType::Major);
     }
 
     #[test]

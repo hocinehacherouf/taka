@@ -39,6 +39,8 @@ pub struct Summary {
     pub libyears_total: f64,
     /// Dependencies left out of the libyears for want of a date.
     pub undated: usize,
+    /// Transitive packages checked against advisories, and nothing else.
+    pub advisories_only: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]

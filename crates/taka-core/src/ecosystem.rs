@@ -1,11 +1,13 @@
 //! What an ecosystem must provide.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use crate::advisories::Advisory;
+use crate::advisories::{self, Advisory};
 use crate::fetch::{Fetch, SourceError, host_of};
-use crate::model::{Dated, Dependency, EcosystemId, Facts, Release, Signal};
+use crate::model::{Dated, Dependency, EcosystemId, Fact, Facts, Release, Signal, fact};
+use crate::parse::MAX_BYTES;
+use crate::version::VersionOrder;
 
 /// Environment variables, passed in so tests never read the process environment.
 pub type Env = BTreeMap<String, String>;
@@ -32,21 +34,80 @@ impl Net<'_> {
     }
 }
 
+/// A file an ecosystem matched, for [`Ecosystem::pair`].
+#[derive(Debug)]
+pub struct ExtractedFile {
+    /// Relative to the scanned root.
+    pub path: PathBuf,
+    /// Empty when the file could not be read.
+    pub content: String,
+    /// What `extract` answered. An error goes to the report as this file's.
+    pub dependencies: Result<Vec<Dependency>, String>,
+}
+
 pub trait Ecosystem: Sync {
     fn id(&self) -> EcosystemId;
     /// Whether this ecosystem reads the file at `path`, relative to the scanned root.
     fn matches(&self, path: &Path) -> bool;
     fn extract(&self, path: &Path, content: &str) -> Result<Vec<Dependency>, String>;
+    /// The largest size of the file at `path` that is read.
+    fn max_bytes(&self, _path: &Path) -> u64 {
+        MAX_BYTES
+    }
+    /// Sees every file of this ecosystem at once, after `extract` and before anything is
+    /// judged: a lock file can speak for the manifest beside it.
+    fn pair(&self, _files: &mut [ExtractedFile]) {}
     /// For `taka check`: the dependency has no location.
     fn parse_arg(&self, arg: &str) -> Option<Dependency>;
+    fn version_order(&self) -> VersionOrder {
+        VersionOrder::Tag
+    }
+    /// The name OSV gives this ecosystem, for one whose packages have a name and an exact
+    /// version. Its transitive dependencies are then judged from OSV alone, and its registry
+    /// can withdraw a version.
+    fn osv_ecosystem(&self) -> Option<&'static str> {
+        None
+    }
+    /// The version to match with advisories. `None` when it is not known.
+    fn exact_version(
+        &self,
+        version: Option<&str>,
+        _pin: Option<&str>,
+        _versions: &[Release],
+    ) -> Option<String> {
+        let version = version.filter(|v| self.version_order().reads(v));
+        version.map(String::from)
+    }
     /// Every known version, current included, pin filled when the listing gives it.
     fn versions(&self, dep: &Dependency, net: &Net) -> Result<Vec<Release>, SourceError>;
     /// Digest or commit of that version.
-    fn pin_of(&self, dep: &Dependency, version: &str, net: &Net) -> Signal<String>;
+    fn pin_of(&self, _dep: &Dependency, _version: &str, _net: &Net) -> Signal<String> {
+        Signal::NotApplicable
+    }
+    /// Whether `version`, the one in use, can be proposed again with a first or a new pin.
+    fn repins(&self, _dep: &Dependency, _version: &str, _versions: &[Release]) -> bool {
+        false
+    }
     fn date(&self, dep: &Dependency, version: &str, net: &Net) -> Signal<Dated>;
     /// pinned, moved_tag, eol, archived.
-    fn current_facts(&self, dep: &Dependency, versions: &[Release], net: &Net) -> Facts;
-    fn advisories(&self, dep: &Dependency, net: &Net) -> Signal<Vec<Advisory>>;
+    fn current_facts(&self, dep: &Dependency, _versions: &[Release], _net: &Net) -> Facts {
+        Facts::from([
+            (fact::PINNED, Fact::Bool(dep.reference.pin.is_some())),
+            (fact::MOVED_TAG, Fact::NotApplicable),
+            (fact::EOL, Fact::NotApplicable),
+            (fact::ARCHIVED, Fact::NotApplicable),
+        ])
+    }
+    /// Those of every version: the caller matches them.
+    fn advisories(&self, dep: &Dependency, net: &Net) -> Signal<Vec<Advisory>> {
+        let Some(ecosystem) = self.osv_ecosystem() else {
+            return Signal::NotAssessed;
+        };
+        match advisories::for_package(ecosystem, &dep.name, self.version_order(), net) {
+            Ok(found) => Signal::Value(found),
+            Err(error) => Signal::Unknown(error.to_string()),
+        }
+    }
     /// The line with `dep`'s reference replaced by `version` and, when given, `pin`.
     /// Pure text. `Err` says why the line cannot be rewritten.
     fn rewrite(
@@ -56,6 +117,13 @@ pub trait Ecosystem: Sync {
         version: &str,
         pin: Option<&str>,
     ) -> Result<String, String>;
+}
+
+/// The largest size at which one of `ecosystems` reads the file at `path`.
+pub(crate) fn max_bytes(ecosystems: &[&dyn Ecosystem], path: &Path) -> u64 {
+    let readers = ecosystems.iter().filter(|e| e.matches(path));
+    let largest = readers.map(|e| e.max_bytes(path)).max();
+    largest.unwrap_or(MAX_BYTES)
 }
 
 /// What is before and after the one occurrence of `raw` on `line`.

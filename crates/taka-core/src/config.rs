@@ -202,7 +202,8 @@ struct Loader {
 
 impl Loader {
     fn new(root: PathBuf) -> Self {
-        let all = [EcosystemId::Docker, EcosystemId::GithubActions];
+        use EcosystemId::{Cargo, Docker, GithubActions, Npm, Pypi};
+        let all = [Docker, GithubActions, Cargo, Npm, Pypi];
         Loader {
             root,
             stack: Vec::new(),
@@ -212,7 +213,8 @@ impl Loader {
             pin_set: BTreeSet::new(),
             config: Config {
                 enabled: all.map(|id| (id, true)).into(),
-                pin: all.map(|id| (id, false)).into(),
+                // A lock file pins the packages of the others.
+                pin: [Docker, GithubActions].map(|id| (id, false)).into(),
                 ignore_paths: Vec::new(),
                 github_api_url: GITHUB_API_URL.to_string(),
                 rules: Vec::new(),
@@ -516,12 +518,15 @@ mod tests {
             location: None,
             raw: "actions/checkout@v4".into(),
             transitive: false,
+            unresolved_reason: None,
+            foreign: None,
         };
         for name in ["balanced", "strict"] {
             for (scope, key) in [
                 (Scope::Current, fact::VULNERABILITIES),
                 (Scope::Current, fact::EXPLOITED),
                 (Scope::Current, fact::MOVED_TAG),
+                (Scope::Current, fact::WITHDRAWN),
                 (Scope::Candidate, fact::EXPLOITED),
             ] {
                 let facts = Facts::from([

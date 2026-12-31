@@ -284,6 +284,8 @@ mod tests {
             location: None,
             raw: "actions/checkout@v4".into(),
             transitive: false,
+            unresolved_reason: None,
+            foreign: None,
         }
     }
 

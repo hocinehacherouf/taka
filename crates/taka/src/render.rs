@@ -56,11 +56,26 @@ pub fn terminal(report: &Report) -> String {
     if report.command != "check" {
         totals(&mut out, report);
     }
+    let mut folded: BTreeMap<String, usize> = BTreeMap::new();
     for one in &report.dependencies {
+        if one.dependency.transitive
+            && one.finding.action == Action::Allow
+            && let Some(at) = &one.dependency.location
+        {
+            *folded.entry(at.path.display().to_string()).or_default() += 1;
+            continue;
+        }
         if !out.is_empty() {
             line(&mut out, "");
         }
         dependency(&mut out, one, report.generated_at);
+    }
+    if !folded.is_empty() {
+        line(&mut out, "");
+    }
+    for (path, count) in folded {
+        let text = format!("{path}: {count} more transitive, verdict allow");
+        line(&mut out, &text);
     }
     if !report.errors.is_empty() {
         line(&mut out, "");
@@ -191,6 +206,13 @@ fn totals(out: &mut String, report: &Report) {
             summary.libyears_total, summary.undated
         ),
     );
+    if summary.advisories_only > 0 {
+        let count = summary.advisories_only;
+        line(
+            out,
+            &format!("Checked against advisories only: {count} transitive"),
+        );
+    }
     if !summary.not_assessed.is_empty() {
         let listed = summary.not_assessed.join(", ");
         line(out, &format!("Not assessed: {listed}"));
@@ -239,6 +261,9 @@ fn dependency(out: &mut String, one: &DependencyReport, now: jiff::Timestamp) {
     }
     line(out, &head);
     verdict_line(out, "  current ", &one.finding);
+    if let Some(reason) = dep.foreign.as_ref().or(dep.unresolved_reason.as_ref()) {
+        line(out, &format!("            {reason}"));
+    }
     for advisory in &one.advisories {
         let exploited = match advisory.exploited {
             Some(true) => "  exploited",
@@ -300,9 +325,65 @@ fn proposal(out: &mut String, label: &str, shown: &Proposal) {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
+    use taka_core::actions::GithubActions;
+    use taka_core::ecosystem::Ecosystem;
+    use taka_core::model::{Facts, Location};
     use taka_core::report::{ReportError, SCHEMA_VERSION, Summary};
 
     use super::*;
+
+    /// Only what is allowed is folded: a transitive package to look at has its own lines.
+    #[test]
+    fn allowed_transitive_dependencies_are_counted() {
+        let one = |name: &str, action, transitive| {
+            let mut dependency = GithubActions.parse_arg(&format!("{name}@v1")).unwrap();
+            dependency.transitive = transitive;
+            dependency.location = Some(Location {
+                path: Path::new("a.lock").into(),
+                line: 1,
+            });
+            DependencyReport {
+                dependency,
+                exact_version: None,
+                release_date: Signal::NotAssessed,
+                facts: Facts::new(),
+                finding: Verdict {
+                    action,
+                    rule: "r".into(),
+                    origin: "o".into(),
+                },
+                adoption: None,
+                advisories: Vec::new(),
+                newest: None,
+                proposal: None,
+                held_back: None,
+                candidates_capped: false,
+            }
+        };
+        let report = Report {
+            schema_version: SCHEMA_VERSION,
+            command: "scan".into(),
+            generated_at: jiff::Timestamp::UNIX_EPOCH,
+            summary: Summary::default(),
+            dependencies: vec![
+                one("o/direct", Action::Allow, false),
+                one("o/fine", Action::Allow, true),
+                one("o/fine-too", Action::Allow, true),
+                one("o/bad", Action::Review, true),
+            ],
+            errors: Vec::new(),
+            plan: None,
+        };
+        let shown = terminal(&report);
+        assert!(
+            shown.contains("o/direct") && shown.contains("o/bad"),
+            "{shown}"
+        );
+        assert!(!shown.contains("o/fine"), "{shown}");
+        assert!(shown.contains("\na.lock: 2 more transitive"), "{shown}");
+    }
 
     #[test]
     fn text_from_outside_cannot_drive_the_terminal() {

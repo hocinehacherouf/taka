@@ -8,11 +8,17 @@ use jiff::tz::TimeZone;
 use serde_json::{Value, json};
 
 use crate::ecosystem::Net;
+use crate::engine::in_parallel;
 use crate::fetch::{Method, Request, SourceError, get_json, send_json};
 use crate::parse::made_of;
-use crate::version::TagVersion;
+use crate::pypi;
+use crate::version::{TagVersion, VersionOrder};
 
 const OSV_URL: &str = "https://api.osv.dev/v1/query";
+const OSV_BATCH_URL: &str = "https://api.osv.dev/v1/querybatch";
+const OSV_RECORD_URL: &str = "https://api.osv.dev/v1/vulns";
+/// The most queries OSV takes in one batch.
+const OSV_BATCH: usize = 1000;
 const KEV_URL: &str =
     "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json";
 const OSV_TTL: Duration = Duration::from_secs(6 * 3600);
@@ -30,6 +36,8 @@ pub struct Range {
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Advisory {
+    /// How `ranges` and `versions` compare with a version.
+    pub order: VersionOrder,
     pub id: String,
     pub aliases: Vec<String>,
     pub summary: String,
@@ -54,7 +62,19 @@ fn compare(a: &[u64], b: &[u64]) -> Ordering {
 
 impl Range {
     /// A bound that is not a version does not narrow the range.
-    fn contains(&self, version: &TagVersion) -> bool {
+    fn contains(&self, version: &str, order: VersionOrder) -> bool {
+        if order == VersionOrder::Tag {
+            return TagVersion::parse(version).is_some_and(|v| self.contains_tag(&v));
+        }
+        let to = |bound: &Option<String>| order.compare(version, bound.as_deref()?);
+        // OSV writes `0` for "from the start", which is before any pre-release of 0.
+        let introduced = self.introduced.clone().filter(|v| v != "0");
+        to(&introduced).is_none_or(Ordering::is_ge)
+            && to(&self.fixed).is_none_or(Ordering::is_lt)
+            && to(&self.last_affected).is_none_or(Ordering::is_le)
+    }
+
+    fn contains_tag(&self, version: &TagVersion) -> bool {
         let parse = |bound: &Option<String>| TagVersion::parse(bound.as_deref()?);
         let to = |bound: &TagVersion| compare(&version.parts, &bound.parts);
         // `2.0.0-rc1` comes before a fix in `2.0.0`.
@@ -80,10 +100,18 @@ impl Advisory {
         let Some(version) = exact_version else {
             return false;
         };
+        // A local build of a version, such as `2.0+cpu`, has the flaws of that version.
+        let version = match self.order {
+            VersionOrder::Tag => version,
+            _ => version.split('+').next().unwrap_or(version),
+        };
         let bare = |v: &str| v.strip_prefix('v').unwrap_or(v).to_string();
-        self.versions.iter().any(|v| bare(v) == bare(version))
-            || TagVersion::parse(version)
-                .is_some_and(|v| self.ranges.iter().any(|r| r.contains(&v)))
+        let same = |v: &String| match self.order {
+            VersionOrder::Tag => bare(v) == bare(version),
+            order => order.compare(v, version) == Some(Ordering::Equal),
+        };
+        self.versions.iter().any(same)
+            || self.ranges.iter().any(|r| r.contains(version, self.order))
     }
 
     pub fn fixed_in(&self) -> Vec<String> {
@@ -102,16 +130,41 @@ fn strings(value: &Value) -> impl Iterator<Item = String> {
 
 /// An OSV record, keeping what it says about `repo`. `None` without an id.
 fn parse_record(record: &Value, repo: &str) -> Option<Advisory> {
+    parse_affected(record, VersionOrder::Tag, |package| {
+        let name = package["name"].as_str();
+        name.is_some_and(|n| n.eq_ignore_ascii_case(repo))
+    })
+}
+
+/// The same for a package. A record can name one of another ecosystem that has its name.
+fn parse_package(
+    record: &Value,
+    ecosystem: &str,
+    name: &str,
+    order: VersionOrder,
+) -> Option<Advisory> {
+    let same = |found: &str| match order {
+        VersionOrder::Pep440 => pypi::normalise(found) == pypi::normalise(name),
+        _ => found == name,
+    };
+    parse_affected(record, order, |package| {
+        package["ecosystem"] == ecosystem && package["name"].as_str().is_some_and(same)
+    })
+}
+
+fn parse_affected(
+    record: &Value,
+    order: VersionOrder,
+    is_ours: impl Fn(&Value) -> bool,
+) -> Option<Advisory> {
     let mut advisory = Advisory {
+        order,
         id: record["id"].as_str()?.into(),
         aliases: strings(&record["aliases"]).collect(),
         summary: record["summary"].as_str().unwrap_or_default().into(),
         ..Advisory::default()
     };
-    let ours = items(&record["affected"]).filter(|a| {
-        let name = a["package"]["name"].as_str();
-        name.is_some_and(|n| n.eq_ignore_ascii_case(repo))
-    });
+    let ours = items(&record["affected"]).filter(|a| is_ours(&a["package"]));
     for affected in ours {
         advisory.versions.extend(strings(&affected["versions"]));
         for range in items(&affected["ranges"]) {
@@ -150,21 +203,16 @@ fn parse_record(record: &Value, repo: &str) -> Option<Advisory> {
 }
 
 /// Every record OSV returns for `query`, all pages.
-fn osv_query(mut query: Value, repo: &str, net: &Net) -> Result<Vec<Advisory>, SourceError> {
+fn osv_query(
+    mut query: Value,
+    parse: impl Fn(&Value) -> Option<Advisory>,
+    net: &Net,
+) -> Result<Vec<Advisory>, SourceError> {
     let mut found = Vec::new();
     for _ in 0..MAX_PAGES {
-        let request = Request {
-            method: Method::Post,
-            url: OSV_URL.into(),
-            headers: vec![("Content-Type".into(), "application/json".into())],
-            body: Some(query.to_string().into_bytes()),
-            ttl: OSV_TTL,
-        };
-        let answer = send_json(net.fetch, &request)?;
+        let answer = osv_post(OSV_URL, &query, net)?;
         for record in items(&answer["vulns"]) {
-            let advisory = parse_record(record, repo)
-                .ok_or_else(|| SourceError::Unexpected("OSV: record without an id".into()))?;
-            found.push(advisory);
+            found.push(parse(record).ok_or_else(no_id)?);
         }
         match answer["next_page_token"].as_str() {
             Some(token) if !token.is_empty() => query["page_token"] = token.into(),
@@ -172,9 +220,211 @@ fn osv_query(mut query: Value, repo: &str, net: &Net) -> Result<Vec<Advisory>, S
         }
     }
     // A cut list could hide an advisory: no answer rather than a clean one.
-    Err(SourceError::Unexpected(format!(
-        "OSV: more than {MAX_PAGES} pages"
-    )))
+    Err(too_many_pages())
+}
+
+fn osv_post(url: &str, query: &Value, net: &Net) -> Result<Value, SourceError> {
+    let request = Request {
+        method: Method::Post,
+        url: url.into(),
+        headers: vec![("Content-Type".into(), "application/json".into())],
+        body: Some(query.to_string().into_bytes()),
+        ttl: OSV_TTL,
+    };
+    send_json(net.fetch, &request)
+}
+
+fn no_id() -> SourceError {
+    SourceError::Unexpected("OSV: record without an id".into())
+}
+
+fn too_many_pages() -> SourceError {
+    SourceError::Unexpected(format!("OSV: more than {MAX_PAGES} pages"))
+}
+
+/// Every advisory of a package, whatever the version, with its exploitation. `ecosystem` and
+/// `name` are spelled as OSV spells them.
+pub fn for_package(
+    ecosystem: &str,
+    name: &str,
+    order: VersionOrder,
+    net: &Net,
+) -> Result<Vec<Advisory>, SourceError> {
+    let query = json!({"package": {"ecosystem": ecosystem, "name": name}});
+    let parse = |record: &Value| parse_package(record, ecosystem, name, order);
+    let mut found = osv_query(query, parse, net)?;
+    mark_exploitation(found.iter_mut().collect(), net);
+    Ok(found)
+}
+
+/// One version of a package, as OSV names it.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Package {
+    pub ecosystem: &'static str,
+    pub order: VersionOrder,
+    pub name: String,
+    pub version: String,
+}
+
+/// What OSV says of one version of a package.
+#[derive(Debug, Clone, Default)]
+pub struct Known {
+    /// Those that affect it. One whose record could not be read has only its id.
+    pub advisories: Vec<Advisory>,
+    /// Why there may be more to know.
+    pub error: Option<String>,
+}
+
+/// The advisories of many packages, each at one version, in few requests.
+pub fn for_locked<'a>(packages: &'a BTreeSet<Package>, net: &Net) -> BTreeMap<&'a Package, Known> {
+    let (ids, mut errors) = osv_batch(packages, net);
+    let distinct: BTreeSet<&String> = ids.values().flatten().collect();
+    let distinct = Vec::from_iter(distinct);
+    let records = in_parallel(&distinct, |id| osv_record(id, net));
+    let records: BTreeMap<_, _> = distinct.into_iter().zip(records).collect();
+
+    let mut found: BTreeMap<&Package, Known> = BTreeMap::new();
+    for package in packages {
+        let known = found.entry(package).or_default();
+        known.error = errors.remove(package);
+        for id in ids.get(package).into_iter().flatten() {
+            let Package {
+                ecosystem,
+                order,
+                name,
+                ..
+            } = package;
+            let parsed = records[id].as_ref().map_err(ToString::to_string);
+            let parsed = parsed.and_then(|record| {
+                let advisory = parse_package(record, ecosystem, name, *order);
+                advisory.ok_or_else(|| no_id().to_string())
+            });
+            known.advisories.push(parsed.unwrap_or_else(|error| {
+                known.error = Some(error);
+                Advisory {
+                    id: id.clone(),
+                    ..Advisory::default()
+                }
+            }));
+        }
+    }
+    let all = found.values_mut().flat_map(|known| &mut known.advisories);
+    let read = all.filter(|a| records[&a.id].is_ok());
+    mark_exploitation(read.collect(), net);
+    found
+}
+
+type Batch<'a> = (
+    BTreeMap<&'a Package, BTreeSet<String>>,
+    BTreeMap<&'a Package, String>,
+);
+
+/// The advisory ids of each package, and why those of some could not all be read.
+fn osv_batch<'a>(packages: &'a BTreeSet<Package>, net: &Net) -> Batch<'a> {
+    let (mut ids, mut errors): Batch = Default::default();
+    // With the token of the page to ask for, after the first one.
+    let mut pending: Vec<(&Package, Option<String>)> = packages.iter().map(|p| (p, None)).collect();
+    for _ in 0..MAX_PAGES {
+        let mut next = Vec::new();
+        for batch in pending.chunks(OSV_BATCH) {
+            let results = match osv_batch_page(batch, net) {
+                Ok(results) => results,
+                Err(error) => {
+                    errors.extend(batch.iter().map(|(p, _)| (*p, error.to_string())));
+                    continue;
+                }
+            };
+            for ((package, _), result) in batch.iter().zip(results) {
+                for record in items(&result["vulns"]) {
+                    match record["id"].as_str() {
+                        Some(id) => {
+                            ids.entry(*package).or_default().insert(id.into());
+                        }
+                        None => {
+                            errors.insert(*package, no_id().to_string());
+                        }
+                    }
+                }
+                let token = result["next_page_token"].as_str();
+                if let Some(token) = token.filter(|t| !t.is_empty()) {
+                    next.push((*package, Some(token.into())));
+                }
+            }
+        }
+        pending = next;
+    }
+    errors.extend(
+        pending
+            .iter()
+            .map(|(p, _)| (*p, too_many_pages().to_string())),
+    );
+    (ids, errors)
+}
+
+/// One answer per query, in their order.
+fn osv_batch_page(
+    batch: &[(&Package, Option<String>)],
+    net: &Net,
+) -> Result<Vec<Value>, SourceError> {
+    let query = |(package, token): &(&Package, Option<String>)| {
+        let mut query = json!({
+            "package": {"ecosystem": package.ecosystem, "name": package.name},
+            "version": package.version,
+        });
+        if let Some(token) = token {
+            query["page_token"] = token.as_str().into();
+        }
+        query
+    };
+    let queries: Vec<Value> = batch.iter().map(query).collect();
+    let mut answer = osv_post(OSV_BATCH_URL, &json!({ "queries": queries }), net)?;
+    match answer["results"].take() {
+        Value::Array(results) if results.len() == batch.len() => Ok(results),
+        // An answer that cannot be told whose it is would hide an advisory.
+        _ => Err(SourceError::Unexpected(
+            "OSV: not one answer per query".into(),
+        )),
+    }
+}
+
+fn osv_record(id: &str, net: &Net) -> Result<Value, SourceError> {
+    // The id comes from a source and goes into a URL.
+    if !made_of(id, "-_:") {
+        return Err(SourceError::Unexpected("OSV: unusable record id".into()));
+    }
+    get_json(
+        net.fetch,
+        &format!("{OSV_RECORD_URL}/{id}"),
+        vec![],
+        OSV_TTL,
+    )
+}
+
+/// Says which advisories are exploited, and how likely it is. Best effort: without KEV or
+/// EPSS the advisories still stand.
+pub fn mark_exploitation(found: Vec<&mut Advisory>, net: &Net) {
+    if found.is_empty() {
+        return;
+    }
+    let aliases = found.iter().flat_map(|a| &a.aliases);
+    let cves: BTreeSet<String> = aliases
+        .filter(|alias| alias.starts_with("CVE-"))
+        .cloned()
+        .collect();
+    let exploited = kev(net)
+        .inspect_err(|error| log::warn!("known exploited vulnerabilities not checked: {error}"))
+        .ok();
+    let scores = epss(&Vec::from_iter(cves), net).unwrap_or_else(|error| {
+        log::warn!("exploitation probabilities not read: {error}");
+        BTreeMap::new()
+    });
+    for advisory in found {
+        advisory.exploited = exploited
+            .as_ref()
+            .map(|kev| advisory.aliases.iter().any(|a| kev.contains(a)));
+        let scored = advisory.aliases.iter().filter_map(|a| scores.get(a));
+        advisory.epss = scored.copied().reduce(f64::max);
+    }
 }
 
 /// The advisories of an action repository, and those of `commit`. OSV names are
@@ -185,12 +435,13 @@ pub fn osv_for_action(
     net: &Net,
 ) -> Result<Vec<Advisory>, SourceError> {
     let package = json!({"package": {"ecosystem": "GitHub Actions", "name": repo}});
-    let mut found: BTreeMap<String, Advisory> = osv_query(package, repo, net)?
+    let parse = |record: &Value| parse_record(record, repo);
+    let mut found: BTreeMap<String, Advisory> = osv_query(package, parse, net)?
         .into_iter()
         .map(|a| (a.id.clone(), a))
         .collect();
     if let Some(commit) = commit {
-        for advisory in osv_query(json!({"commit": commit}), repo, net)? {
+        for advisory in osv_query(json!({"commit": commit}), parse, net)? {
             let advisory = found.entry(advisory.id.clone()).or_insert(advisory);
             // OSV matched this commit, whether or not the record lists it.
             if !advisory.affects(None, Some(commit)) {
@@ -343,6 +594,66 @@ mod tests {
                 "{version:?} {commit:?}"
             );
         }
+    }
+
+    #[test]
+    fn package_ranges_follow_the_ecosystem_order() {
+        use VersionOrder::{Pep440, Semver};
+        let record = json!({"id": "X", "affected": [
+            {"package": {"ecosystem": "npm", "name": "a.b"}, "ranges": [
+                {"type": "SEMVER", "events": [{"introduced": "1.0.0"}, {"fixed": "1.10.0"}]},
+            ]},
+            {"package": {"ecosystem": "PyPI", "name": "A_b"}, "versions": ["3.0"], "ranges": [
+                {"type": "ECOSYSTEM", "events": [{"introduced": "0"}, {"last_affected": "1.0"}]},
+            ]},
+        ]});
+        for (ecosystem, order, version, want) in [
+            ("npm", Semver, "1.9.0", true),
+            ("npm", Semver, "1.10.0-rc.1", true),
+            ("npm", Semver, "1.10.0", false),
+            ("npm", Semver, "1.0.0-rc.1", false),
+            // Affected in the other ecosystem only.
+            ("npm", Semver, "3.0.0", false),
+            ("PyPI", Pep440, "0.dev1", true),
+            ("PyPI", Pep440, "1.0.0+cpu", true),
+            ("PyPI", Pep440, "1.0.post1", false),
+            ("PyPI", Pep440, "3.0.0", true),
+        ] {
+            let advisory = parse_package(&record, ecosystem, "a.b", order).unwrap();
+            assert_eq!(advisory.affects(Some(version), None), want, "{version}");
+        }
+    }
+
+    /// What a page or a record leaves unanswered is an error of that package, and no other.
+    #[test]
+    fn batch_gaps_are_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let batch = |contains: &str, results: Value| {
+            json!({"method": "POST", "url": OSV_BATCH_URL, "body_contains": contains,
+                "status": 200, "body": json!({"results": results}).to_string()})
+        };
+        let index = json!([
+            batch("page_token", json!([{"vulns": [{"id": "MAL-1"}]}])),
+            batch("queries", json!([{"next_page_token": "more"}, {}, {"vulns": [{"id": "../x"}]}])),
+            {"method": "GET", "url": format!("{OSV_RECORD_URL}/MAL-1"), "error": "timeout"},
+        ]);
+        std::fs::write(dir.path().join("index.json"), index.to_string()).unwrap();
+        let package = |name: &str| Package {
+            ecosystem: "npm",
+            order: VersionOrder::Semver,
+            name: name.into(),
+            version: "1.0.0".into(),
+        };
+        let packages = BTreeSet::from(["a", "b", "c"].map(package));
+        let (fetch, env) = (FixtureFetch::new(dir.path()), Env::new());
+        let found = for_locked(&packages, &net(&fetch, &env));
+        // Still known as malicious, from its id.
+        let paged = &found[&package("a")];
+        assert!(paged.advisories[0].malicious());
+        assert!(paged.error.as_ref().unwrap().contains("timed out"));
+        let clean = &found[&package("b")];
+        assert!(clean.advisories.is_empty() && clean.error.is_none());
+        assert!(found[&package("c")].error.is_some());
     }
 
     #[test]

@@ -270,7 +270,8 @@ pub(super) fn relock(
             list.push(named(now));
             renamed = true;
         }
-        if renamed && !list.is_sorted() {
+        // Sources are left as they are, and cargo does not order them as text.
+        if renamed && !list.is_sorted_by_key(|&(name, version, _)| (name, version)) {
             return Err(MOVED.into());
         }
     }

@@ -386,6 +386,17 @@ fn relock_refuses() {
         );
     }
 
+    // Cargo does not order two sources of one name and version as text.
+    let git = "git+https://example.com/q#abc";
+    let q = |source: &str| {
+        format!("[[package]]\nname = \"q\"\nversion = \"1.0.0\"\nsource = \"{source}\"\n\n")
+    };
+    let named =
+        format!(" \"p 1.0.0\",\n \"p 2.0.0\",\n \"q 1.0.0 ({IO})\",\n \"q 1.0.0 ({git})\",\n");
+    let lock = two(["1.0.0", "2.0.0"], &named) + &q(IO) + &q(git);
+    let result = relock(&lock, "p", "1.0.0", "1.0.1", Some(&pin));
+    assert!(result.is_ok(), "{result:?}");
+
     // Endings are kept.
     let lock = plain.replace('\n', "\r\n");
     let changes = itoa(&lock, "1.0.15").unwrap();

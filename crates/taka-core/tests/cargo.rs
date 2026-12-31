@@ -469,30 +469,58 @@ fn a_paired_entry_keeps_every_declaration() {
     let patched = format!("{workspace}[patch.crates-io]\ntwo = {{ path = \"two\" }}\n");
     let ghost = format!("{lock}{}", package("ghost", ""));
     let unused = format!("{lock}[[patch.unused]]\nname = \"x\"\nversion = \"1.0.0\"\n");
-    // Cargo takes these for crates.io, taka for another registry: they bind to no entry.
-    let aliased = ["crates-io", "alias"].map(|registry| {
-        let two = format!("two = {{ version = \"=1.0.0\", registry = \"{registry}\" }}\n");
-        member("b", &two)
-    });
+    // Another registry than crates.io as far as taka knows: it binds to no entry.
+    let aliased = member(
+        "b",
+        "two = { version = \"=1.0.0\", registry = \"alias\" }\n",
+    );
+    // `registry = "crates-io"` is crates.io, also beside a crate of the same name from git.
+    let git = "git+https://example.com/two#abc";
+    let two_git = "two = \"1.0\"\ng = { package = \"two\", git = \"https://example.com/two\" }\n";
+    let two_git = member("a", two_git);
+    let named = member(
+        "b",
+        "two = { version = \"=1.0.0\", registry = \"crates-io\" }\n",
+    );
+    let both = [
+        "version = 4\n".into(),
+        package(
+            "a",
+            &format!("dependencies = [\"two 1.0.0 ({git})\", \"two 1.0.0 ({IO})\"]"),
+        ),
+        package("b", &format!("dependencies = [\"two 1.0.0 ({IO})\"]")),
+        package("deep", &io),
+        package("two", &format!("{io}\ndependencies = [\"deep\"]")),
+        package("two", &format!("source = \"{git}\"")),
+    ]
+    .concat();
     let many: String = (0..100)
         .map(|n| format!("x{n} = {{ package = \"two\", version = \"1\" }}\n"))
         .collect();
     let many = member("b", &many);
-    // The files that differ from a sound workspace, and why the declarations are not known.
-    type Case<'a> = (&'a [(&'a str, &'a str)], Option<&'a str>);
+    // The files that differ from a sound workspace, then what `b` asks, or why the
+    // declarations are not known.
+    type Case<'a> = (&'a [(&'a str, &'a str)], Result<&'a str, &'a str>);
     let cases: [Case; 9] = [
-        (&[], None),
-        (&[("c/Cargo.toml", "=")], Some("could not be read")),
-        (&[("Cargo.lock", &ghost)], Some("`ghost`")),
-        (&[("Cargo.toml", &patched)], Some("patched")),
-        (&[("Cargo.lock", &unused)], Some("unused patch")),
+        (&[], Ok(">=1.0")),
+        (
+            &[
+                ("a/Cargo.toml", &two_git),
+                ("b/Cargo.toml", &named),
+                ("Cargo.lock", &both),
+            ],
+            Ok("=1.0.0"),
+        ),
+        (&[("c/Cargo.toml", "=")], Err("could not be read")),
+        (&[("Cargo.lock", &ghost)], Err("`ghost`")),
+        (&[("Cargo.toml", &patched)], Err("patched")),
+        (&[("Cargo.lock", &unused)], Err("unused patch")),
         // Its own lock file takes `b`'s declarations away from the workspace's.
-        (&[("b/Cargo.lock", &lock)], Some("`b`")),
-        (&[("b/Cargo.toml", &aliased[0])], Some("bound to no entry")),
-        (&[("b/Cargo.toml", &aliased[1])], Some("bound to no entry")),
-        (&[("b/Cargo.toml", &many)], Some("too many declarations")),
+        (&[("b/Cargo.lock", &lock)], Err("`b`")),
+        (&[("b/Cargo.toml", &aliased)], Err("bound to no entry")),
+        (&[("b/Cargo.toml", &many)], Err("too many declarations")),
     ];
-    for (changed, unknown) in cases {
+    for (changed, want) in cases {
         let repo = tempfile::tempdir().unwrap();
         let sound = [
             ("Cargo.toml", workspace.to_string()),
@@ -515,20 +543,17 @@ fn a_paired_entry_keeps_every_declaration() {
             (entry.at.path.as_path(), entry.at.line),
             (Path::new("Cargo.lock"), 15)
         );
-        match unknown {
-            Some(why) => {
+        match want {
+            Err(why) => {
                 let reason = entry.declared.as_ref().unwrap_err();
                 assert!(reason.contains(why), "{reason}, not {why}");
             }
-            None => {
+            Ok(asked) => {
                 let declared = entry.declared.as_ref().unwrap().iter();
                 let declared: Vec<_> = declared
                     .map(|d| (d.path.to_str().unwrap(), d.requirement.as_str()))
                     .collect();
-                assert_eq!(
-                    declared,
-                    [("a/Cargo.toml", "1.0"), ("b/Cargo.toml", ">=1.0")]
-                );
+                assert_eq!(declared, [("a/Cargo.toml", "1.0"), ("b/Cargo.toml", asked)]);
             }
         }
     }

@@ -304,8 +304,12 @@ struct Manifest {
 }
 
 fn from_registry_or_git(spec: &Value) -> bool {
-    let elsewhere = ["git", "registry", "registry-index"];
-    elsewhere.iter().any(|field| spec.get(field).is_some())
+    // `crates-io` is the name cargo gives crates.io itself.
+    let registry = spec.get("registry");
+    registry.is_some_and(|name| name.as_str() != Some("crates-io"))
+        || ["git", "registry-index"]
+            .iter()
+            .any(|field| spec.get(field).is_some())
 }
 
 fn leaves_root(dir: &Path, spec: &Value) -> bool {

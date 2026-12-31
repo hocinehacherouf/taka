@@ -462,6 +462,8 @@ struct World {
     /// The index lines of `p` 1.0.0 and 1.0.1.
     p: Vec<Value>,
     e: Value,
+    /// Whether the scan found `p` to be built from elsewhere.
+    foreign: bool,
     /// Instead of what `p` lists.
     answer: Option<Value>,
 }
@@ -496,6 +498,7 @@ fn world() -> World {
         declared: Ok(vec!["1"]),
         p: vec![line("1.0.0", deps.clone()), line("1.0.1", deps)],
         e: line("1.0.0", json!([dep("p", "^1")])),
+        foreign: false,
         answer: None,
     }
 }
@@ -504,7 +507,7 @@ fn world() -> World {
 fn relocks_refuses() {
     type Case = (&'static str, fn(&mut World));
     // What the reason names, or nothing when the update is still accepted.
-    let cases: [Case; 24] = [
+    let cases: [Case; 26] = [
         ("", |_| {}),
         // Neither a dev-dependency nor an order is a difference.
         ("", |w| {
@@ -524,6 +527,12 @@ fn relocks_refuses() {
         ("no declaration of p admits 1.0.0", |w| {
             w.declared = Ok(vec!["^2"])
         }),
+        // The crate a renamed requirement is on is `package`, not its name.
+        ("", |w| {
+            w.e["deps"][0]["name"] = json!("q");
+            w.e["deps"][0]["package"] = json!("p");
+        }),
+        ("not from crates.io", |w| w.foreign = true),
         ("unread manifest", |w| w.declared = Err("unread manifest")),
         ("`=1.0.0`, which does not admit 1.0.1", |w| {
             w.declared = Ok(vec!["=1.0.0"])
@@ -616,6 +625,9 @@ fn relocks_refuses() {
             at,
             declared: declared.map_err(Into::into),
         });
+        if w.foreign {
+            dep.foreign = Some("not from crates.io".into());
+        }
         let listed: String = w.p.iter().map(|line| format!("{line}\n")).collect();
         let mut p = w
             .answer
@@ -627,7 +639,10 @@ fn relocks_refuses() {
         }
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("index.json"), json!([p, e]).to_string()).unwrap();
-        let result = relocks(&dep, &w.lock, "1.0.1", &FixtureFetch::new(dir.path()));
+        let fetch = FixtureFetch::new(dir.path());
+        let result = relocks(&dep, &w.lock, "1.0.1", &fetch);
+        // The name of a package from elsewhere is not sent.
+        assert!(!w.foreign || fetch.requests().is_empty());
         if why.is_empty() {
             assert_eq!(result, Ok(()));
         } else {

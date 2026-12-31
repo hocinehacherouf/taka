@@ -325,6 +325,14 @@ fn another_index_holds_across_files() {
             "d/constraints.txt",
             "--index-url https://example.com\nsecret-k==1\n",
         ),
+        // `uv pip` reads the `pyproject.toml` it is run beside; one that cannot be read may too.
+        (
+            "p/pyproject.toml",
+            "[tool.uv.pip]\nextra-index-url = [\"https://example.com\"]\n",
+        ),
+        ("p/sub/requirements.txt", "secret-l==1\n"),
+        ("q/pyproject.toml", "not toml"),
+        ("q/requirements.txt", "secret-m==1\n"),
         // A uv workspace without a lock file.
         (
             "w/pyproject.toml",
@@ -353,7 +361,7 @@ fn another_index_holds_across_files() {
         env: &Env::new(),
     };
     let report = engine::run(root.path(), &config, &[&Pypi], &net, Mode::Plan);
-    assert_eq!(report.dependencies.len(), 10);
+    assert_eq!(report.dependencies.len(), 12);
     for one in &report.dependencies {
         assert_eq!(
             one.finding.rule, "source-not-assessed",

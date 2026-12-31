@@ -72,6 +72,11 @@ pub(super) fn settings(content: &str) -> Result<bool, String> {
     Ok(toml_document::<Uv>(content)?.names_index())
 }
 
+/// Whether the `[tool.uv]` of a `pyproject.toml` names another index.
+pub(super) fn manifest_settings(content: &str) -> Result<bool, String> {
+    Ok(toml_document::<Manifest>(content)?.tool.uv.names_index())
+}
+
 /// The declarations, as they are without a lock file.
 pub(super) fn manifest(path: &Path, content: &str) -> Result<Vec<Dependency>, String> {
     let (mut found, other_index) = declarations(path, content, None)?;

@@ -311,7 +311,7 @@ fn locked_as(declared: &Dependency, locked: &[Dependency], places: &ByName) -> V
     found
 }
 
-/// The lock file of a manifest's own directory, else of a workspace above that lists it,
+/// The lock file of a manifest's own directory, else of its workspace above that lists it,
 /// gives its direct dependencies their manifest line; the declarations it covers are then
 /// left out. Under a replaced crates.io, what no lock file covers is foreign, as it is under a
 /// manifest that cannot be read: it may be the workspace's and patch it. So is a patched
@@ -326,6 +326,8 @@ pub(super) fn pair(files: &mut [ExtractedFile]) {
     let mut replaced = Vec::new();
     let mut overridden = Vec::new();
     let mut elsewhere = Elsewhere::default();
+    // The directories of the manifests that start a workspace.
+    let mut roots = BTreeSet::new();
     let mut packages = BTreeSet::new();
     // Those of `elsewhere.outside` a configuration says: Cargo also reads it from above.
     let mut configured = Vec::new();
@@ -341,6 +343,10 @@ pub(super) fn pair(files: &mut [ExtractedFile]) {
             let dir = dir_of(&file.path);
             elsewhere.read(&dir, &file.content);
             packages.extend(package_name(&file.content));
+            let manifest = toml_document::<toml::Table>(&file.content);
+            if manifest.is_ok_and(|m| m.contains_key("workspace")) {
+                roots.insert(dir.clone());
+            }
             if file.dependencies.is_err() {
                 replaced.push(dir);
             }
@@ -398,7 +404,10 @@ pub(super) fn pair(files: &mut [ExtractedFile]) {
         let declared = std::mem::take(declared);
         let dir = dir_of(&file.path);
         let name = package_name(&file.content);
-        let lock = dir.ancestors().find_map(|above| {
+        // Nothing above the nearest workspace speaks for this manifest.
+        let root = dir.ancestors().find(|above| roots.contains(*above));
+        let within = |above: &&Path| root.is_none_or(|root| above.starts_with(root));
+        let lock = dir.ancestors().take_while(within).find_map(|above| {
             let (lock, members) = locks.get(above)?;
             let covers = above == dir || name.as_ref().is_some_and(|n| members.contains(n));
             covers.then_some(*lock)

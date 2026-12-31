@@ -175,6 +175,11 @@ fn manifests_and_lock_files_are_paired() {
         "tools/Cargo.toml",
         &member("tool", "exact = \"=1.0.0\"\nrange = \"1\"\n"),
     );
+    // Its own workspace, under the name of a member above: that lock file says nothing about it.
+    write(
+        "nested/Cargo.toml",
+        &format!("[workspace]\n{}", member("a", "two = \"1\"\n")),
+    );
     // A replaced crates.io: no name under it may be sent there.
     write(
         "corp/.cargo/config.toml",
@@ -250,6 +255,7 @@ fn manifests_and_lock_files_are_paired() {
         "inc/Cargo.lock:6: acme-inc 1.0.0 foreign transitive",
         "lone/Cargo.toml:4: acme-internal 1.0.0 foreign",
         "lone/Cargo.toml:5: acme-old 1.0.0 foreign",
+        "nested/Cargo.toml:5: two ?",
         "over/Cargo.toml:4: bar 1.0.0 foreign",
         "tools/Cargo.toml:4: exact 1.0.0",
         "tools/Cargo.toml:5: range ?",

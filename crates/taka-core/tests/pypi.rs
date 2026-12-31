@@ -319,10 +319,11 @@ fn another_index_holds_across_files() {
         // Quoted paths, as pip reads them.
         (
             "c/requirements.txt",
-            "-i https://example.com\n-r \"requirements-q.txt\"\n--constraint='requirements-s.txt'\n",
+            "-i https://example.com\n-r \"requirements-q.txt\"\n--constraint='requirements-s.txt'\n-r \"requirements two.txt\"\n",
         ),
         ("c/requirements-q.txt", "secret-h==1\n"),
         ("c/requirements-s.txt", "secret-i==1\n"),
+        ("c/requirements two.txt", "secret-n==1\n"),
         // A constraints file is read for its options alone.
         ("d/requirements.txt", "-c constraints.txt\nsecret-j==1\n"),
         (
@@ -365,7 +366,7 @@ fn another_index_holds_across_files() {
         env: &Env::new(),
     };
     let report = engine::run(root.path(), &config, &[&Pypi], &net, Mode::Plan);
-    assert_eq!(report.dependencies.len(), 12);
+    assert_eq!(report.dependencies.len(), 13);
     for one in &report.dependencies {
         assert_eq!(
             one.finding.rule, "source-not-assessed",

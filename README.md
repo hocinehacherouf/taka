@@ -53,8 +53,8 @@ private registries.
 - A package from git, a URL, a path outside the scanned directory or another registry is
   not judged: it is `review` (`source-not-assessed`).
 - Code of the project itself (workspace members, local paths inside it) is not judged.
-- pip: a requirements file that includes one taka does not read, such as `base.in`, a URL or a
-  quoted path with a space, is `source-not-assessed` as a whole. Abbreviated options
+- pip: a requirements file that includes one taka does not read, such as `base.in` or a URL,
+  is `source-not-assessed` as a whole. Abbreviated options
   (`--extra-index`) are not recognised.
 - Cargo: scanning a workspace member without its root misses its `workspace = true`
   dependencies.

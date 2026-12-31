@@ -1,6 +1,6 @@
 //! Cargo manifests and lock files.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -11,7 +11,7 @@ use taka_core::discovery::discover;
 use taka_core::ecosystem::{Ecosystem, EntryChange, Env, LockChange, Net};
 use taka_core::engine::{self, Mode};
 use taka_core::fetch::FixtureFetch;
-use taka_core::model::{Declared, Dependency, Facts, LockEntry, Signal};
+use taka_core::model::{Declared, Dependency, Fact, Facts, LockEntry, Signal};
 use taka_core::plan::{self, Plan};
 use taka_core::policy::{Action, Verdict};
 use taka_core::report::{DependencyReport, Proposal, Report, ReportError, SCHEMA_VERSION, Summary};
@@ -593,7 +593,7 @@ fn relock_changes_other_entries() {
     }
 }
 
-/// What `relocks` says about `dep`, to `version`, with the answers of `fetch`.
+/// What `relocks` says about `dep`, to `version`, with the answers of `fetch`. Nothing may enter.
 fn relocks(
     dep: &Dependency,
     lock: &str,
@@ -608,7 +608,8 @@ fn relocks(
         now: "2026-12-31T00:00:00Z".parse().unwrap(),
         env: &env,
     };
-    Cargo::default().relocks(dep, lock, version, manifests, &net)
+    let judge = |name: &str, version: &str| panic!("{name} {version} would enter");
+    Cargo::default().relocks(dep, lock, version, manifests, &judge, &net)
 }
 
 #[test]
@@ -667,14 +668,12 @@ fn relocks_accepts_the_golden_cases() {
             Ok(golden_change(case)),
             "{case}"
         );
-        // Each once, in no order.
-        let mut sent: Vec<_> = fetch.requests().into_iter().map(|r| r.url).collect();
-        let mut asked: Vec<_> = asked
+        // In no order; a crate the search looks at is read again.
+        let sent: BTreeSet<_> = fetch.requests().into_iter().map(|r| r.url).collect();
+        let asked: BTreeSet<_> = asked
             .iter()
             .map(|path| format!("https://index.crates.io/{path}"))
             .collect();
-        sent.sort();
-        asked.sort();
         assert_eq!(sent, asked, "{case}");
     }
 }
@@ -728,7 +727,7 @@ fn world() -> World {
 fn relocks_refuses() {
     type Case = (&'static str, fn(&mut World));
     // What the reason names, or nothing when the update is still accepted.
-    let cases: [Case; 16] = [
+    let cases: [Case; 17] = [
         ("", |_| {}),
         // Another entry's declaration: it admits neither version.
         ("", |w| w.declared = Ok(vec!["1", "^2"])),
@@ -774,6 +773,10 @@ fn relocks_refuses() {
         }),
         ("index.crates.io", |w| {
             w.answer = Some(json!({"status": 200, "body": "not json"}))
+        }),
+        // A crate that would enter.
+        ("n: index.crates.io unreachable", |w| {
+            w.p[1]["deps"] = json!([{"name": "n", "req": "^1", "kind": "normal"}])
         }),
     ];
     let timeout: Case = ("timed out", |w| {
@@ -828,12 +831,13 @@ fn relocks_refuses() {
             assert_eq!(result, Ok(LockChange::default()));
         } else {
             let (error, source) = result.expect_err(why);
-            let outage = ["index.crates.io", "timed out"].contains(&why);
-            assert_eq!(
-                source.map(|e| e.scope),
-                outage.then(|| "p".into()),
-                "{error}"
-            );
+            let outage = match why {
+                "index.crates.io" | "timed out" => Some("p"),
+                "n: index.crates.io unreachable" => Some("n"),
+                _ => None,
+            };
+            let source = source.map(|e| e.scope);
+            assert_eq!(source.as_deref(), outage, "{error}");
             assert!(error.contains(why), "{error}, not {why}");
             let command = "; run cargo update -p p@1.0.0 --precise 1.0.1";
             // Cargo cannot do an update a manifest keeps out either.
@@ -1322,18 +1326,19 @@ fn hand_made(declared: &[&str], locked: &[(&str, &[&str])]) -> tempfile::TempDir
             _ => format!("dependencies = [\n{lines}]\n"),
         }
     };
-    let mut lock = format!(
-        "version = 4\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\n{}",
+    let mut packages = vec![format!(
+        "\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\n{}",
         list(declared)
-    );
+    )];
     for (name, deps) in locked {
-        lock += &format!(
+        packages.push(format!(
             "\n[[package]]\nname = \"{name}\"\nversion = \"1.0.0\"\nsource = \"{IO}\"\n\
              checksum = \"{}\"\n{}",
             "b".repeat(64),
             list(deps)
-        );
+        ));
     }
+    packages.sort();
     let mut manifest =
         String::from("[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\n");
     for name in declared {
@@ -1341,28 +1346,39 @@ fn hand_made(declared: &[&str], locked: &[(&str, &[&str])]) -> tempfile::TempDir
     }
     let repo = tempfile::tempdir().unwrap();
     fs::write(repo.path().join("Cargo.toml"), manifest).unwrap();
-    fs::write(repo.path().join("Cargo.lock"), lock).unwrap();
+    fs::write(repo.path().join("Cargo.lock"), lock_file(&packages)).unwrap();
     repo
 }
 
-/// The index file of each one-letter crate in `lines`, one line per version with what it depends on.
-fn hand_index(lines: &[(&str, &str, Value)], down: &str) -> FixtureFetch {
+/// The index file of each one-letter crate in `lines`, one line per version with what it depends on
+/// or, as an object, the fields that differ. OSV knows nothing of them. `first` answers before.
+fn hand_index(lines: &[(&str, &str, Value)], first: &[Value]) -> FixtureFetch {
     let mut files: BTreeMap<&str, String> = BTreeMap::new();
-    for (name, version, deps) in lines {
-        let line = json!({"name": name, "vers": version, "cksum": "b".repeat(64), "deps": deps});
+    for (name, version, rest) in lines {
+        let mut line = json!({"name": name, "vers": version, "cksum": "b".repeat(64), "deps": [],
+            "pubtime": "2026-12-01T00:00:00Z"});
+        match rest {
+            Value::Object(fields) => line.as_object_mut().unwrap().extend(fields.clone()),
+            deps => line["deps"] = deps.clone(),
+        }
         *files.entry(name).or_default() += &format!("{line}\n");
     }
-    let answers: Vec<_> = files
-        .into_iter()
-        .map(|(name, body)| {
-            let status = if name == down { 503 } else { 200 };
+    let mut answers = first.to_vec();
+    for (name, body) in files {
+        answers.push(
             json!({"method": "GET", "url": format!("https://index.crates.io/1/{name}"),
-                "status": status, "body": body})
-        })
-        .collect();
+            "status": 200, "body": body}),
+        );
+        answers.push(osv(name, 200, "{}"));
+    }
     let http = tempfile::tempdir().unwrap();
     fs::write(http.path().join("index.json"), json!(answers).to_string()).unwrap();
     FixtureFetch::new(http.path())
+}
+
+fn osv(name: &str, status: u16, body: &str) -> Value {
+    json!({"method": "POST", "url": "https://api.osv.dev/v1/query",
+        "body_contains": format!("\"{name}\""), "status": status, "body": body})
 }
 
 /// A report that proposes 1.0.1 for every direct dependency of `root`.
@@ -1402,6 +1418,7 @@ fn all_proposed(root: &Path) -> Report {
         generated_at: "2026-12-31T00:00:00Z".parse().unwrap(),
         summary: Summary::default(),
         dependencies: dependencies.collect(),
+        entering: Vec::new(),
         errors: Vec::new(),
         plan: None,
     }
@@ -1420,30 +1437,175 @@ fn a_second_update_sees_the_first() {
         ("r", "1.0.0", json!([])),
         ("r", "1.0.1", json!([])),
     ];
-    let planned_with = |down: &str| {
+    let planned_with = |first: &[Value]| {
         let mut report = all_proposed(repo.path());
-        let plan = planned(repo.path(), &hand_index(&lines, down), Some(&mut report));
+        let plan = planned(repo.path(), &hand_index(&lines, first), Some(&mut report));
         (plan, report.errors)
     };
 
-    let (plan, errors) = planned_with("");
+    let (plan, errors) = planned_with(&[]);
     let names: Vec<_> = plan.edits.iter().map(|e| e.name.as_str()).collect();
     assert_eq!(names, ["p", "r"], "{:?}", plan.skipped);
     assert!(errors.is_empty(), "{errors:?}");
     let [skipped] = &plan.skipped[..] else {
         panic!("{:?}", plan.skipped);
     };
-    let why = "q 1.0.1 needs p =1.0.0, which no version fits; \
-               run cargo update -p q@1.0.0 --precise 1.0.1";
+    let why = "q 1.0.1 needs p =1.0.0, and none of the versions that fit can enter: \
+               p 1.0.0 is older than the 1.0.1 locked; run cargo update -p q@1.0.0 --precise 1.0.1";
     assert_eq!((&*skipped.name, &*skipped.reason), ("q", why));
 
     // One index file that does not answer: nothing in that lock is proven. A refusal is only a
     // skip; a source that fails is also an error, once, as in `scan`.
-    let (plan, errors) = planned_with("r");
+    let down = json!({"method": "GET", "url": "https://index.crates.io/1/r", "status": 503});
+    let (plan, errors) = planned_with(&[down]);
     assert!(plan.edits.is_empty(), "{:?}", plan.edits);
     let errors = errors.iter().map(|e| (&*e.scope, &*e.message));
     let failed = ("r", "index.crates.io: unexpected status 503");
     assert_eq!(errors.collect::<Vec<_>>(), [failed]);
+}
+
+/// `p` and `q` 1.0.1 need `d` ^1.0.1; 1.0.0 is locked, and 1.0.4 is yanked. With the default policy.
+#[test]
+fn what_enters_is_judged() {
+    struct World {
+        lines: Vec<(&'static str, &'static str, Value)>,
+        /// Instead of what a crate's index file or OSV answers.
+        first: Vec<Value>,
+        rust: &'static str,
+        rules: &'static str,
+    }
+    // The versions that enter, or why `p` is left out.
+    type Want = Result<&'static [&'static str], &'static str>;
+    type Case = (&'static str, Want, fn(&mut World));
+    const YOUNG: &str = "d 1.0.2 is wait (cooldown)";
+    let cases: [Case; 6] = [
+        ("sound", Ok(&["d 1.0.1"]), |_| {}),
+        ("d 1.0.1 has an advisory in OSV", Err(YOUNG), |w| {
+            let known = json!({"vulns": [{"id": "RUSTSEC-1", "affected": [{
+                "package": {"ecosystem": "crates.io", "name": "d"}, "versions": ["1.0.1"]}]}]});
+            let kev = "https://www.cisa.gov/sites/default/files/feeds/\
+                       known_exploited_vulnerabilities.json";
+            w.first = vec![
+                osv("d", 200, &known.to_string()),
+                json!({"method": "GET", "url": kev, "status": 200,
+                    "body": json!({"vulnerabilities": []}).to_string()}),
+            ];
+        }),
+        (
+            "d 1.0.1 needs Rust 1.80, app declares 1.70",
+            Err(YOUNG),
+            |w| {
+                w.rust = "rust-version = \"1.70\"\n";
+                w.lines[1].2 = json!({"rust_version": "1.80"});
+            },
+        ),
+        (
+            "a rule blocks the name d",
+            Err("d 1.0.2 is block (no-d)"),
+            |w| w.rules = "  - { name: no-d, match: { name: d }, action: block }\n",
+        ),
+        ("OSV answers 503 for d", Err("503"), |w| {
+            w.first = vec![osv("d", 503, "")];
+        }),
+        (
+            "d 1.0.3, 30 days old, is in index format 3",
+            Ok(&["d 1.0.1"]),
+            |w| w.lines.push(("d", "1.0.3", json!({"v": 3}))),
+        ),
+    ];
+    let on_d = |req: &str| json!([{"name": "d", "req": req, "kind": "normal"}]);
+    for (case, want, change) in cases {
+        let mut w = World {
+            lines: vec![
+                ("d", "1.0.0", json!([])),
+                ("d", "1.0.1", json!([])),
+                ("d", "1.0.2", json!({"pubtime": "2026-12-29T00:00:00Z"})),
+                ("d", "1.0.4", json!({"yanked": true})),
+                ("p", "1.0.0", on_d("^1")),
+                ("p", "1.0.1", on_d("^1.0.1")),
+                ("q", "1.0.0", on_d("^1")),
+                ("q", "1.0.1", on_d("^1.0.1")),
+            ],
+            first: Vec::new(),
+            rust: "",
+            rules: "",
+        };
+        change(&mut w);
+        let repo = hand_made(&["p", "q"], &[("d", &[]), ("p", &["d"]), ("q", &["d"])]);
+        let manifest = read(repo.path(), "Cargo.toml");
+        let manifest = manifest.replace("\n[dep", &format!("{}\n[dep", w.rust));
+        fs::write(repo.path().join("Cargo.toml"), manifest).unwrap();
+        if !w.rules.is_empty() {
+            let policy = format!("extends: [balanced]\nrules:\n{}", w.rules);
+            fs::write(repo.path().join(".taka.yaml"), policy).unwrap();
+        }
+        let fetch = hand_index(&w.lines, &w.first);
+        let plan_of = || {
+            let mut report = all_proposed(repo.path());
+            let plan = planned(repo.path(), &fetch, Some(&mut report));
+            (plan, report)
+        };
+        let (plan, report) = plan_of();
+        let reasons: Vec<_> = plan.skipped.iter().map(|s| s.reason.as_str()).collect();
+        let entering = report.entering.iter().map(|one| {
+            let version = one.dependency.reference.version.as_deref().unwrap();
+            assert_eq!(one.verdict().action, Action::Allow, "{case}");
+            let age = engine::age(&one.release_date, report.generated_at);
+            assert!(matches!(age, Fact::Age { days: 30, .. }), "{case}: {age:?}");
+            format!("{} {version}", one.dependency.name)
+        });
+        let entering: Vec<_> = entering.collect();
+        let outage = want == Err("503");
+        match want {
+            Ok(versions) => {
+                assert_eq!(entering, versions, "{case}: {reasons:?}");
+                assert_eq!(plan.edits.len(), 2, "{case}: {reasons:?}");
+                assert_eq!(plan_of(), (plan.clone(), report), "{case}");
+                written(repo.path(), &plan).unwrap();
+                assert_eq!(
+                    locked(&read(repo.path(), "Cargo.lock"), "d", "1.0.1").name,
+                    "d"
+                );
+            }
+            Err(why) => {
+                assert!(plan.edits.is_empty() && entering.is_empty(), "{case}");
+                assert!(reasons[0].contains(why), "{case}: {reasons:?}");
+                assert_eq!(
+                    reasons[0].contains("run cargo"),
+                    outage,
+                    "{case}: {reasons:?}"
+                );
+                let errors = report.errors.iter().map(|e| e.scope.as_str());
+                let failed: &[&str] = if outage { &["d"] } else { &[] };
+                assert_eq!(errors.collect::<Vec<_>>(), failed, "{case}");
+                if outage {
+                    let sent = fetch.requests();
+                    let osv = sent.iter().filter(|r| r.url.contains("osv.dev"));
+                    assert_eq!(osv.count(), 1, "{case}");
+                }
+            }
+        }
+    }
+}
+
+/// `a` 1.0.1 needs `b` ^1.0.1: its update does that of `b` too.
+#[test]
+fn an_update_an_earlier_one_did_is_left_out() {
+    let repo = hand_made(&["a", "b"], &[("a", &["b"]), ("b", &[])]);
+    let on_b = |req: &str| json!([{"name": "b", "req": req, "kind": "normal"}]);
+    let lines = [
+        ("a", "1.0.0", on_b("^1")),
+        ("a", "1.0.1", on_b("^1.0.1")),
+        ("b", "1.0.0", json!([])),
+        ("b", "1.0.1", json!([])),
+    ];
+    let mut report = all_proposed(repo.path());
+    let plan = planned(repo.path(), &hand_index(&lines, &[]), Some(&mut report));
+    let edits: Vec<_> = plan.edits.iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(edits, ["a"], "{:?}", plan.skipped);
+    let skipped = plan.skipped.iter().map(|s| (&*s.name, &*s.reason));
+    let why = "an earlier update of this lock file moves it to 1.0.1";
+    assert_eq!(skipped.collect::<Vec<_>>(), [("b", why)]);
 }
 
 /// `p` 1.0.1 no longer needs `b`, which stands above both entries: the second edit finds its own
@@ -1463,7 +1625,7 @@ fn apply_writes_an_update_after_one_that_removes_entries() {
         ("r", "1.0.1", json!([])),
     ];
     let mut report = all_proposed(repo.path());
-    let plan = planned(repo.path(), &hand_index(&lines, ""), Some(&mut report));
+    let plan = planned(repo.path(), &hand_index(&lines, &[]), Some(&mut report));
     let removed: Vec<_> = plan
         .edits
         .iter()

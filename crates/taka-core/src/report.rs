@@ -20,6 +20,9 @@ pub struct Report {
     pub generated_at: jiff::Timestamp,
     pub summary: Summary,
     pub dependencies: Vec<DependencyReport>,
+    /// The versions that updates bring into a lock file beside their own, each as `check` judges it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub entering: Vec<DependencyReport>,
     pub errors: Vec<ReportError>,
     /// Only `plan` writes one.
     #[serde(skip_serializing_if = "Option::is_none")]

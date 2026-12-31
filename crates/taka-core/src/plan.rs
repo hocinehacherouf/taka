@@ -1,5 +1,6 @@
 //! The edits a `plan` report asks for, and writing them.
 
+use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::collections::btree_map::BTreeMap;
 use std::ffi::OsStr;
@@ -15,7 +16,8 @@ use crate::actions::LOCK_PATH;
 use crate::cargo;
 use crate::config::Config;
 use crate::discovery::ignore_set;
-use crate::ecosystem::{Ecosystem, LockChange, Net, max_bytes};
+use crate::ecosystem::{Ecosystem, EntryChange, LockChange, Net, max_bytes};
+use crate::engine;
 use crate::model::{Dependency, EcosystemId, Location, PinSource, Reference, Signal};
 use crate::parse::{made_of, read_text_up_to};
 use crate::policy::Action;
@@ -392,19 +394,20 @@ pub fn build(
     }
     // In the order `apply` takes them: each is judged on what the earlier ones leave.
     updates.sort_by_key(|update| update.at);
-    let mut texts = BTreeMap::new();
-    let mut errors = Vec::new();
+    let mut run = Run {
+        root,
+        config,
+        ecosystems,
+        net,
+        sources,
+        texts: BTreeMap::new(),
+        judged: RefCell::default(),
+        entering: BTreeMap::new(),
+        errors: Vec::new(),
+    };
     for update in updates {
         let dep = update.dep;
-        match lock_edit(
-            root,
-            &update,
-            &mut sources,
-            &mut texts,
-            ecosystems,
-            net,
-            &mut errors,
-        ) {
+        match lock_edit(&mut run, &update, &edits) {
             Ok((edit, hashes)) => {
                 files.extend(hashes);
                 edits.push(edit);
@@ -418,7 +421,8 @@ pub fn build(
         }
     }
     edits.sort_by(|a, b| (&a.path, a.line).cmp(&(&b.path, b.line)));
-    for error in errors {
+    report.entering = run.entering.into_values().collect();
+    for error in run.errors {
         if !report.errors.contains(&error) {
             report.errors.push(error);
         }
@@ -445,6 +449,79 @@ struct Update<'a> {
     accepted: bool,
 }
 
+/// An ecosystem, a package and a version.
+type Named = (EcosystemId, String, String);
+
+/// What the lock file updates of a plan share.
+struct Run<'a> {
+    root: &'a Path,
+    config: &'a Config,
+    ecosystems: &'a [&'a dyn Ecosystem],
+    net: &'a Net<'a>,
+    sources: BTreeMap<String, Source>,
+    /// Each lock file with the accepted updates so far.
+    texts: BTreeMap<String, String>,
+    judged: RefCell<BTreeMap<Named, Result<DependencyReport, ReportError>>>,
+    /// The versions that the accepted updates bring in.
+    entering: BTreeMap<Named, DependencyReport>,
+    /// The sources that failed.
+    errors: Vec<ReportError>,
+}
+
+impl Run<'_> {
+    /// What `taka check` says of a version, or the first source that failed: then there is no
+    /// verdict. Kept for the run, failures included.
+    ///
+    /// shortcut: one after the other, as the search needs them: up to a minute for 150 crates on a
+    /// first run. Ask in parallel if that hurts.
+    fn judge(
+        &self,
+        ecosystem: &dyn Ecosystem,
+        name: &str,
+        version: &str,
+    ) -> Result<DependencyReport, ReportError> {
+        let key = (ecosystem.id(), name.into(), version.into());
+        if let Some(known) = self.judged.borrow().get(&key) {
+            return known.clone();
+        }
+        let checked = || {
+            let dep = ecosystem.parse_arg(&format!("{name}@{version}"))?;
+            let report = engine::check(dep, self.config, ecosystem, self.net);
+            let failed = report.errors.into_iter().next().map(Err);
+            failed.or_else(|| report.dependencies.into_iter().next().map(Ok))
+        };
+        let judged = checked().unwrap_or_else(|| {
+            Err(ReportError {
+                scope: name.into(),
+                message: format!("{version} cannot be checked"),
+            })
+        });
+        self.judged.borrow_mut().insert(key, judged.clone());
+        judged
+    }
+}
+
+/// Why `dep`, an entry of the lock file at `path`, is not in `left`, what the `earlier` edits
+/// leave of it.
+fn overtaken(dep: &Dependency, path: &str, earlier: &[Edit], left: &[Dependency]) -> String {
+    let was = dep.reference.version.as_deref();
+    let mut at = was;
+    let changes = earlier.iter().filter(|edit| edit.path == path);
+    let entries = changes.flat_map(|edit| edit.lock.iter().flat_map(|change| &change.entries));
+    for entry in entries.filter(|entry| entry.name == dep.name) {
+        if entry.from.as_deref() == at {
+            at = Some(&entry.version);
+        }
+    }
+    let locked = |one: &Dependency| one.name == dep.name && one.reference.version.as_deref() == at;
+    match at {
+        Some(to) if at != was && left.iter().any(locked) => {
+            format!("an earlier update of this lock file moves it to {to}")
+        }
+        _ => "an earlier update of this lock file removes it".into(),
+    }
+}
+
 fn place(dep: &Dependency) -> Option<&Location> {
     let locked = dep.locked.as_ref().map(|entry| &entry.at);
     locked.or(dep.location.as_ref())
@@ -464,15 +541,11 @@ fn cached<'a>(
 // updates in one lock file of 1,000 packages, about 22 s to plan and 8 s to apply. Parse it once
 // per file if a real project has that many.
 /// The edit of a lock file for `update`, and the hashes of the files it was judged on.
-/// `texts` holds each lock file with the accepted updates so far.
+/// `earlier` has the edits accepted so far.
 fn lock_edit(
-    root: &Path,
+    run: &mut Run,
     update: &Update,
-    sources: &mut BTreeMap<String, Source>,
-    texts: &mut BTreeMap<String, String>,
-    ecosystems: &[&dyn Ecosystem],
-    net: &Net,
-    errors: &mut Vec<ReportError>,
+    earlier: &[Edit],
 ) -> Result<(Edit, Vec<(String, String)>), String> {
     let Update {
         dep,
@@ -481,9 +554,10 @@ fn lock_edit(
         proposal,
         ..
     } = *update;
+    let (root, ecosystems) = (run.root, run.ecosystems);
     let not_utf8 = || "the path is not valid UTF-8".to_string();
     let path = slashed(&at.path).ok_or_else(not_utf8)?;
-    let (read, sha256) = cached(sources, root, &path, ecosystems).clone()?;
+    let (read, sha256) = cached(&mut run.sources, root, &path, ecosystems).clone()?;
     // Before the first parse of the whole file.
     if dep.ecosystem == EcosystemId::Cargo {
         cargo::writable(dep, &proposal.version, &read)?;
@@ -493,29 +567,43 @@ fn lock_edit(
     let mut manifests = Vec::new();
     for manifest in dep.locked.iter().flat_map(|entry| &*entry.manifests) {
         let name = slashed(manifest).ok_or_else(not_utf8)?;
-        let (text, sha256) = cached(sources, root, &name, ecosystems).clone()?;
+        let (text, sha256) = cached(&mut run.sources, root, &name, ecosystems).clone()?;
         hashes.push((name, sha256));
         manifests.push((manifest.as_path(), text));
     }
     let manifests: Vec<(&Path, &str)> = manifests.iter().map(|(p, t)| (*p, t.as_str())).collect();
-    let text = texts.entry(path.clone()).or_insert_with(|| read.clone());
+    let text = run.texts.get(&path).unwrap_or(&read).clone();
     let version = &dep.reference.version;
+    let left = extracted(ecosystems, &path, &text)?;
     // By name and version: an earlier update may have removed lines above it.
-    let alone = extracted(ecosystems, &path, text)?
-        .into_iter()
+    let alone = left
+        .iter()
         .find(|alone| alone.name == dep.name && alone.reference.version == *version)
-        .ok_or("an earlier update of this lock file removes it")?;
+        .ok_or_else(|| overtaken(dep, &path, earlier, &left))?;
     // `apply` reads the lock file alone and refuses these, whatever a manifest pairs with them.
     if alone.transitive {
         return Err("a transitive package is not updated".into());
     }
-    let proven = ecosystem.relocks(dep, text, &proposal.version, &manifests, net);
+    let judge = |name: &str, version: &str| {
+        let judged = run.judge(ecosystem, name, version)?;
+        Ok(judged.verdict().clone())
+    };
+    let proven = ecosystem.relocks(dep, &text, &proposal.version, &manifests, &judge, run.net);
     let change = proven.map_err(|(why, failed)| {
-        errors.extend(failed);
+        run.errors.extend(failed);
         why
     })?;
+    // Those with a checksum move or are added.
+    let entries = change.entries.iter().filter(|one| one.checksum.is_some());
+    let mut entering = Vec::new();
+    for EntryChange { name, version, .. } in entries {
+        let judged = run.judge(ecosystem, name, version).ok();
+        let allowed = judged.filter(|one| one.verdict().action == Action::Allow);
+        let allowed = allowed.ok_or_else(|| format!("{name} {version} is not allowed to enter"))?;
+        entering.push(((ecosystem.id(), name.clone(), version.clone()), allowed));
+    }
     let pin = update.pin.as_deref();
-    let new = ecosystem.relock(&alone, text, &proposal.version, pin, &change)?;
+    let new = ecosystem.relock(alone, &text, &proposal.version, pin, &change)?;
     // The line in the file as it was read.
     let index = (at.line as usize).checked_sub(1);
     let line = index.and_then(|index| read.lines().nth(index));
@@ -526,7 +614,7 @@ fn lock_edit(
         path,
         line: at.line,
         raw: alone.raw.clone(),
-        from: current(&alone),
+        from: current(alone),
         version: proposal.version.clone(),
         pin: update.pin.clone(),
         before: line.into(),
@@ -535,8 +623,9 @@ fn lock_edit(
         verdict: proposal.verdict.action,
         accepted: update.accepted,
     };
-    reads_back(ecosystems, text, &new, &edit)?;
-    *text = new;
+    reads_back(ecosystems, &text, &new, &edit)?;
+    run.texts.insert(edit.path.clone(), new);
+    run.entering.extend(entering);
     Ok((edit, hashes))
 }
 
@@ -1189,6 +1278,7 @@ mod tests {
             generated_at: "2026-12-29T09:00:00Z".parse().unwrap(),
             summary: Summary::default(),
             dependencies,
+            entering: Vec::new(),
             errors: Vec::new(),
             plan: None,
         };

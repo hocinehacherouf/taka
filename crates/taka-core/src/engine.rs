@@ -125,6 +125,7 @@ fn assemble(
         generated_at: net.now,
         summary: summarise(&assessed),
         dependencies: assessed.into_iter().map(|a| a.report).collect(),
+        entering: Vec::new(),
         errors,
         plan: None,
     }

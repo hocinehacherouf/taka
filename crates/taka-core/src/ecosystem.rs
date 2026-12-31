@@ -9,6 +9,7 @@ use crate::advisories::{self, Advisory};
 use crate::fetch::{Fetch, SourceError, host_of};
 use crate::model::{Dated, Dependency, EcosystemId, Fact, Facts, Release, Signal, fact};
 use crate::parse::MAX_BYTES;
+use crate::policy::Verdict;
 use crate::report::ReportError;
 use crate::version::VersionOrder;
 
@@ -196,6 +197,7 @@ pub trait Ecosystem: Sync {
     }
     /// What `relock` has to change for that update, from what the registry says and `manifests`,
     /// each a path and its text, those of the whole lock file.
+    /// `judge` says whether a version, by name, may enter beside `dep`: only one it allows does.
     /// `Err` says why it cannot be written and, when a source failed to answer, that failure.
     fn relocks(
         &self,
@@ -203,6 +205,7 @@ pub trait Ecosystem: Sync {
         _lock: &str,
         _version: &str,
         _manifests: &[(&Path, &str)],
+        _judge: &dyn Fn(&str, &str) -> Result<Verdict, ReportError>,
         _net: &Net,
     ) -> Result<LockChange, (String, Option<ReportError>)> {
         Err(("taka does not write this lock file yet".into(), None))

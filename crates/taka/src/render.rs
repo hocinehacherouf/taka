@@ -78,6 +78,14 @@ pub fn terminal(report: &Report) -> String {
         let text = format!("{path}: {count} more transitive, verdict allow");
         line(&mut out, &text);
     }
+    if !report.entering.is_empty() {
+        line(&mut out, "");
+        line(&mut out, "Entering with these updates");
+    }
+    for one in &report.entering {
+        line(&mut out, "");
+        dependency(&mut out, one, report.generated_at);
+    }
     if !report.errors.is_empty() {
         line(&mut out, "");
         line(&mut out, "Errors and unknowns");
@@ -360,7 +368,7 @@ mod tests {
 
     use taka_core::actions::GithubActions;
     use taka_core::ecosystem::{Ecosystem, EntryChange, LockChange};
-    use taka_core::model::{Facts, Location};
+    use taka_core::model::{DateOrigin, Dated, Facts, Location};
     use taka_core::report::{ReportError, SCHEMA_VERSION, Summary};
 
     use super::*;
@@ -408,6 +416,7 @@ mod tests {
                     ..one("o/unread", Action::Allow, true)
                 },
             ],
+            entering: Vec::new(),
             errors: Vec::new(),
             plan: None,
         };
@@ -418,6 +427,25 @@ mod tests {
         );
         assert!(!shown.contains("o/fine"), "{shown}");
         assert!(shown.contains("\na.lock: 2 more transitive"), "{shown}");
+        assert!(!shown.contains("Entering"), "{shown}");
+
+        // What enters is shown as `check` shows it.
+        let mut enters = one("o/enters", Action::Allow, false);
+        enters.dependency.location = None;
+        enters.adoption = Some(enters.finding.clone());
+        enters.release_date = Signal::Value(Dated {
+            at: report.generated_at - jiff::SignedDuration::from_hours(30 * 24),
+            origin: DateOrigin::Registry,
+        });
+        let shown = terminal(&Report {
+            entering: vec![enters],
+            ..report
+        });
+        let want = "\nEntering with these updates\n\no/enters  v1\n";
+        assert!(shown.contains(want), "{shown}");
+        let (_, entering) = shown.split_once(want).unwrap();
+        let shows = ["adoption", "ALLOW", "age 30 days"];
+        assert!(shows.iter().all(|text| entering.contains(text)), "{shown}");
     }
 
     #[test]
@@ -428,6 +456,7 @@ mod tests {
             generated_at: jiff::Timestamp::UNIX_EPOCH,
             summary: Summary::default(),
             dependencies: Vec::new(),
+            entering: Vec::new(),
             errors: vec![ReportError {
                 scope: "a\u{1b}[2J\u{9b}".into(),
                 message: "b\r\nc\u{202e}".into(),

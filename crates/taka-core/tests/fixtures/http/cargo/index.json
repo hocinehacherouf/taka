@@ -1,0 +1,40 @@
+[
+  {
+    "method": "GET",
+    "url": "https://index.crates.io/ti/me/time",
+    "status": 200,
+    "body_file": "time.jsonl"
+  },
+  {
+    "method": "POST",
+    "url": "https://api.osv.dev/v1/query",
+    "body_contains": "\"time\"",
+    "status": 200,
+    "body_file": "query-time.json"
+  },
+  {
+    "method": "POST",
+    "url": "https://api.osv.dev/v1/querybatch",
+    "body_contains": "\"smallvec\"",
+    "status": 200,
+    "body_file": "batch.json"
+  },
+  {
+    "method": "GET",
+    "url": "https://api.osv.dev/v1/vulns/GHSA-43w2-9j62-hq99",
+    "status": 200,
+    "body_file": "GHSA-43w2-9j62-hq99.json"
+  },
+  {
+    "method": "GET",
+    "url": "https://api.osv.dev/v1/vulns/RUSTSEC-2021-0003",
+    "status": 200,
+    "body_file": "RUSTSEC-2021-0003.json"
+  },
+  {
+    "method": "GET",
+    "url": "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json",
+    "status": 200,
+    "body_file": "../advisories/kev.json"
+  }
+]

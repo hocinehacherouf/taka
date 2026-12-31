@@ -581,7 +581,11 @@ fn relock_changes_other_entries() {
     assert_eq!(relock(&change), Ok(after));
 
     type Case = (&'static str, fn(&mut LockChange));
-    let cases: [Case; 12] = [
+    let cases: [Case; 13] = [
+        ("more than 2,000 packages", |c| {
+            let more = (0..2000).map(|i| entry(&format!("n{i}"), None, "1.0.0"));
+            c.entries.extend(more);
+        }),
         ("not a crate name", |c| {
             c.entries[1].name = "e\"\n[[package]]".into()
         }),

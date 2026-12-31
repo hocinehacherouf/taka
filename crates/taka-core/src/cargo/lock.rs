@@ -40,6 +40,15 @@ pub(super) fn version_of(text: &str) -> Result<semver::Version, String> {
     semver::Version::parse(text).map_err(|_| format!("`{text}` is not a version"))
 }
 
+/// Whether a lock file of that many packages is written.
+fn few(packages: usize) -> Result<(), String> {
+    // shortcut: at most 2,000 packages. Raise it if a real project locks more.
+    if packages > 2000 {
+        return Err("taka does not write a lock file of more than 2,000 packages".into());
+    }
+    Ok(())
+}
+
 /// `pin` as a checksum is written. `of` says whose it is.
 fn checksum<'a>(pin: Option<&'a str>, of: &str) -> Result<&'a str, String> {
     let hex = |b: u8| matches!(b, b'0'..=b'9' | b'a'..=b'f');
@@ -61,10 +70,7 @@ impl Lock {
     /// differs by the update alone.
     pub fn read(content: &str) -> Result<Lock, String> {
         let file = parsed(content)?;
-        // shortcut: at most 2,000 packages. Raise it if a real project locks more.
-        if file.package.len() > 2000 {
-            return Err("taka does not write a lock file of more than 2,000 packages".into());
-        }
+        few(file.package.len())?;
         if let Some(text) = dangling(&file.package) {
             return Err(format!("`{text}` names no package, or more than one"));
         }
@@ -357,6 +363,8 @@ impl Lock {
             };
             lock.packages.insert(id.clone(), entry);
         }
+        // Before the edges, which a crafted plan can have by the million.
+        few(lock.packages.len())?;
         for (id, pin) in pins {
             if let Some(entry) = lock.packages.get_mut(&id) {
                 entry.checksum = Some(pin.into());

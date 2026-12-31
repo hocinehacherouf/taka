@@ -197,6 +197,17 @@ fn manifests_and_lock_files_are_paired() {
         ),
     );
 
+    // A `paths` override builds a local checkout under the registry's identity.
+    write("over/.cargo/config.toml", "paths = [\"../../acme-over\"]\n");
+    write("over/Cargo.toml", &member("over", "bar = \"1\"\n"));
+    write(
+        "over/Cargo.lock",
+        &format!(
+            "version = 4\n[[package]]\nname = \"over\"\nversion = \"0.1.0\"\ndependencies = [\"bar\"]\n\
+             [[package]]\nname = \"bar\"\nversion = \"1.0.0\"\nsource = \"{IO}\"\n"
+        ),
+    );
+
     let config = config::load(repo.path(), None).unwrap();
     let found = discover(repo.path(), &config, &[&Cargo]);
     assert!(found.errors.is_empty(), "{:?}", found.errors);
@@ -219,6 +230,7 @@ fn manifests_and_lock_files_are_paired() {
         "corp/Cargo.toml:4: secret 1.0.0 foreign",
         "lone/Cargo.toml:4: acme-internal 1.0.0 foreign",
         "lone/Cargo.toml:5: acme-old 1.0.0 foreign",
+        "over/Cargo.toml:4: bar 1.0.0 foreign",
         "tools/Cargo.toml:4: exact 1.0.0",
         "tools/Cargo.toml:5: range ?",
         "up/app/Cargo.lock:12: acme-up 0.1.0 foreign transitive",

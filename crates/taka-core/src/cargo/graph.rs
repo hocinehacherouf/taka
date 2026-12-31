@@ -184,21 +184,22 @@ fn inherits(value: &Value) -> bool {
 /// The dependency `key` of a package, with what it takes from `base`, that of its workspace.
 fn needs(key: &str, value: &Value, dev: bool, base: Option<&Spec>) -> Result<Needs, String> {
     let own = spec(value)?;
-    let none = Spec::default();
-    let shared = base.unwrap_or(&none);
-    let version = own.version.as_ref().or(shared.version.as_ref());
-    let path = own.path.is_some() || shared.path.is_some();
+    // Beside `workspace = true`, cargo ignores these.
+    let named = base.unwrap_or(&own);
+    let version = named.version.as_ref();
+    let path = named.path.is_some();
     let wants = match version {
         None if path => None,
         version => Some(requirement(version.map_or("*", String::as_str))?),
     };
-    let krate = own.package.as_ref().or(shared.package.as_ref());
+    let krate = named.package.as_ref();
     // A package cannot turn off what its workspace leaves on.
-    let default = if base.is_some() && own.default != Some(true) {
-        shared.default
-    } else {
+    let default = if own.default == Some(true) {
         own.default
+    } else {
+        named.default
     };
+    let shared = base.iter().flat_map(|base| &base.features);
     Ok(Needs {
         key: key.into(),
         krate: krate.map_or(key, String::as_str).into(),
@@ -206,12 +207,7 @@ fn needs(key: &str, value: &Value, dev: bool, base: Option<&Spec>) -> Result<Nee
         dev,
         optional: own.optional,
         default: default.unwrap_or(true),
-        features: shared
-            .features
-            .iter()
-            .chain(&own.features)
-            .cloned()
-            .collect(),
+        features: shared.chain(&own.features).cloned().collect(),
         path,
     })
 }
@@ -779,7 +775,8 @@ mod tests {
             version.workspace = true
             rust-version.workspace = true
             [dependencies]
-            a = { workspace = true, features = ["y"] }
+            # Cargo ignores all but the features here.
+            a = { workspace = true, version = "2", package = "z", path = "z", features = ["y"] }
             n.workspace = true
             o = { version = "1", optional = true }
             [target.'cfg(unix)'.dev-dependencies]

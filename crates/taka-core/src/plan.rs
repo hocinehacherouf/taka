@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::actions::LOCK_PATH;
+use crate::cargo;
 use crate::config::Config;
 use crate::discovery::ignore_set;
 use crate::ecosystem::{Change, Ecosystem, Net, max_bytes};
@@ -409,6 +410,10 @@ fn lock_edit(
     let not_utf8 = || "the path is not valid UTF-8".to_string();
     let path = slashed(&at.path).ok_or_else(not_utf8)?;
     let (read, sha256) = cached(sources, root, &path, ecosystems).clone()?;
+    // Before the first parse of the whole file.
+    if dep.ecosystem == EcosystemId::Cargo {
+        cargo::writable(dep, &proposal.version, &read)?;
+    }
     let mut hashes = vec![(path.clone(), sha256)];
     let declared = dep.locked.iter().flat_map(|entry| &entry.declared);
     for declared in declared.flatten() {

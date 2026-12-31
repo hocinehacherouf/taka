@@ -1008,6 +1008,20 @@ fn plan_and_apply_write_the_lock_file() {
     let after = read(&fixtures("relock/two-versions"), "after.lock");
     assert_eq!(read(repo.path(), "Cargo.lock"), after);
     assert_eq!(read(repo.path(), "Cargo.toml"), manifest);
+
+    // One too large to parse again for each update is read and judged, not written.
+    let before = read(&fixtures("relock/two-versions/before"), "Cargo.lock");
+    let padding = "x".repeat(4 * 1024 * 1024);
+    let large = format!("{before}\n[metadata]\npadding = \"{padding}\"\n");
+    fs::write(repo.path().join("Cargo.lock"), large).unwrap();
+    let plan = planned(repo.path(), &clean_answers(), None);
+    assert!(plan.edits.is_empty());
+    let why = "larger than 4 MiB; run cargo update -p itoa@1.0.14 --precise 1.0.15";
+    let skipped = &plan.skipped;
+    assert!(
+        skipped.iter().any(|s| s.reason.ends_with(why)),
+        "{skipped:?}"
+    );
 }
 
 #[test]

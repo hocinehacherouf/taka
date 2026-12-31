@@ -264,6 +264,17 @@ fn held_back_by(dep: &Dependency, version: &str) -> Option<String> {
     first.map(|one| change(one, &outside))
 }
 
+/// Whether `lock` is small enough to be written.
+pub(crate) fn writable(dep: &Dependency, version: &str, lock: &str) -> Result<(), String> {
+    // shortcut: no lock file above 4 MiB is written, as each update parses it a few times: about
+    // 3 s per update on a 30 MiB file. Parse it once per file if a real project has a larger one.
+    if lock.len() > 4 * 1024 * 1024 {
+        let why = "taka does not write a lock file larger than 4 MiB".into();
+        return Err(with_command(dep, version, why));
+    }
+    Ok(())
+}
+
 /// `why` taka does not write the update, and the command that does it.
 fn with_command(dep: &Dependency, version: &str, why: String) -> String {
     let old = dep.reference.version.as_deref().unwrap_or_default();

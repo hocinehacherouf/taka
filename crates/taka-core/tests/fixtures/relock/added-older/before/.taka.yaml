@@ -1,0 +1,3 @@
+extends: [balanced]
+rules:
+  - { name: too-new, match: { name: rustversion }, when: { age: "< 365d" }, action: wait }

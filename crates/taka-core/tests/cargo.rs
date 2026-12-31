@@ -295,6 +295,18 @@ fn locked(lock: &str, name: &str, version: &str) -> Dependency {
     found.find(dep).unwrap()
 }
 
+/// An entry that moves or enters in a golden case, with the checksum cargo wrote.
+fn golden_entry(case: &str, name: &str, from: Option<&str>, version: &str) -> EntryChange {
+    let after = fs::read_to_string(fixtures("relock").join(case).join("after.lock")).unwrap();
+    EntryChange {
+        name: name.into(),
+        from: from.map(Into::into),
+        version: version.into(),
+        checksum: locked(&after, name, version).reference.pin,
+        ..EntryChange::default()
+    }
+}
+
 /// What `relocks` finds for a golden case whose update adds or drops edges.
 fn golden_change(case: &str) -> LockChange {
     let names = |all: &[&str]| all.iter().map(|&one| one.to_string()).collect();
@@ -306,6 +318,23 @@ fn golden_change(case: &str) -> LockChange {
         },
         "added-edge" => LockChange {
             added: names(&["rustversion 1.0.23"]),
+            ..LockChange::default()
+        },
+        "moved-and-added" => LockChange {
+            added: names(&["serde_core 1.0.228"]),
+            dropped: names(&["serde_derive 1.0.228"]),
+            entries: vec![
+                EntryChange {
+                    added: names(&["serde_derive 1.0.228"]),
+                    ..golden_entry(case, "serde_core", None, "1.0.228")
+                },
+                golden_entry(case, "serde_derive", Some("1.0.219"), "1.0.228"),
+            ],
+            ..LockChange::default()
+        },
+        "added-package" => LockChange {
+            added: names(&["rustversion 1.0.23"]),
+            entries: vec![golden_entry(case, "rustversion", None, "1.0.23")],
             ..LockChange::default()
         },
         _ => LockChange::default(),
@@ -320,6 +349,8 @@ fn relock_writes_what_cargo_writes() {
         "changed-requirement",
         "dropped-edge",
         "added-edge",
+        "moved-and-added",
+        "added-package",
     ] {
         let dir = fixtures("relock").join(case);
         let read = |path: &str| fs::read_to_string(dir.join(path)).unwrap();
@@ -593,13 +624,14 @@ fn relock_changes_other_entries() {
     }
 }
 
-/// What `relocks` says about `dep`, to `version`, with the answers of `fetch`. Nothing may enter.
+/// What `relocks` says about `dep`, to `version`, with the answers of `fetch`.
 fn relocks(
     dep: &Dependency,
     lock: &str,
     version: &str,
     manifests: &[(&Path, &str)],
     fetch: &FixtureFetch,
+    judge: &dyn Fn(&str, &str) -> Result<Verdict, ReportError>,
 ) -> Result<LockChange, (String, Option<ReportError>)> {
     let env = Env::new();
     let net = Net {
@@ -608,8 +640,15 @@ fn relocks(
         now: "2026-12-31T00:00:00Z".parse().unwrap(),
         env: &env,
     };
-    let judge = |name: &str, version: &str| panic!("{name} {version} would enter");
-    Cargo::default().relocks(dep, lock, version, manifests, &judge, &net)
+    Cargo::default().relocks(dep, lock, version, manifests, judge, &net)
+}
+
+fn allowed() -> Verdict {
+    Verdict {
+        action: Action::Allow,
+        rule: "r".into(),
+        origin: "o".into(),
+    }
 }
 
 #[test]
@@ -646,6 +685,19 @@ fn relocks_accepts_the_golden_cases() {
         ),
         ("dropped-edge", &dropped_edge),
         ("added-edge", &["in/do/indoc", "ru/st/rustversion"]),
+        (
+            "moved-and-added",
+            &[
+                "pr/oc/proc-macro2",
+                "qu/ot/quote",
+                "se/rd/serde",
+                "se/rd/serde_core",
+                "se/rd/serde_derive",
+                "3/s/syn",
+                "un/ic/unicode-ident",
+            ],
+        ),
+        ("added-package", &["in/do/indoc", "ru/st/rustversion"]),
     ] {
         let dir = fixtures("relock").join(case);
         let update = fs::read_to_string(dir.join("case.txt")).unwrap();
@@ -664,7 +716,7 @@ fn relocks_accepts_the_golden_cases() {
         let fetch = FixtureFetch::new(&fixtures("http/cargo"));
         let manifests = [(Path::new("Cargo.toml"), manifest.as_str())];
         assert_eq!(
-            relocks(dep, &lock, b, &manifests, &fetch),
+            relocks(dep, &lock, b, &manifests, &fetch, &|_, _| Ok(allowed())),
             Ok(golden_change(case)),
             "{case}"
         );
@@ -823,7 +875,8 @@ fn relocks_refuses() {
         fs::write(dir.path().join("index.json"), json!(answers).to_string()).unwrap();
         let fetch = FixtureFetch::new(dir.path());
         let manifests = [(Path::new("Cargo.toml"), app)];
-        let result = relocks(&dep, &w.lock, "1.0.1", &manifests, &fetch);
+        let judge = |name: &str, version: &str| panic!("{name} {version} would enter");
+        let result = relocks(&dep, &w.lock, "1.0.1", &manifests, &fetch, &judge);
         if why == "not from crates.io" {
             assert!(fetch.requests().is_empty());
         }
@@ -1205,7 +1258,7 @@ fn written(root: &Path, plan: &Plan) -> Result<Vec<plan::Edit>, String> {
     })
 }
 
-/// The recorded answers, after OSV's for two packages of the golden case: nothing known.
+/// The recorded answers, after OSV's for some packages of the golden cases: nothing known.
 fn clean_answers() -> FixtureFetch {
     clean_answers_and(json!([]))
 }
@@ -1219,7 +1272,7 @@ fn clean_answers_and(more: Value) -> FixtureFetch {
             entry["body_file"] = json!(dir.join(file));
         }
     }
-    for name in ["itoa", "serde_json", "quote"] {
+    for name in ["itoa", "serde_json", "quote", "indoc", "rustversion"] {
         index.push(
             json!({"method": "POST", "url": "https://api.osv.dev/v1/query",
             "body_contains": format!("\"{name}\""), "status": 200, "body": "{}"}),
@@ -1249,6 +1302,28 @@ fn read(root: &Path, name: &str) -> String {
     fs::read_to_string(root.join(name)).unwrap()
 }
 
+/// The golden case where an older version than the newest enters, its plan and the report.
+fn added_older() -> (tempfile::TempDir, Plan, Report) {
+    let repo = tempfile::tempdir().unwrap();
+    for name in ["Cargo.toml", "Cargo.lock", ".taka.yaml"] {
+        let from = fixtures("relock/added-older/before").join(name);
+        fs::copy(from, repo.path().join(name)).unwrap();
+    }
+    let config = config::load(repo.path(), None).unwrap();
+    let fetch = clean_answers();
+    let env = Env::new();
+    let net = Net {
+        fetch: &fetch,
+        github_api_url: &config.github_api_url,
+        now: "2026-12-31T00:00:00Z".parse().unwrap(),
+        env: &env,
+    };
+    let cargo = Cargo::default();
+    let mut report = engine::run(repo.path(), &config, &[&cargo], &net, Mode::Plan);
+    let plan = planned(repo.path(), &fetch, Some(&mut report));
+    (repo, plan, report)
+}
+
 #[test]
 fn plan_and_apply_write_the_lock_file() {
     let (repo, plan) = golden();
@@ -1260,6 +1335,22 @@ fn plan_and_apply_write_the_lock_file() {
     let after = read(&fixtures("relock/two-versions"), "after.lock");
     assert_eq!(read(repo.path(), "Cargo.lock"), after);
     assert_eq!(read(repo.path(), "Cargo.toml"), manifest);
+
+    // rustversion 1.0.23 is too young: 1.0.22 enters in its place.
+    let (older, plan, report) = added_older();
+    assert_eq!(plan.edits.len(), 1, "{:?}", plan.skipped);
+    let entering: Vec<_> = report
+        .entering
+        .iter()
+        .map(|one| {
+            let dep = &one.dependency;
+            (dep.name.as_str(), dep.reference.version.as_deref().unwrap())
+        })
+        .collect();
+    assert_eq!(entering, [("rustversion", "1.0.22")]);
+    written(older.path(), &plan).unwrap();
+    let after = read(&fixtures("relock/added-older"), "after.lock");
+    assert_eq!(read(older.path(), "Cargo.lock"), after);
 
     // One too large to parse again for each update is read and judged, not written.
     let before = read(&fixtures("relock/two-versions/before"), "Cargo.lock");
@@ -1314,6 +1405,37 @@ fn apply_refuses_a_lock_edit_it_would_not_compute() {
     let error = written(repo.path(), &good).unwrap_err();
     assert!(error.contains("Cargo.toml changed"), "{error}");
     assert_eq!(read(repo.path(), "Cargo.lock"), lock);
+}
+
+#[test]
+fn apply_checks_a_plan_that_adds_a_package_against_the_lock_file_alone() {
+    let (repo, good, _) = added_older();
+    let lock = read(repo.path(), "Cargo.lock");
+    type Case = (&'static str, fn(&mut LockChange));
+    let cases: [Case; 2] = [
+        ("is not locked exactly once", |c| c.entries.clear()),
+        ("is not locked exactly once", |c| {
+            c.entries[0].name = "itoa".into()
+        }),
+    ];
+    for (why, tamper) in cases {
+        let mut plan = good.clone();
+        tamper(plan.edits[0].lock.as_mut().unwrap());
+        let error = written(repo.path(), &plan).unwrap_err();
+        assert!(error.contains(why), "{error}, not {why}");
+        assert_eq!(read(repo.path(), "Cargo.lock"), lock);
+    }
+
+    // `apply` has no index: a version edited in the plan is written with the checksum the plan
+    // carries, here 1.0.22's for 1.0.23. Cargo refuses it when it downloads the package.
+    let mut plan = good;
+    let change = plan.edits[0].lock.as_mut().unwrap();
+    change.added = vec!["rustversion 1.0.23".into()];
+    change.entries[0].version = "1.0.23".into();
+    written(repo.path(), &plan).unwrap();
+    let after = read(&fixtures("relock/added-older"), "after.lock");
+    let forged = after.replace("version = \"1.0.22\"", "version = \"1.0.23\"");
+    assert_eq!(read(repo.path(), "Cargo.lock"), forged);
 }
 
 /// A repository of the package `app`, which declares `declared`, with the lock file of `locked`: each
@@ -1385,11 +1507,7 @@ fn osv(name: &str, status: u16, body: &str) -> Value {
 fn all_proposed(root: &Path) -> Report {
     let config = config::load(root, None).unwrap();
     let found = discover(root, &config, &[&Cargo::default()]).dependencies;
-    let verdict = Verdict {
-        action: Action::Allow,
-        rule: "r".into(),
-        origin: "o".into(),
-    };
+    let verdict = allowed();
     let direct = found.into_iter().filter(|d| !d.transitive);
     let dependencies = direct.map(|dependency| DependencyReport {
         dependency,

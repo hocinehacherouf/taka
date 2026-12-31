@@ -330,8 +330,8 @@ fn may_override(content: &str) -> bool {
 pub(super) fn replaces_crates_io(content: &str) -> Result<bool, String> {
     let config: toml::Table = toml_document(content)?;
     let source = config.get("source").and_then(|s| s.get("crates-io"));
-    let replaced = source.is_some_and(|s| s.get("replace-with").is_some());
-    Ok(replaced || may_override(content))
+    // Any key: `registry`, `directory` or `local-registry` move it as `replace-with` does.
+    Ok(source.is_some() || may_override(content))
 }
 
 fn package_name(content: &str) -> Option<String> {

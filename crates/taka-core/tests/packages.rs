@@ -79,6 +79,17 @@ fn a_private_name_stays_home_when_settings_cannot_be_read() {
                 ("m/Cargo.toml", crates),
             ],
         ),
+        // Redefined: cargo goes there without a `replace-with`.
+        (
+            &Cargo::default(),
+            &[
+                (
+                    ".cargo/config.toml",
+                    "[source.crates-io]\nregistry = \"sparse+https://mirror.example/index/\"\n",
+                ),
+                ("m/Cargo.toml", crates),
+            ],
+        ),
         (&npm, &[(".npmrc", LINK), ("m/package.json", node)]),
         (
             &npm,

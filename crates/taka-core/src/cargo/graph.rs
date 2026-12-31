@@ -590,7 +590,7 @@ mod tests {
     fn locked(entries: &str) -> Lock {
         let mut text = "version = 4\n".to_string();
         let mut entries: Vec<_> = entries.lines().collect();
-        entries.sort_by_key(|line| line.trim_start_matches('*'));
+        entries.sort_by_key(|line| line.trim_start_matches('*').split(':').next());
         for line in entries {
             let (id, dependencies) = line.split_once(':').unwrap();
             let (name, version) = id.split_once(' ').unwrap();
@@ -690,6 +690,7 @@ mod tests {
             b 1.0.0 {"deps":[{"name":"a","req":"^1"}]}"#;
         let itself = r#"app = { path = "." }"#;
         let (linked_twice, linked_once) = (linked("z"), linked("y"));
+        let by_source = format!("*app 0.1.0:app 0.1.0 ({})\napp 0.1.0:", CRATES_IO[0]);
         let rows: &[(&str, &str, &str, &str)] = &[
             (go, with_o, &strong, ""),
             (go, without_o, &strong, "needs o"),
@@ -786,6 +787,13 @@ mod tests {
                 "cycle",
             ),
             (itself, "*app 0.1.0:app", "", "cycle"),
+            // A path takes no crate of its name and version.
+            (
+                "[dev-dependencies]\napp = { path = \".\" }",
+                &by_source,
+                "app 0.1.0",
+                "needs app",
+            ),
             (
                 "[dev-dependencies]\napp = { path = \".\" }",
                 "*app 0.1.0:app",
@@ -865,6 +873,7 @@ mod tests {
             rust-version = "1.70"
             [workspace.dependencies]
             a = { version = "1", default-features = false, features = ["x"] }
+            b = { version = "1", default-features = false }
             n = { path = "n" }"#;
         let m = r#"
             [package]
@@ -874,6 +883,7 @@ mod tests {
             [dependencies]
             # Cargo ignores all but the features here.
             a = { workspace = true, version = "2", package = "z", path = "z", features = ["y"] }
+            b = { workspace = true, default-features = true }
             n.workspace = true
             o = { version = "1", optional = true }
             [target.'cfg(unix)'.dev-dependencies]
@@ -890,12 +900,13 @@ mod tests {
         let index = index(
             r#"
             a 1.0.0 {"deps":[{"name":"o","req":"^1","optional":true},{"name":"q","req":"^1","optional":true},{"name":"z","req":"^1","optional":true}],"features":{"default":["z"],"x":["o"],"y":["q"]}}
+            b 1.0.0 {"deps":[{"name":"o","req":"^1","optional":true}],"features":{"default":["o"]}}
             o 1.0.0
             q 1.0.0
             t 1.0.0"#,
         );
         let lock = locked(
-            "a 1.0.0:o,q\n*m 1.2.0-dev:a,n,o,t\n*n 1.2.0-dev:\no 1.0.0:\nq 1.0.0:\nt 1.0.0:",
+            "a 1.0.0:o,q\nb 1.0.0:o\n*m 1.2.0-dev:a,b,n,o,t\n*n 1.2.0-dev:\no 1.0.0:\nq 1.0.0:\nt 1.0.0:",
         );
         assert_eq!(check(&lock, &packages(&found, &index)), Ok(()));
 

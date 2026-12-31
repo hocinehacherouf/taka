@@ -562,7 +562,8 @@ pub(super) struct Stop {
     pub why: String,
     /// The source that did not answer.
     pub failed: Option<ReportError>,
-    /// Whether the cargo command may be proposed: not for a version the policy or Rust keeps out.
+    /// Whether the cargo command may be proposed: not for a version the policy or Rust keeps out,
+    /// nor when a source failed.
     pub command: bool,
 }
 

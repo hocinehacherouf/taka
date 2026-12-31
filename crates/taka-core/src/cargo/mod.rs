@@ -4,7 +4,6 @@ mod files;
 mod graph;
 mod lock;
 
-use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -452,7 +451,8 @@ impl Ecosystem for Cargo {
                         scope: id.name.clone(),
                         message: message.clone(),
                     };
-                    return Err((with_command(dep, version, why), Some(failed)));
+                    // No command: cargo could lock what could not be judged.
+                    return Err((why, Some(failed)));
                 }
                 _ => return Err(cargo(format!("{} is not in the index", id.label()))),
             }
@@ -480,7 +480,7 @@ impl Ecosystem for Cargo {
         let failed = |error: ReportError| graph::Stop {
             why: format!("{}: {}", error.scope, error.message),
             failed: Some(error),
-            command: true,
+            command: false,
         };
         let line = |id: &lock::Id| -> Result<Arc<IndexLine>, String> {
             let listed = self.listed(&id.name, net)?;
@@ -488,8 +488,6 @@ impl Ecosystem for Cargo {
             let line = line.map(|(_, line)| line.clone());
             line.ok_or_else(|| "it is not in the index".into())
         };
-        // A source can fail after a version was kept out: cargo would still lock that one.
-        let kept_one_out = Cell::new(false);
         let offers = graph::Offers {
             versions: &|name| {
                 let listed = self.listed(name, net).map_err(|message| {
@@ -503,7 +501,7 @@ impl Ecosystem for Cargo {
             package: &|id| graph::listed(&*line(id)?).map(Arc::new),
             kept_out: &|id| {
                 let newer = line(id).and_then(|line| too_new(line.rust_version.as_deref(), rust));
-                let why = match newer {
+                Ok(match newer {
                     Err(why) => Some(format!("cannot be read: {why}")),
                     Ok(Some(why)) => Some(why),
                     Ok(None) => {
@@ -512,14 +510,12 @@ impl Ecosystem for Cargo {
                         let why = || format!("is {} ({rule})", action.name());
                         (action != Action::Allow).then(why)
                     }
-                };
-                kept_one_out.set(kept_one_out.get() || why.is_some());
-                Ok(why)
+                })
             },
         };
         let found = graph::solve(&lock, &packages, &old, version, &next.cksum, &offers);
         found.map_err(|stop| {
-            let why = if stop.command && !kept_one_out.get() {
+            let why = if stop.command {
                 with_command(dep, version, stop.why)
             } else {
                 stop.why

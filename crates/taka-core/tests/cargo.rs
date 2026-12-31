@@ -895,6 +895,8 @@ fn relocks_refuses() {
             let command = "; run cargo update -p p@1.0.0 --precise 1.0.1";
             // Cargo cannot do an update a manifest keeps out either.
             let no_command = why.ends_with("requirement first") || why.contains("needs Rust");
+            // Nor is it known what cargo would lock when a source fails.
+            let no_command = no_command || outage.is_some();
             assert_eq!(!error.ends_with(command), no_command, "{error}");
         }
     }
@@ -1688,11 +1690,7 @@ fn what_enters_is_judged() {
             Err(why) => {
                 assert!(plan.edits.is_empty() && entering.is_empty(), "{case}");
                 assert!(reasons[0].contains(why), "{case}: {reasons:?}");
-                assert_eq!(
-                    reasons[0].contains("run cargo"),
-                    outage,
-                    "{case}: {reasons:?}"
-                );
+                assert!(!reasons[0].contains("run cargo"), "{case}: {reasons:?}");
                 let errors = report.errors.iter().map(|e| e.scope.as_str());
                 let failed: &[&str] = if outage { &["d"] } else { &[] };
                 assert_eq!(errors.collect::<Vec<_>>(), failed, "{case}");

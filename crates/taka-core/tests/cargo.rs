@@ -1351,11 +1351,18 @@ fn the_newest_version_the_requirement_admits_is_proposed() {
     );
     fs::write(repo.path().join("Cargo.toml"), manifest).unwrap();
     fs::write(repo.path().join("Cargo.lock"), &lock).unwrap();
-    let lines = ["0.6.3", "0.6.4", "0.10.1"].map(|v| {
-        json!({"name": "p", "vers": v, "cksum": "b".repeat(64), "deps": [],
-               "pubtime": "2026-01-01T00:00:00Z"})
-        .to_string()
-    });
+    // More out-of-range versions than are judged for one dependency stand before 0.6.4.
+    let newer = (1..=25).map(|patch| format!("0.10.{patch}"));
+    let versions = ["0.6.3".to_string(), "0.6.4".to_string()];
+    let lines: Vec<_> = versions
+        .into_iter()
+        .chain(newer)
+        .map(|v| {
+            json!({"name": "p", "vers": v, "cksum": "b".repeat(64), "deps": [],
+                   "pubtime": "2026-01-01T00:00:00Z"})
+            .to_string()
+        })
+        .collect();
     let http = tempfile::tempdir().unwrap();
     let index = json!([
         {"method": "GET", "url": "https://index.crates.io/1/p", "status": 200,

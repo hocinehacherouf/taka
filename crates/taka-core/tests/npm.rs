@@ -29,7 +29,7 @@ fn read(files: &[(&str, &str)]) -> Discovered {
         fs::write(path, content).unwrap();
     }
     let config = config::load(root.path(), None).unwrap();
-    discover(root.path(), &config, &[&Npm])
+    discover(root.path(), &config, &[&Npm::default()])
 }
 
 /// `path:line name version`, then `transitive`, `foreign` or `unresolved` when it is.
@@ -337,7 +337,7 @@ fn settings_beside_a_lockfile_reach_the_manifests_below() {
             now: "2026-12-31T00:00:00Z".parse().unwrap(),
             env: &env,
         };
-        let report = engine::run(root.path(), &config, &[&Npm], &net, Mode::Plan);
+        let report = engine::run(root.path(), &config, &[&Npm::default()], &net, Mode::Plan);
         let added = find(&report, "@acme/added");
         assert_eq!(added.finding.rule, "source-not-assessed", "{name}");
         assert!(fetch.requests().is_empty(), "{name}");
@@ -427,7 +427,7 @@ fn another_default_registry_sends_no_pnpm_name() {
         now: "2026-12-31T00:00:00Z".parse().unwrap(),
         env: &env,
     };
-    let report = engine::run(root.path(), &config, &[&Npm], &net, Mode::Plan);
+    let report = engine::run(root.path(), &config, &[&Npm::default()], &net, Mode::Plan);
     assert_eq!(report.dependencies.len(), 4);
     for dep in &report.dependencies {
         assert_eq!(dep.finding.rule, "source-not-assessed");
@@ -459,8 +459,8 @@ fn a_very_large_package_document_is_read() {
         now: "2026-12-31T00:00:00Z".parse().unwrap(),
         env: &env,
     };
-    let dep = Npm.parse_arg("vite@1.0.0").unwrap();
-    assert_eq!(Npm.versions(&dep, &net).unwrap().len(), 1);
+    let dep = Npm::default().parse_arg("vite@1.0.0").unwrap();
+    assert_eq!(Npm::default().versions(&dep, &net).unwrap().len(), 1);
 }
 
 /// Without a lockfile, and with the registry the project's `.npmrc` names.
@@ -538,17 +538,19 @@ fn a_very_large_pnpm_lock_is_read() {
         );
     }
     lock += &snapshots;
-    let found = Npm.extract(Path::new("pnpm-lock.yaml"), &lock).unwrap();
+    let found = Npm::default()
+        .extract(Path::new("pnpm-lock.yaml"), &lock)
+        .unwrap();
     assert_eq!(found.len(), 8000);
 }
 
 #[test]
 fn check_takes_a_name_and_a_version() {
     for (arg, name) in [("chalk@5.6.1", "chalk"), ("@s/a@1.0.0", "@s/a")] {
-        assert_eq!(Npm.parse_arg(arg).unwrap().name, name);
+        assert_eq!(Npm::default().parse_arg(arg).unwrap().name, name);
     }
     for arg in ["chalk", "@s/a", "chalk@^5", "../x@1.0.0"] {
-        assert_eq!(Npm.parse_arg(arg), None, "{arg}");
+        assert_eq!(Npm::default().parse_arg(arg), None, "{arg}");
     }
 }
 
@@ -572,7 +574,7 @@ fn planned(repo: &str, lockfile: &str, foreign: &[&str]) {
         now: "2026-12-31T00:00:00Z".parse().unwrap(),
         env: &Env::new(),
     };
-    let report = engine::run(&root, &config, &[&Npm], &net, Mode::Plan);
+    let report = engine::run(&root, &config, &[&Npm::default()], &net, Mode::Plan);
     assert!(report.errors.is_empty(), "{:?}", report.errors);
     assert_eq!(report.dependencies.len(), 2 + foreign.len());
 
@@ -590,6 +592,9 @@ fn planned(repo: &str, lockfile: &str, foreign: &[&str]) {
     assert_eq!(transitive.advisories[0].id, "MAL-2025-46969");
 
     let requests = fetch.requests();
+    // Versions and dates come from one document, parsed once a run.
+    let documents = requests.iter().filter(|r| r.url.ends_with("/mkdirp"));
+    assert_eq!(documents.count(), 1);
     for name in foreign {
         let dep = find(&report, name);
         assert_eq!(dep.finding.rule, "source-not-assessed");
@@ -600,7 +605,7 @@ fn planned(repo: &str, lockfile: &str, foreign: &[&str]) {
         }
     }
 
-    let plan = plan::build(&root, &report, &config, &[&Npm], &[]).unwrap();
+    let plan = plan::build(&root, &report, &config, &[&Npm::default()], &[]).unwrap();
     assert!(plan.edits.is_empty());
     let reason = format!("taka does not write {lockfile} yet");
     assert!(

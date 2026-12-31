@@ -58,8 +58,6 @@ pub(super) fn is_name(name: &str) -> bool {
     made_of(bare, "-._~!*'()") && !bare.starts_with('.')
 }
 
-// shortcut: the document is read again from the disk cache for each date asked; keep it for
-// the run if large packages make a scan slow.
 pub(super) fn document(name: &str, net: &Net) -> Result<Document, SourceError> {
     if !is_name(name) {
         return Err(SourceError::Unexpected(format!(

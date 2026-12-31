@@ -5,8 +5,11 @@ mod manifest;
 mod pnpm;
 mod registry;
 
-use std::collections::{BTreeMap, BTreeSet};
+use registry::Document;
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use serde::Deserialize;
 use serde_json::Value;
@@ -29,7 +32,11 @@ const HOST: &str = "registry.npmjs.org";
 /// Why a package is `source-not-assessed`.
 const NOT_NPM: &str = "not from registry.npmjs.org";
 
-pub struct Npm;
+/// Holds the package documents of one run.
+#[derive(Default)]
+pub struct Npm {
+    documents: Mutex<HashMap<String, Arc<Document>>>,
+}
 
 /// What a lock file holds.
 #[derive(Default)]
@@ -262,6 +269,24 @@ fn pair_lock(
     files[index].dependencies = Ok(lock.dependencies);
 }
 
+impl Npm {
+    /// A document can weigh tens of megabytes and is asked once per date: parsed once.
+    fn document(&self, name: &str, net: &Net) -> Result<Arc<Document>, SourceError> {
+        let documents = || {
+            self.documents
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+        };
+        if let Some(found) = documents().get(name) {
+            return Ok(found.clone());
+        }
+        // Not held during the request: other packages go on.
+        let document = Arc::new(registry::document(name, net)?);
+        documents().insert(name.into(), document.clone());
+        Ok(document)
+    }
+}
+
 impl Ecosystem for Npm {
     fn id(&self) -> EcosystemId {
         EcosystemId::Npm
@@ -349,19 +374,19 @@ impl Ecosystem for Npm {
     }
 
     fn versions(&self, dep: &Dependency, net: &Net) -> Result<Vec<Release>, SourceError> {
-        let document = registry::document(&dep.name, net)?;
-        let releases = document.versions.into_iter();
+        let document = self.document(&dep.name, net)?;
+        let releases = document.versions.iter();
         Ok(releases
             .map(|(version, listed)| Release {
-                version,
+                version: version.clone(),
                 withdrawn: listed.deprecated(),
-                pin: listed.dist.integrity,
+                pin: listed.dist.integrity.clone(),
             })
             .collect())
     }
 
     fn date(&self, dep: &Dependency, version: &str, net: &Net) -> Signal<Dated> {
-        let document = match registry::document(&dep.name, net) {
+        let document = match self.document(&dep.name, net) {
             Ok(document) => document,
             Err(error) => return Signal::Unknown(error.to_string()),
         };

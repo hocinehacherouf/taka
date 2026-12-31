@@ -83,17 +83,24 @@ impl Ecosystem for Pypi {
         requirements::inherit(files);
         project::pair(files);
         // The settings of a directory hold for all below it, but for what a lock file says.
-        let settings = files.iter().filter(|file| {
+        // Those of a `pyproject.toml` are for requirements files: its workspace is `pair`ed above.
+        let settings = files.iter().filter_map(|file| {
             let name = file_name(&file.path);
+            let manifest = name == MANIFEST;
+            let names = match manifest {
+                true => project::manifest_settings(&file.content),
+                false if SETTINGS.contains(&name) => names_index(name, &file.content),
+                false => return None,
+            };
             // One that cannot be read may name an index.
-            SETTINGS.contains(&name)
-                && (file.dependencies.is_err() || names_index(name, &file.content) != Ok(false))
+            let holds = file.dependencies.is_err() || names != Ok(false);
+            holds.then_some((file.path.parent()?.to_path_buf(), manifest))
         });
-        let settings: Vec<_> = settings
-            .filter_map(|f| Some(f.path.parent()?.to_path_buf()))
-            .collect();
+        let settings: Vec<_> = settings.collect();
         for file in files.iter_mut().filter(|f| file_name(&f.path) != LOCK) {
-            if settings.iter().any(|above| file.path.starts_with(above)) {
+            let listed = file_name(&file.path).ends_with(".txt");
+            let mut held = settings.iter().filter(|(_, manifest)| listed || !manifest);
+            if held.any(|(above, _)| file.path.starts_with(above)) {
                 all_foreign(file.dependencies.as_deref_mut().unwrap_or_default());
             }
         }

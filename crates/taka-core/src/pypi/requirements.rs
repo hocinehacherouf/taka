@@ -98,21 +98,43 @@ fn logical_lines(content: &str) -> impl Iterator<Item = (u32, String)> {
     let mut lines = (1..).zip(content.trim_start_matches('\u{feff}').lines());
     std::iter::from_fn(move || {
         let (number, first) = lines.next()?;
+        let comment = |line: &str| line.trim_start().starts_with('#');
         let mut text = first.to_string();
-        while !text.trim_start().starts_with('#') && text.ends_with('\\') {
+        let mut last = first;
+        // As pip joins them: a comment line ends a continuation, after a space of its own.
+        while !comment(last) && last.ends_with('\\') {
             text.pop();
-            match lines.next() {
-                Some((_, next)) => text.push_str(next),
-                None => break,
+            let Some((_, next)) = lines.next() else { break };
+            if comment(next) {
+                text.push(' ');
             }
+            text.push_str(next);
+            last = next;
         }
         Some((number, text))
     })
 }
 
-/// The words of a line, comment left out.
-fn words(code: &str) -> impl Iterator<Item = &str> {
-    code.split([' ', '\t']).filter(|word| !word.is_empty())
+/// The words of a line, comment left out, split as pip does with a POSIX shell's quoting.
+fn words(code: &str) -> impl Iterator<Item = String> {
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut quote = None;
+    let mut chars = code.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' if quote.is_none() => word.extend(chars.next()),
+            '\\' if quote == Some('"') => {
+                word.push(chars.next_if(|&c| c == '"' || c == '\\').unwrap_or(c));
+            }
+            '"' | '\'' if quote.is_none() => quote = Some(c),
+            _ if quote == Some(c) => quote = None,
+            ' ' | '\t' if quote.is_none() => words.push(std::mem::take(&mut word)),
+            _ => word.push(c),
+        }
+    }
+    words.push(word);
+    words.into_iter().filter(|word| !word.is_empty())
 }
 
 /// Whether an option of the line makes pip look somewhere else than PyPI.
@@ -124,7 +146,7 @@ fn names_index(code: &str) -> bool {
         "--find-links",
     ];
     words(code).any(|word| {
-        let option = word.split('=').next().unwrap_or(word);
+        let option = word.split('=').next().unwrap_or(&word);
         // A short option can carry its value without a space.
         long.contains(&option) || word.starts_with("-i") || word.starts_with("-f")
     })
@@ -141,13 +163,11 @@ fn options(content: &str) -> (bool, Vec<String>) {
         while let Some(word) = words.next() {
             let long = ["--requirement", "--constraint"];
             let value = match word.split_once('=') {
-                Some((option, value)) if long.contains(&option) => Some(value),
-                _ if long.contains(&word) || word == "-r" || word == "-c" => words.next(),
-                _ => word.strip_prefix("-r").or(word.strip_prefix("-c")),
+                Some((option, value)) if long.contains(&option) => Some(value.into()),
+                _ if long.contains(&word.as_str()) || word == "-r" || word == "-c" => words.next(),
+                _ => (word.strip_prefix("-r").or(word.strip_prefix("-c"))).map(String::from),
             };
-            // pip reads the line as a shell would, quotes and all.
-            let value = value.map(|path| path.trim_matches(['"', '\'']));
-            included.extend(value.map(String::from));
+            included.extend(value);
         }
     }
     (other_index, included)

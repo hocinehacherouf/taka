@@ -46,14 +46,15 @@ private registries.
   comes from: `~/.npmrc`, pnpm's global settings, the `pip.conf` or `uv.toml` of the user or
   the system, a `.cargo/config.toml` above the scanned directory, or environment variables.
   taka does not read them. Inside the scanned directory, `.npmrc`, `pnpm-workspace.yaml`,
-  `.cargo/config.toml`, `uv.toml`, `pip.conf` and `pip.ini` hold for all below them. When one
+  `.cargo/config.toml`, `uv.toml`, `pip.conf` and `pip.ini` hold for all below them, and the
+  index options of a `pyproject.toml` for the requirements files below it. When one
   of them, an included requirements file or a manifest above cannot be read, the packages that
   depend on it are `source-not-assessed` and their names are not sent.
 - A package from git, a URL, a path outside the scanned directory or another registry, or
   under a Cargo `paths` override, is not judged: it is `review` (`source-not-assessed`).
 - Code of the project itself (workspace members, local paths inside it) is not judged.
-- pip: a requirements file that includes one taka does not read, such as `base.in`, a URL or a
-  quoted path with a space, is `source-not-assessed` as a whole. Abbreviated options
+- pip: a requirements file that includes one taka does not read, such as `base.in` or a URL,
+  is `source-not-assessed` as a whole. Abbreviated options
   (`--extra-index`) are not recognised.
 - Cargo: scanning a workspace member without its root misses its `workspace = true`
   dependencies.

@@ -100,6 +100,10 @@ under==6.0 # via requests
     assert!(!format!("{deps:?}").contains("token"));
     assert_eq!(deps[1].reference.pin_source, Some(PinSource::Inline));
 
+    // A comment line ends a continuation, so the option after it holds.
+    let content = "a==1.0 \\\n# note \\\n--index-url https://example.com/simple\n";
+    assert_eq!(said("requirements.txt", content), ["1 a 1.0 foreign"]);
+
     // Another index anywhere in the file: no name of it is told to PyPI.
     for option in [
         "--index-url https://example.com/simple",
@@ -315,16 +319,25 @@ fn another_index_holds_across_files() {
         // Quoted paths, as pip reads them.
         (
             "c/requirements.txt",
-            "-i https://example.com\n-r \"requirements-q.txt\"\n--constraint='requirements-s.txt'\n",
+            "-i https://example.com\n-r \"requirements-q.txt\"\n--constraint='requirements-s.txt'\n-r \"requirements two.txt\"\n",
         ),
         ("c/requirements-q.txt", "secret-h==1\n"),
         ("c/requirements-s.txt", "secret-i==1\n"),
+        ("c/requirements two.txt", "secret-n==1\n"),
         // A constraints file is read for its options alone.
         ("d/requirements.txt", "-c constraints.txt\nsecret-j==1\n"),
         (
             "d/constraints.txt",
             "--index-url https://example.com\nsecret-k==1\n",
         ),
+        // `uv pip` reads the `pyproject.toml` it is run beside; one that cannot be read may too.
+        (
+            "p/pyproject.toml",
+            "[tool.uv.pip]\nextra-index-url = [\"https://example.com\"]\n",
+        ),
+        ("p/sub/requirements.txt", "secret-l==1\n"),
+        ("q/pyproject.toml", "not toml"),
+        ("q/requirements.txt", "secret-m==1\n"),
         // A uv workspace without a lock file.
         (
             "w/pyproject.toml",
@@ -353,7 +366,7 @@ fn another_index_holds_across_files() {
         env: &Env::new(),
     };
     let report = engine::run(root.path(), &config, &[&Pypi], &net, Mode::Plan);
-    assert_eq!(report.dependencies.len(), 10);
+    assert_eq!(report.dependencies.len(), 13);
     for one in &report.dependencies {
         assert_eq!(
             one.finding.rule, "source-not-assessed",
@@ -403,6 +416,29 @@ dependencies = [{ name = "a" }]
         "pyproject.toml:2 added - unresolved",
     ];
     assert_eq!(discovered(&files), want);
+}
+
+/// A version locked for another package is the declared one only when the range admits it.
+#[test]
+fn a_locked_version_must_fit_the_declaration() {
+    let mut lock = String::from("version = 1\n");
+    for name in ["low", "fits", "wild"] {
+        lock += &format!(
+            "[[package]]\nname = \"{name}\"\nversion = \"1.4\"\nsource = {{ registry = \"https://pypi.org/simple\" }}\n"
+        );
+    }
+    let manifest = "[project]\ndependencies = [\"low>=2\", \"fits[x] (~=1.2, !=1.3) ; os_name == 'posix'\", \"wild==1.*\"]\n";
+    let want = [
+        "pyproject.toml:2 fits 1.4",
+        "pyproject.toml:2 low - unresolved",
+        "pyproject.toml:2 wild - unresolved",
+        "uv.lock:3 low 1.4 transitive",
+        "uv.lock:11 wild 1.4 transitive",
+    ];
+    assert_eq!(
+        discovered(&[("uv.lock", &lock), ("pyproject.toml", manifest)]),
+        want
+    );
 }
 
 /// The registry's yanked flag reaches the verdict.

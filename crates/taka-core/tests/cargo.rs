@@ -126,7 +126,8 @@ fn manifests_and_lock_files_are_paired() {
     };
     let member =
         |name: &str, deps: &str| format!("[package]\nname = \"{name}\"\n[dependencies]\n{deps}");
-    // Patched to paths outside the root: one declared, one only locked.
+    // Patched to paths outside the root: one declared, one only locked, and what that one
+    // takes from a path no manifest here names.
     write(
         "Cargo.toml",
         "[workspace]\nmembers = [\"a\", \"b\"]\n[patch.crates-io]\n\
@@ -166,7 +167,8 @@ fn manifests_and_lock_files_are_paired() {
         two("1.0.0"),
         two("2.0.0"),
     ) + "[[package]]\nname = \"acme-path\"\nversion = \"1.0.0\"\ndependencies = [\"acme-deep\"]\n\
-         [[package]]\nname = \"acme-deep\"\nversion = \"0.1.0\"\n";
+         [[package]]\nname = \"acme-deep\"\nversion = \"0.1.0\"\ndependencies = [\"acme-far\"]\n\
+         [[package]]\nname = \"acme-far\"\nversion = \"0.1.0\"\n";
     write("Cargo.lock", &lock);
     // Not a member: the lock file above says nothing about it.
     write(
@@ -185,13 +187,29 @@ fn manifests_and_lock_files_are_paired() {
         "up/.cargo/config.toml",
         "[patch.crates-io]\nacme-up = { path = \"../../acme-up\" }\n",
     );
-    write("up/app/Cargo.toml", &member("app", "foo = \"1\"\n"));
+    // `moved` asks for more than the lock file has.
+    write(
+        "up/app/Cargo.toml",
+        &member("app", "foo = \"1\"\nmoved = \"0.4\"\n"),
+    );
     write(
         "up/app/Cargo.lock",
         &format!(
-            "version = 4\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\"foo\"]\n\
+            "version = 4\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\"foo\", \"moved\"]\n\
              [[package]]\nname = \"foo\"\nversion = \"1.0.0\"\nsource = \"{IO}\"\ndependencies = [\"acme-up\"]\n\
-             [[package]]\nname = \"acme-up\"\nversion = \"0.1.0\"\n"
+             [[package]]\nname = \"acme-up\"\nversion = \"0.1.0\"\n\
+             [[package]]\nname = \"moved\"\nversion = \"0.3.0\"\nsource = \"{IO}\"\n"
+        ),
+    );
+
+    // A `paths` override builds a local checkout under the registry's identity.
+    write("over/.cargo/config.toml", "paths = [\"../../acme-over\"]\n");
+    write("over/Cargo.toml", &member("over", "bar = \"1\"\n"));
+    write(
+        "over/Cargo.lock",
+        &format!(
+            "version = 4\n[[package]]\nname = \"over\"\nversion = \"0.1.0\"\ndependencies = [\"bar\"]\n\
+             [[package]]\nname = \"bar\"\nversion = \"1.0.0\"\nsource = \"{IO}\"\n"
         ),
     );
 
@@ -208,6 +226,7 @@ fn manifests_and_lock_files_are_paired() {
         .collect();
     let want = [
         "Cargo.lock:23: acme-deep 0.1.0 foreign transitive",
+        "Cargo.lock:27: acme-far 0.1.0 foreign transitive",
         "a/Cargo.toml:4: two 1.0.0",
         "a/Cargo.toml:5: added ?",
         "a/Cargo.toml:6: acme-path 1.0.0 foreign",
@@ -216,10 +235,13 @@ fn manifests_and_lock_files_are_paired() {
         "corp/Cargo.toml:4: secret 1.0.0 foreign",
         "lone/Cargo.toml:4: acme-internal 1.0.0 foreign",
         "lone/Cargo.toml:5: acme-old 1.0.0 foreign",
+        "over/Cargo.toml:4: bar 1.0.0 foreign",
         "tools/Cargo.toml:4: exact 1.0.0",
         "tools/Cargo.toml:5: range ?",
         "up/app/Cargo.lock:12: acme-up 0.1.0 foreign transitive",
+        "up/app/Cargo.lock:15: moved 0.3.0",
         "up/app/Cargo.toml:4: foo 1.0.0",
+        "up/app/Cargo.toml:5: moved ?",
     ];
     assert_eq!(all, want);
 

@@ -248,13 +248,18 @@ pub(super) fn manifest(path: &Path, content: &str) -> Result<Vec<Dependency>, St
     Ok(found.collect())
 }
 
-/// Whether a configuration takes crates.io elsewhere, or includes a file, which taka does not
+/// Whether a configuration builds packages from local directories in place of the locked ones.
+fn overrides_paths(content: &str) -> bool {
+    toml_document::<toml::Table>(content).is_ok_and(|config| config.contains_key("paths"))
+}
+
+/// Whether a configuration takes crates.io elsewhere, overrides paths, or includes a file, which taka does not
 /// read and which could.
 pub(super) fn replaces_crates_io(content: &str) -> Result<bool, String> {
     let config: toml::Table = toml_document(content)?;
     let source = config.get("source").and_then(|s| s.get("crates-io"));
     let replaced = source.is_some_and(|s| s.get("replace-with").is_some());
-    Ok(replaced || config.contains_key("include"))
+    Ok(replaced || config.contains_key("include") || config.contains_key("paths"))
 }
 
 fn package_name(content: &str) -> Option<String> {
@@ -300,9 +305,7 @@ fn locked_as(declared: &Dependency, locked: &[Dependency], places: &ByName) -> V
     if declared.foreign.is_some() || found.iter().any(same_source) {
         found.retain(same_source);
     }
-    if found.len() > 1 {
-        found.retain(fits);
-    }
+    found.retain(fits);
     found
 }
 
@@ -319,7 +322,9 @@ pub(super) fn pair(files: &mut [ExtractedFile]) {
     // The directories of the lock files that could not be read.
     let mut refused = Vec::new();
     let mut replaced = Vec::new();
+    let mut overridden = Vec::new();
     let mut elsewhere = Elsewhere::default();
+    let mut packages = BTreeSet::new();
     // Those of `elsewhere.outside` a configuration says: Cargo also reads it from above.
     let mut configured = Vec::new();
     for (index, file) in files.iter().enumerate() {
@@ -333,6 +338,7 @@ pub(super) fn pair(files: &mut [ExtractedFile]) {
         } else if file.path.ends_with(MANIFEST) {
             let dir = dir_of(&file.path);
             elsewhere.read(&dir, &file.content);
+            packages.extend(package_name(&file.content));
             if file.dependencies.is_err() {
                 replaced.push(dir);
             }
@@ -344,17 +350,30 @@ pub(super) fn pair(files: &mut [ExtractedFile]) {
             configured.extend_from_slice(&elsewhere.outside[before..]);
             // One that cannot be read may replace it too.
             if replaces_crates_io(&file.content).unwrap_or(true) || file.dependencies.is_err() {
-                replaced.push(dir);
+                replaced.push(dir.clone());
+            }
+            if overrides_paths(&file.content) {
+                overridden.push(dir);
             }
         }
     }
-    for (dir, (index, _)) in &locks {
+    for (dir, (index, members)) in &locks {
         let under = elsewhere.outside.iter().filter(|(d, _)| d.starts_with(dir));
         let under = under.chain(configured.iter().filter(|(d, _)| dir.starts_with(d)));
-        let outside: BTreeSet<String> = under.map(|(_, name)| name.clone()).collect();
+        let mut outside: BTreeSet<String> = under.map(|(_, name)| name.clone()).collect();
+        // No manifest here names it: it is not the project's code.
+        outside.extend(members.difference(&packages).cloned());
         if !outside.is_empty() {
             let file = &mut files[*index];
             file.dependencies = lockfile(&file.path, &file.content, &outside);
+        }
+        // The lock file keeps the registry's source for what `paths` replaces.
+        if overridden.iter().any(|o| dir.starts_with(o))
+            && let Ok(locked) = &mut files[*index].dependencies
+        {
+            for dep in locked {
+                dep.foreign = Some(FOREIGN.into());
+            }
         }
     }
     // Before any entry moves: which are direct is what the lock file says.

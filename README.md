@@ -49,8 +49,8 @@ private registries.
   `.cargo/config.toml`, `uv.toml`, `pip.conf` and `pip.ini` hold for all below them. When one
   of them, an included requirements file or a manifest above cannot be read, the packages that
   depend on it are `source-not-assessed` and their names are not sent.
-- A package from git, a URL, a path outside the scanned directory or another registry is
-  not judged: it is `review` (`source-not-assessed`).
+- A package from git, a URL, a path outside the scanned directory or another registry, or
+  under a Cargo `paths` override, is not judged: it is `review` (`source-not-assessed`).
 - Code of the project itself (workspace members, local paths inside it) is not judged.
 - pip: a requirements file that includes one taka does not read, such as `base.in`, a URL or a
   quoted path with a space, is `source-not-assessed` as a whole. Abbreviated options

@@ -395,6 +395,8 @@ fn cached<'a>(
     sources.entry(path.into()).or_insert_with(read)
 }
 
+// shortcut: each update parses the whole lock file a few times, here and in `apply`: about 6 s for
+// 1,000 updates in one lock file. Parse it once per file if a real project has that many.
 /// The edit of a lock file for `update`, and the hashes of the files it was judged on.
 /// `texts` holds each lock file with the accepted updates so far.
 fn lock_edit(

@@ -305,9 +305,7 @@ fn locked_as(declared: &Dependency, locked: &[Dependency], places: &ByName) -> V
     if declared.foreign.is_some() || found.iter().any(same_source) {
         found.retain(same_source);
     }
-    if found.len() > 1 {
-        found.retain(fits);
-    }
+    found.retain(fits);
     found
 }
 

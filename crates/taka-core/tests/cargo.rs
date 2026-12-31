@@ -187,13 +187,18 @@ fn manifests_and_lock_files_are_paired() {
         "up/.cargo/config.toml",
         "[patch.crates-io]\nacme-up = { path = \"../../acme-up\" }\n",
     );
-    write("up/app/Cargo.toml", &member("app", "foo = \"1\"\n"));
+    // `moved` asks for more than the lock file has.
+    write(
+        "up/app/Cargo.toml",
+        &member("app", "foo = \"1\"\nmoved = \"0.4\"\n"),
+    );
     write(
         "up/app/Cargo.lock",
         &format!(
-            "version = 4\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\"foo\"]\n\
+            "version = 4\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\"foo\", \"moved\"]\n\
              [[package]]\nname = \"foo\"\nversion = \"1.0.0\"\nsource = \"{IO}\"\ndependencies = [\"acme-up\"]\n\
-             [[package]]\nname = \"acme-up\"\nversion = \"0.1.0\"\n"
+             [[package]]\nname = \"acme-up\"\nversion = \"0.1.0\"\n\
+             [[package]]\nname = \"moved\"\nversion = \"0.3.0\"\nsource = \"{IO}\"\n"
         ),
     );
 
@@ -234,7 +239,9 @@ fn manifests_and_lock_files_are_paired() {
         "tools/Cargo.toml:4: exact 1.0.0",
         "tools/Cargo.toml:5: range ?",
         "up/app/Cargo.lock:12: acme-up 0.1.0 foreign transitive",
+        "up/app/Cargo.lock:15: moved 0.3.0",
         "up/app/Cargo.toml:4: foo 1.0.0",
+        "up/app/Cargo.toml:5: moved ?",
     ];
     assert_eq!(all, want);
 

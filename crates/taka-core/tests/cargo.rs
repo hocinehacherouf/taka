@@ -295,9 +295,32 @@ fn locked(lock: &str, name: &str, version: &str) -> Dependency {
     found.find(dep).unwrap()
 }
 
+/// What `relocks` finds for a golden case whose update adds or drops edges.
+fn golden_change(case: &str) -> LockChange {
+    let names = |all: &[&str]| all.iter().map(|&one| one.to_string()).collect();
+    match case {
+        "dropped-edge" => LockChange {
+            dropped: names(&["tracing 0.1.45"]),
+            removed: names(&["tracing 0.1.45", "tracing-core 0.1.37"]),
+            ..LockChange::default()
+        },
+        "added-edge" => LockChange {
+            added: names(&["rustversion 1.0.23"]),
+            ..LockChange::default()
+        },
+        _ => LockChange::default(),
+    }
+}
+
 #[test]
 fn relock_writes_what_cargo_writes() {
-    for case in ["plain", "two-versions", "changed-requirement"] {
+    for case in [
+        "plain",
+        "two-versions",
+        "changed-requirement",
+        "dropped-edge",
+        "added-edge",
+    ] {
         let dir = fixtures("relock").join(case);
         let read = |path: &str| fs::read_to_string(dir.join(path)).unwrap();
         let (lock, after) = (read("before/Cargo.lock"), read("after.lock"));
@@ -306,7 +329,7 @@ fn relock_writes_what_cargo_writes() {
             panic!("{case}: case.txt is not `P A B`");
         };
         let checksum = locked(&after, name, b).reference.pin;
-        let change = LockChange::default();
+        let change = golden_change(case);
         let dep = locked(&lock, name, a);
         let new = Cargo::default().relock(&dep, &lock, b, checksum.as_deref(), &change);
         assert_eq!(new.unwrap(), after, "{case}");
@@ -497,6 +520,16 @@ fn relocks_accepts_the_golden_cases() {
         "un/ic/unicode-ident",
         "zm/ij/zmij",
     ];
+    let dropped_edge = [
+        "by/te/bytes",
+        "fu/tu/futures-core",
+        "fu/tu/futures-sink",
+        "pi/n-/pin-project-lite",
+        "to/ki/tokio",
+        "to/ki/tokio-util",
+        "tr/ac/tracing",
+        "tr/ac/tracing-core",
+    ];
     for (case, asked) in [
         ("plain", &["it/oa/itoa"][..]),
         ("two-versions", &two_versions),
@@ -504,6 +537,8 @@ fn relocks_accepts_the_golden_cases() {
             "changed-requirement",
             &["pr/oc/proc-macro2", "qu/ot/quote", "un/ic/unicode-ident"],
         ),
+        ("dropped-edge", &dropped_edge),
+        ("added-edge", &["in/do/indoc", "ru/st/rustversion"]),
     ] {
         let dir = fixtures("relock").join(case);
         let update = fs::read_to_string(dir.join("case.txt")).unwrap();
@@ -523,7 +558,7 @@ fn relocks_accepts_the_golden_cases() {
         let manifests = [(Path::new("Cargo.toml"), manifest.as_str())];
         assert_eq!(
             relocks(dep, &lock, b, &manifests, &fetch),
-            Ok(LockChange::default()),
+            Ok(golden_change(case)),
             "{case}"
         );
         // Each once, in no order.

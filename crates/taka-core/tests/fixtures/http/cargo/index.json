@@ -72,6 +72,66 @@
     "body_file": "serde_json.jsonl"
   },
   {
+    "method": "GET",
+    "url": "https://index.crates.io/by/te/bytes",
+    "status": 200,
+    "body_file": "bytes.jsonl"
+  },
+  {
+    "method": "GET",
+    "url": "https://index.crates.io/fu/tu/futures-core",
+    "status": 200,
+    "body_file": "futures-core.jsonl"
+  },
+  {
+    "method": "GET",
+    "url": "https://index.crates.io/fu/tu/futures-sink",
+    "status": 200,
+    "body_file": "futures-sink.jsonl"
+  },
+  {
+    "method": "GET",
+    "url": "https://index.crates.io/pi/n-/pin-project-lite",
+    "status": 200,
+    "body_file": "pin-project-lite.jsonl"
+  },
+  {
+    "method": "GET",
+    "url": "https://index.crates.io/to/ki/tokio",
+    "status": 200,
+    "body_file": "tokio.jsonl"
+  },
+  {
+    "method": "GET",
+    "url": "https://index.crates.io/to/ki/tokio-util",
+    "status": 200,
+    "body_file": "tokio-util.jsonl"
+  },
+  {
+    "method": "GET",
+    "url": "https://index.crates.io/tr/ac/tracing",
+    "status": 200,
+    "body_file": "tracing.jsonl"
+  },
+  {
+    "method": "GET",
+    "url": "https://index.crates.io/tr/ac/tracing-core",
+    "status": 200,
+    "body_file": "tracing-core.jsonl"
+  },
+  {
+    "method": "GET",
+    "url": "https://index.crates.io/in/do/indoc",
+    "status": 200,
+    "body_file": "indoc.jsonl"
+  },
+  {
+    "method": "GET",
+    "url": "https://index.crates.io/ru/st/rustversion",
+    "status": 200,
+    "body_file": "rustversion.jsonl"
+  },
+  {
     "method": "POST",
     "url": "https://api.osv.dev/v1/query",
     "body_contains": "\"time\"",

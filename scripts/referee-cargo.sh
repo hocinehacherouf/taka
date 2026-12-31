@@ -18,6 +18,11 @@ printf 'extends: []\nrules:\n  - { name: allow-all, action: allow }\n' >.taka.ya
 cp Cargo.lock "$work/before.lock"
 "$taka" apply "$work/plan.json" .
 cp Cargo.lock "$work/applied.lock"
+# tokio-util 0.7.11 no longer needs tracing: the update has to take it out.
+if grep -q '^name = "tracing"' Cargo.lock; then
+  echo "referee: Cargo.lock still has tracing" >&2
+  exit 1
+fi
 # A run that writes nothing proves nothing.
 if cmp -s "$work/before.lock" "$work/applied.lock"; then
   echo "referee: taka did not change Cargo.lock" >&2

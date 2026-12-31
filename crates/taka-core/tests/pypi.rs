@@ -3,6 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use taka_core::config;
+use taka_core::discovery::discover;
 use taka_core::ecosystem::{Ecosystem, Env, Net};
 use taka_core::engine::{self, Mode};
 use taka_core::fetch::FixtureFetch;
@@ -68,6 +69,13 @@ bare
 url-dep @ https://token:secret@example.com/url-dep.tar.gz
 git+https://token@example.com/o/repo.git@v1#egg=from_git
 -e git+https://token@example.com
+git+git@example.com:org/private.git
+above==5.0
+./vendor/x.whl
+    # via foo
+under==6.0 # via requests
+-e ./pkg
+    # via -r requirements.in
 "#;
     let want = [
         "7 typing-extensions 4.1.0",
@@ -81,6 +89,9 @@ git+https://token@example.com/o/repo.git@v1#egg=from_git
         "23 url-dep - foreign",
         "24 from-git - foreign",
         "25 example-com - foreign",
+        "26 private-git - foreign",
+        "27 above 5.0",
+        "30 under 6.0 transitive",
     ];
     assert_eq!(said("requirements.txt", content), want);
     let deps = Pypi
@@ -95,6 +106,11 @@ git+https://token@example.com/o/repo.git@v1#egg=from_git
         "--extra-index-url=https://example.com/simple",
         "--find-links ./wheels",
         "-ihttps://example.com/simple",
+        "--prefer-binary --extra-index-url https://example.com/simple",
+        "--no-index --find-links=./wheels",
+        "--pre --pypi-url=https://example.com/simple",
+        "--prefer-binary -i https://example.com/simple",
+        "--pre -f ./wheels",
     ] {
         let content = format!("a==1.0\n{option}\n");
         assert_eq!(said("requirements.txt", &content), ["1 a 1.0 foreign"]);
@@ -249,6 +265,145 @@ fn pip_compiled_requirements() {
     assert_eq!(report.dependencies.len(), 2);
     judged(&report);
     assert_eq!(skipped, ["taka does not write requirements.txt yet"]);
+}
+
+/// A repository of these files.
+fn repository(files: &[(&str, &str)]) -> tempfile::TempDir {
+    let root = tempfile::tempdir().unwrap();
+    for (path, content) in files {
+        let path = root.path().join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
+    }
+    root
+}
+
+/// One line per dependency of the repository, after its files spoke for each other.
+fn discovered(files: &[(&str, &str)]) -> Vec<String> {
+    let root = repository(files);
+    let config = config::load(root.path(), None).unwrap();
+    let found = discover(root.path(), &config, &[&Pypi]);
+    assert!(found.errors.is_empty(), "{:?}", found.errors);
+    let file = |d: &Dependency| d.location.as_ref().unwrap().path.display().to_string();
+    let lines = found.dependencies.iter();
+    lines.map(|d| format!("{}:{}", file(d), line(d))).collect()
+}
+
+/// An index or a source set in one file holds for the files installed with it.
+#[test]
+fn another_index_holds_across_files() {
+    let files = [
+        // Includes and is included.
+        (
+            "a/requirements.txt",
+            "--index-url https://example.com\n-r requirements/base.txt\nsecret-a==1\n",
+        ),
+        (
+            "a/requirements/base.txt",
+            "secret-b==1\n-c ../requirements-pins.txt\n",
+        ),
+        ("a/requirements-pins.txt", "secret-c==1\n"),
+        (
+            "b/requirements.txt",
+            "--requirement=requirements-base.txt\nsecret-d==1\n",
+        ),
+        ("b/requirements-base.txt", "-f ./wheels\nsecret-e==1\n"),
+        // A uv workspace without a lock file.
+        (
+            "w/pyproject.toml",
+            "[tool.uv.workspace]\nmembers = [\"m\"]\n[tool.uv.sources]\nsecret-f = { git = \"https://example.com/f\" }\n",
+        ),
+        (
+            "w/m/pyproject.toml",
+            "[project]\ndependencies = [\"secret-f\"]\n",
+        ),
+        (
+            "x/pyproject.toml",
+            "[tool.uv.workspace]\nmembers = [\"m\"]\n[tool.uv.pip]\nextra-index-url = [\"https://example.com\"]\n",
+        ),
+        (
+            "x/m/pyproject.toml",
+            "[project]\ndependencies = [\"secret-g==1\"]\n",
+        ),
+    ];
+    let root = repository(&files);
+    let config = config::load(root.path(), None).unwrap();
+    let fetch = FixtureFetch::new(&fixtures("http/pypi"));
+    let net = Net {
+        fetch: &fetch,
+        github_api_url: &config.github_api_url,
+        now: "2026-12-28T00:00:00Z".parse().unwrap(),
+        env: &Env::new(),
+    };
+    let report = engine::run(root.path(), &config, &[&Pypi], &net, Mode::Plan);
+    assert_eq!(report.dependencies.len(), 7);
+    for one in &report.dependencies {
+        assert_eq!(
+            one.finding.rule, "source-not-assessed",
+            "{}",
+            one.dependency.name
+        );
+    }
+    assert!(fetch.requests().is_empty());
+
+    // An index does not reach a file that is only installed beside it.
+    let files = [
+        ("requirements.txt", "-r requirements-common.txt\na==1\n"),
+        (
+            "requirements-private.txt",
+            "-r requirements-common.txt\n-i https://example.com\n",
+        ),
+        ("requirements-common.txt", "b==1\n"),
+    ];
+    let want = [
+        "requirements-common.txt:1 b 1 foreign",
+        "requirements.txt:2 a 1",
+    ];
+    assert_eq!(discovered(&files), want);
+}
+
+/// A declaration leaves the report only when the lock file speaks for it.
+#[test]
+fn a_lock_file_speaks_for_what_it_lists() {
+    let lock = r#"version = 1
+[[package]]
+name = "a"
+version = "1"
+source = { registry = "https://pypi.org/simple" }
+[[package]]
+name = "member"
+version = "0"
+source = { editable = "m" }
+dependencies = [{ name = "a" }]
+"#;
+    let files = [
+        ("uv.lock", lock),
+        ("pyproject.toml", "[project]\ndependencies = [\"added\"]\n"),
+        ("m/pyproject.toml", "[project]\ndependencies = [\"a>=1\"]\n"),
+    ];
+    let want = [
+        "m/pyproject.toml:2 a 1",
+        "pyproject.toml:2 added - unresolved",
+    ];
+    assert_eq!(discovered(&files), want);
+}
+
+/// The registry's yanked flag reaches the verdict.
+#[test]
+fn a_yanked_version_in_use_is_reviewed() {
+    let config = config::load(&fixtures("config/empty"), None).unwrap();
+    let fetch = FixtureFetch::new(&fixtures("http/pypi"));
+    let net = Net {
+        fetch: &fetch,
+        github_api_url: &config.github_api_url,
+        now: "2026-12-28T00:00:00Z".parse().unwrap(),
+        env: &Env::new(),
+    };
+    let dep = Pypi.parse_arg("requests==2.32.0").unwrap();
+    let report = engine::check(dep, &config, &Pypi, &net);
+    let one = &report.dependencies[0];
+    assert_eq!(one.facts[fact::WITHDRAWN], Fact::Bool(true));
+    assert_eq!(one.finding.rule, "withdrawn");
 }
 
 #[test]

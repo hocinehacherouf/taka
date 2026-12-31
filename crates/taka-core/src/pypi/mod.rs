@@ -56,6 +56,8 @@ impl Ecosystem for Pypi {
     }
 
     fn pair(&self, files: &mut [ExtractedFile]) {
+        requirements::inherit(files);
+        project::inherit(files);
         project::pair(files);
     }
 
@@ -172,12 +174,19 @@ fn requirement(text: &str) -> Option<Requirement<'_>> {
     (is_name(name) && known).then_some(Requirement { name, pinned, url })
 }
 
+fn is_vcs(word: &str) -> bool {
+    ["git+", "hg+", "svn+", "bzr+"]
+        .iter()
+        .any(|v| word.starts_with(v))
+}
+
 /// A requirement that names its package, without a lock file to say more. A URL can hold a
 /// password, so the text of such a requirement is not kept.
 fn declared(text: &str, location: Location) -> Dependency {
     let Some(found) = requirement(text) else {
         let name = text.split_whitespace().next().unwrap_or(text);
-        if text.contains("://") {
+        // The SCP form of a repository has no `://`.
+        if text.contains("://") || is_vcs(name) {
             let name = url_name(name);
             let mut dep = dependency(&name, &name, Some(location));
             dep.foreign = Some(FOREIGN.into());

@@ -45,25 +45,49 @@ struct Uv {
     find_links: Option<toml::Value>,
     /// A table, or a list of them with markers.
     sources: BTreeMap<String, toml::Value>,
+    /// The index options of `uv pip`, which can be set apart.
+    pip: Option<Box<Uv>>,
+    workspace: Option<toml::Value>,
+}
+
+impl Uv {
+    fn names_index(&self) -> bool {
+        let options = [
+            &self.index,
+            &self.index_url,
+            &self.extra_index_url,
+            &self.find_links,
+        ];
+        options.iter().any(|option| option.is_some())
+            || self.pip.as_ref().is_some_and(|pip| pip.names_index())
+    }
 }
 
 /// The declarations, as they are without a lock file.
 pub(super) fn manifest(path: &Path, content: &str) -> Result<Vec<Dependency>, String> {
+    declarations(path, content, None)
+}
+
+/// The same for a member of a workspace, whose root, in the directory beside it, has index
+/// options and sources that hold for the member too.
+fn declarations(
+    path: &Path,
+    content: &str,
+    root: Option<(&Path, &Uv)>,
+) -> Result<Vec<Dependency>, String> {
     let manifest: Manifest = toml_document(content)?;
     let uv = &manifest.tool.uv;
-    let other_index = [
-        &uv.index,
-        &uv.index_url,
-        &uv.extra_index_url,
-        &uv.find_links,
-    ]
-    .iter()
-    .any(|option| option.is_some());
+    let other_index = uv.names_index() || root.is_some_and(|(_, root)| root.names_index());
     let directory = path.parent().unwrap_or(Path::new(""));
-    let sources: BTreeMap<String, &toml::Value> = uv
-        .sources
-        .iter()
-        .map(|(name, source)| (normalise(name), source))
+    // By name, with the directory a `path` source starts from. The member's own come last,
+    // so that they win.
+    let sources: BTreeMap<String, (&Path, &toml::Value)> = root
+        .into_iter()
+        .chain([(directory, uv)])
+        .flat_map(|(from, uv)| {
+            let sources = uv.sources.iter();
+            sources.map(move |(name, source)| (normalise(name), (from, source)))
+        })
         .collect();
     let own_name = manifest.project.name.as_deref().map(normalise);
     let project = &manifest.project;
@@ -82,14 +106,14 @@ pub(super) fn manifest(path: &Path, content: &str) -> Result<Vec<Dependency>, St
         let mut dep = declared(text.trim(), location);
         let mut own = own_name.as_ref() == Some(&dep.name);
         let mut foreign = other_index;
-        if let Some(source) = sources.get(&dep.name) {
+        if let Some((from, source)) = sources.get(&dep.name) {
             for source in source
                 .as_array()
                 .map_or(std::slice::from_ref(*source), Vec::as_slice)
             {
                 let local = source.get("path").and_then(toml::Value::as_str);
                 if source.get("workspace").is_some()
-                    || local.is_some_and(|p| inside(directory, p).is_some())
+                    || local.is_some_and(|p| inside(from, p).is_some())
                 {
                     own = true;
                 } else {
@@ -182,7 +206,7 @@ impl Package {
 }
 
 /// `relative` from `directory`, when that stays inside the scanned root.
-fn inside(directory: &Path, relative: &str) -> Option<PathBuf> {
+pub(super) fn inside(directory: &Path, relative: &str) -> Option<PathBuf> {
     let mut at = directory.to_path_buf();
     for part in Path::new(relative).components() {
         match part {
@@ -248,6 +272,34 @@ pub(super) fn lock(path: &Path, content: &str) -> Result<Vec<Dependency>, String
         found.push(dep);
     }
     Ok(found)
+}
+
+/// A workspace member takes the index options and sources of the nearest workspace root
+/// above it, listed as a member or not: too many reviews rather than a name told to PyPI.
+pub(super) fn inherit(files: &mut [ExtractedFile]) {
+    let roots: Vec<(PathBuf, Uv)> = files
+        .iter()
+        .filter(|file| file_name(&file.path) == MANIFEST)
+        .filter_map(|file| {
+            let manifest: Manifest = toml_document(&file.content).ok()?;
+            let uv = manifest.tool.uv;
+            let directory = file.path.parent()?.to_path_buf();
+            uv.workspace.is_some().then_some((directory, uv))
+        })
+        .collect();
+    for file in files {
+        if file_name(&file.path) != MANIFEST || file.dependencies.is_err() {
+            continue;
+        }
+        let directory = file.path.parent().unwrap_or(Path::new(""));
+        let above = roots
+            .iter()
+            .filter(|(root, _)| root != directory && directory.starts_with(root))
+            .max_by_key(|(root, _)| root.components().count());
+        if let Some((root, uv)) = above {
+            file.dependencies = declarations(&file.path, &file.content, Some((root, uv)));
+        }
+    }
 }
 
 /// Each lock file speaks for the manifests of its project: the one beside it and those of

@@ -82,8 +82,6 @@ impl Ecosystem for Pypi {
     }
 
     fn pair(&self, files: &mut [ExtractedFile]) {
-        requirements::inherit(files);
-        project::pair(files);
         // The settings of a directory hold for all below it, but for what a lock file says.
         // Those of a `pyproject.toml` are for requirements files: its workspace is `pair`ed above.
         let settings = files.iter().filter_map(|file| {
@@ -99,6 +97,10 @@ impl Ecosystem for Pypi {
             holds.then_some((file.path.parent()?.to_path_buf(), manifest))
         });
         let settings: Vec<_> = settings.collect();
+        requirements::inherit(files, |path| {
+            settings.iter().any(|(above, _)| path.starts_with(above))
+        });
+        project::pair(files);
         for file in files.iter_mut().filter(|f| file_name(&f.path) != LOCK) {
             let listed = file_name(&file.path).ends_with(".txt");
             let mut held = settings.iter().filter(|(_, manifest)| listed || !manifest);

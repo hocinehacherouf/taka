@@ -1,9 +1,9 @@
 //! `requirements*.txt`, written by hand or compiled by `pip-compile` or `uv pip compile`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 
-use super::{FOREIGN, LOCK, MANIFEST, declared, file_name, is_name, is_vcs};
+use super::{all_foreign, declared, file_name, is_name, is_vcs};
 use crate::ecosystem::ExtractedFile;
 use crate::model::{Dependency, Location, PinSource};
 use crate::parse::inside;
@@ -47,27 +47,34 @@ pub(super) fn extract(path: &Path, content: &str) -> Vec<Dependency> {
         }
     }
     if other_index {
-        for dep in &mut found {
-            dep.foreign = Some(FOREIGN.into());
-        }
+        all_foreign(&mut found);
     }
     found
 }
 
 /// pip takes the index options of a file for everything it installs, the files it includes
-/// too: all of them are then read from that index.
+/// too: all of them are then read from that index. A file that was not read may name one.
 pub(super) fn inherit(files: &mut [ExtractedFile]) {
+    let paths = files.iter().map(|file| file.path.as_path());
+    let places: HashMap<&Path, usize> = paths.zip(0..).collect();
     let read: Vec<(bool, Vec<usize>)> = files
         .iter()
         .map(|file| {
-            if matches!(file_name(&file.path), LOCK | MANIFEST) {
+            if !file_name(&file.path).ends_with(".txt") {
                 return (false, Vec::new());
             }
-            let (other_index, included) = options(&file.content);
+            let (mut other_index, included) = options(&file.content);
+            other_index |= file.dependencies.is_err();
             let directory = file.path.parent().unwrap_or(Path::new(""));
-            let paths = included.iter().filter_map(|path| inside(directory, path));
-            let found = paths.filter_map(|path| files.iter().position(|f| f.path == path));
-            (other_index, found.collect())
+            let mut found = Vec::new();
+            for path in &included {
+                let path = inside(directory, path);
+                match path.and_then(|path| places.get(path.as_path())) {
+                    Some(&at) => found.push(at),
+                    None => other_index = true,
+                }
+            }
+            (other_index, found)
         })
         .collect();
     for start in 0..files.len() {
@@ -79,9 +86,7 @@ pub(super) fn inherit(files: &mut [ExtractedFile]) {
         }
         if installed.iter().any(|&at| read[at].0) {
             for &at in &installed {
-                for dep in files[at].dependencies.iter_mut().flatten() {
-                    dep.foreign = Some(FOREIGN.into());
-                }
+                all_foreign(files[at].dependencies.as_deref_mut().unwrap_or_default());
             }
         }
     }

@@ -18,11 +18,27 @@ const FOREIGN: &str = "not from pypi.org";
 const NO_LOCK: &str = "no lockfile: the version in use is not known";
 const LOCK: &str = "uv.lock";
 const MANIFEST: &str = "pyproject.toml";
+/// Read to know where packages come from, by `pair`.
+const SETTINGS: [&str; 3] = ["uv.toml", "pip.conf", "pip.ini"];
 
 pub struct Pypi;
 
 fn file_name(path: &Path) -> &str {
     path.file_name().and_then(|n| n.to_str()).unwrap_or("")
+}
+
+/// Whether the settings file `name` makes pip or uv look somewhere else than PyPI.
+fn names_index(name: &str, content: &str) -> Result<bool, String> {
+    if name == "uv.toml" {
+        return project::settings(content);
+    }
+    // pip takes `_` for `-`, and `:` for `=`, in any section.
+    let keys = content
+        .lines()
+        .filter_map(|line| line.split(['=', ':']).next());
+    let mut keys = keys.map(|key| key.trim().replace('_', "-").to_ascii_lowercase());
+    let options = ["index-url", "extra-index-url", "find-links"];
+    Ok(keys.any(|key| options.contains(&key.trim_start_matches("--"))))
 }
 
 /// Whether the file is directly under a `requirements` directory.
@@ -41,6 +57,7 @@ impl Ecosystem for Pypi {
         let listed = name.starts_with("requirements") || name.starts_with("constraints");
         name == LOCK
             || name == MANIFEST
+            || SETTINGS.contains(&name)
             || (name.ends_with(".txt") && (listed || in_requirements(path)))
     }
 
@@ -55,6 +72,7 @@ impl Ecosystem for Pypi {
         match file_name(path) {
             LOCK => project::lock(path, content),
             MANIFEST => project::manifest(path, content),
+            name if SETTINGS.contains(&name) => names_index(name, content).map(|_| Vec::new()),
             // Read for its options alone, by `pair`: what it pins is not installed by it.
             name if name.starts_with("constraints") && !in_requirements(path) => Ok(Vec::new()),
             _ => Ok(requirements::extract(path, content)),
@@ -63,8 +81,22 @@ impl Ecosystem for Pypi {
 
     fn pair(&self, files: &mut [ExtractedFile]) {
         requirements::inherit(files);
-        project::inherit(files);
         project::pair(files);
+        // The settings of a directory hold for all below it, but for what a lock file says.
+        let settings = files.iter().filter(|file| {
+            let name = file_name(&file.path);
+            // One that cannot be read may name an index.
+            SETTINGS.contains(&name)
+                && (file.dependencies.is_err() || names_index(name, &file.content) != Ok(false))
+        });
+        let settings: Vec<_> = settings
+            .filter_map(|f| Some(f.path.parent()?.to_path_buf()))
+            .collect();
+        for file in files.iter_mut().filter(|f| file_name(&f.path) != LOCK) {
+            if settings.iter().any(|above| file.path.starts_with(above)) {
+                all_foreign(file.dependencies.as_deref_mut().unwrap_or_default());
+            }
+        }
     }
 
     fn parse_arg(&self, arg: &str) -> Option<Dependency> {
@@ -143,6 +175,12 @@ fn dependency(name: &str, raw: &str, location: Option<Location>) -> Dependency {
         transitive: false,
         unresolved_reason: None,
         foreign: None,
+    }
+}
+
+fn all_foreign(dependencies: &mut [Dependency]) {
+    for dep in dependencies {
+        dep.foreign = Some(FOREIGN.into());
     }
 }
 

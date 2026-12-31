@@ -1,15 +1,19 @@
 //! `pyproject.toml` and `uv.lock`.
 
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 use toml::Spanned;
 
-use super::{FOREIGN, LOCK, MANIFEST, declared, dependency, file_name, normalise, unresolve};
-use crate::ecosystem::{ExtractedFile, lock_not_read};
+use super::{
+    FOREIGN, LOCK, MANIFEST, NO_LOCK, all_foreign, declared, dependency, file_name, normalise,
+};
+use crate::ecosystem::{ExtractedFile, by_name, lock_not_read};
 use crate::model::{Dependency, Location, PinSource};
 use crate::parse::{Lines, inside, toml_document};
+use crate::version::VersionOrder;
 
 const REGISTRY: &str = "https://pypi.org/simple";
 
@@ -63,18 +67,28 @@ impl Uv {
     }
 }
 
-/// The declarations, as they are without a lock file.
-pub(super) fn manifest(path: &Path, content: &str) -> Result<Vec<Dependency>, String> {
-    declarations(path, content, None)
+/// Whether a `uv.toml`, which holds what `[tool.uv]` does, names another index.
+pub(super) fn settings(content: &str) -> Result<bool, String> {
+    Ok(toml_document::<Uv>(content)?.names_index())
 }
 
-/// The same for a member of a workspace, whose root, in the directory beside it, has index
-/// options and sources that hold for the member too.
+/// The declarations, as they are without a lock file.
+pub(super) fn manifest(path: &Path, content: &str) -> Result<Vec<Dependency>, String> {
+    let (mut found, other_index) = declarations(path, content, None)?;
+    if other_index {
+        all_foreign(&mut found);
+    }
+    Ok(found)
+}
+
+/// The declarations, foreign by their own source, and whether another index is named for what
+/// no lock file says more of. The `root` of a workspace, in the directory beside it, has index
+/// options and sources that hold for its members too.
 fn declarations(
     path: &Path,
     content: &str,
     root: Option<(&Path, &Uv)>,
-) -> Result<Vec<Dependency>, String> {
+) -> Result<(Vec<Dependency>, bool), String> {
     let manifest: Manifest = toml_document(content)?;
     let uv = &manifest.tool.uv;
     let other_index = uv.names_index() || root.is_some_and(|(_, root)| root.names_index());
@@ -106,7 +120,7 @@ fn declarations(
         };
         let mut dep = declared(text.trim(), location);
         let mut own = own_name.as_ref() == Some(&dep.name);
-        let mut foreign = other_index;
+        let mut foreign = false;
         if let Some((from, source)) = sources.get(&dep.name) {
             for source in source
                 .as_array()
@@ -129,7 +143,7 @@ fn declarations(
             found.push(dep);
         }
     }
-    Ok(found)
+    Ok((found, other_index))
 }
 
 #[derive(Deserialize)]
@@ -262,37 +276,34 @@ pub(super) fn lock(path: &Path, content: &str) -> Result<Vec<Dependency>, String
     Ok(found)
 }
 
-/// A workspace member takes the index options and sources of the nearest workspace root
-/// above it, listed as a member or not: too many reviews rather than a name told to PyPI.
-pub(super) fn inherit(files: &mut [ExtractedFile]) {
-    let roots: Vec<(PathBuf, Uv)> = files
-        .iter()
-        .filter(|file| file_name(&file.path) == MANIFEST)
+/// The `[tool.uv]` of each workspace root, by directory. A manifest that cannot be read may be
+/// one, and name an index.
+fn roots(files: &[ExtractedFile]) -> BTreeMap<PathBuf, Uv> {
+    let manifests = files.iter().filter(|f| file_name(&f.path) == MANIFEST);
+    manifests
         .filter_map(|file| {
-            let manifest: Manifest = toml_document(&file.content).ok()?;
-            let uv = manifest.tool.uv;
+            let read = file.dependencies.as_ref().ok();
+            let read = read.and_then(|_| toml_document::<Manifest>(&file.content).ok());
+            let uv = match read {
+                Some(manifest) => manifest.tool.uv,
+                None => Uv {
+                    index: Some(true.into()),
+                    workspace: Some(true.into()),
+                    ..Uv::default()
+                },
+            };
             let directory = file.path.parent()?.to_path_buf();
             uv.workspace.is_some().then_some((directory, uv))
         })
-        .collect();
-    for file in files {
-        if file_name(&file.path) != MANIFEST || file.dependencies.is_err() {
-            continue;
-        }
-        let directory = file.path.parent().unwrap_or(Path::new(""));
-        let above = roots
-            .iter()
-            .filter(|(root, _)| root != directory && directory.starts_with(root))
-            .max_by_key(|(root, _)| root.components().count());
-        if let Some((root, uv)) = above {
-            file.dependencies = declarations(&file.path, &file.content, Some((root, uv)));
-        }
-    }
+        .collect()
 }
 
 /// Each lock file speaks for the manifests of its project: the one beside it and those of
-/// its workspace members. A direct dependency moves to its manifest line.
+/// its workspace members. A direct dependency moves to its manifest line. A workspace member
+/// takes the index options and sources of the nearest workspace root above it, listed as a
+/// member or not: too many reviews rather than a name told to PyPI.
 pub(super) fn pair(files: &mut [ExtractedFile]) {
+    let roots = roots(files);
     // For each lock file that was read: its index, the directories it speaks for and the
     // names of the project's own packages.
     let mut locks = Vec::new();
@@ -318,54 +329,76 @@ pub(super) fn pair(files: &mut [ExtractedFile]) {
                 own.insert(normalise(package.name.get_ref()));
             }
         }
-        locks.push((index, covered, own));
+        // Before any entry moves: which are direct is what the lock file says.
+        let locked = file.dependencies.as_deref().unwrap_or_default();
+        let places = by_name(locked, |name| name.into());
+        locks.push((index, covered, own, places));
     }
     for index in 0..files.len() {
-        let path = &files[index].path;
-        if file_name(path) != MANIFEST {
+        let file = &files[index];
+        // What could not be read stays an error.
+        if file_name(&file.path) != MANIFEST || file.dependencies.is_err() {
             continue;
         }
-        let directory = path.parent().unwrap_or(Path::new(""));
+        let directory = file.path.parent().unwrap_or(Path::new(""));
+        let mut above = directory.ancestors().skip(1);
+        let root = above.find_map(|above| Some((above, roots.get(above)?)));
+        let Ok((mut left, other_index)) = declarations(&file.path, &file.content, root) else {
+            continue;
+        };
         // Its own lock file first, then that of its workspace.
         let beside = locks
             .iter()
             .find(|(lock, ..)| files[*lock].path.parent() == Some(directory));
-        let covering = || locks.iter().find(|(_, c, _)| c.contains(directory));
-        let Some((lock, _, own)) = beside.or_else(covering) else {
-            if refused.iter().any(|r| directory.starts_with(r))
-                && let Ok(declared) = &mut files[index].dependencies
-            {
-                lock_not_read(declared);
+        let covering = || locks.iter().find(|(_, c, ..)| c.contains(directory));
+        if let Some((lock, _, own, places)) = beside.or_else(covering) {
+            let lock_path = files[*lock].path.clone();
+            if let Ok(locked) = &mut files[*lock].dependencies {
+                left.retain_mut(|dep| {
+                    if dep.foreign.is_none() && own.contains(&dep.name) {
+                        return false;
+                    }
+                    let found: Vec<usize> = match places.get(&dep.name) {
+                        Some([direct, _]) if !direct.is_empty() => direct.clone(),
+                        // Locked for another package only: an exact version must be that one.
+                        Some([_, transitive]) => {
+                            let wanted = dep.reference.version.as_deref();
+                            let fits = |at: &usize| {
+                                let version = locked[*at].reference.version.as_deref();
+                                let same = |a, b| VersionOrder::Pep440.compare(a, b);
+                                wanted.is_none_or(|wanted| {
+                                    version.and_then(|v| same(wanted, v)) == Some(Ordering::Equal)
+                                })
+                            };
+                            transitive.iter().copied().filter(fits).collect()
+                        }
+                        None => Vec::new(),
+                    };
+                    // A public package of the same name does not speak for a foreign one.
+                    let foreign = |at: &usize| locked[*at].foreign.is_some();
+                    if found.is_empty() || (dep.foreign.is_some() && !found.iter().any(foreign)) {
+                        if dep.unresolved_reason.as_deref() == Some(NO_LOCK) {
+                            dep.unresolved_reason = Some("not in uv.lock".into());
+                        }
+                        return true;
+                    }
+                    for at in found {
+                        let entry = &mut locked[at];
+                        entry.transitive = false;
+                        if entry.location.as_ref().is_some_and(|l| l.path == lock_path) {
+                            entry.location = dep.location.clone();
+                            entry.raw = dep.raw.clone();
+                        }
+                    }
+                    false
+                });
             }
-            continue;
-        };
-        // What could not be read stays an error.
-        let Ok(declared) = &mut files[index].dependencies else {
-            continue;
-        };
-        let declared = std::mem::take(declared);
-        let lock_path = files[*lock].path.clone();
-        let Ok(locked) = &mut files[*lock].dependencies else {
-            continue;
-        };
-        let mut unlisted = Vec::new();
-        for mut dep in declared {
-            let mut listed = own.contains(&dep.name);
-            for found in locked.iter_mut().filter(|l| l.name == dep.name) {
-                listed = true;
-                let here = found.location.as_ref().is_some_and(|l| l.path == lock_path);
-                if here && !found.transitive {
-                    found.location = dep.location.clone();
-                    found.raw = dep.raw.clone();
-                }
-            }
-            if !listed {
-                if dep.foreign.is_none() {
-                    unresolve(&mut dep, "not in uv.lock");
-                }
-                unlisted.push(dep);
-            }
+        } else if refused.iter().any(|r| directory.starts_with(r)) {
+            lock_not_read(&mut left);
         }
-        files[index].dependencies = Ok(unlisted);
+        if other_index {
+            all_foreign(&mut left);
+        }
+        files[index].dependencies = Ok(left);
     }
 }

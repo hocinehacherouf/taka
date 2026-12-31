@@ -129,6 +129,8 @@ fn files_read() {
         ("notes.txt", false),
         ("pyproject.toml", true),
         ("app/uv.lock", true),
+        ("app/uv.toml", true),
+        ("pip.conf", true),
     ] {
         assert_eq!(Pypi.matches(Path::new(path)), read, "{path}");
     }

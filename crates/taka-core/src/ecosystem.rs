@@ -133,11 +133,17 @@ pub(crate) fn lock_not_read(dependencies: &mut [Dependency]) {
 pub(crate) type ByName = HashMap<String, [Vec<usize>; 2]>;
 
 /// `key` gives the spellings of one name the same key.
+///
+/// shortcut: only the first 100 entries of a name are matched with a declaration, so that a
+/// crafted file cannot have each declaration read them all. The others stay in the report, at
+/// their lock file line. Raise it if a real project locks more.
 pub(crate) fn by_name(locked: &[Dependency], key: impl Fn(&str) -> String) -> ByName {
     let mut places = ByName::new();
     for (at, dep) in locked.iter().enumerate() {
-        let of_name = places.entry(key(&dep.name)).or_default();
-        of_name[usize::from(dep.transitive)].push(at);
+        let of_name = &mut places.entry(key(&dep.name)).or_default()[usize::from(dep.transitive)];
+        if of_name.len() < 100 {
+            of_name.push(at);
+        }
     }
     places
 }

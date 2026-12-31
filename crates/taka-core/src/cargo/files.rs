@@ -323,6 +323,8 @@ pub(super) fn pair(files: &mut [ExtractedFile]) {
     let mut locks = BTreeMap::new();
     let mut replaced = Vec::new();
     let mut elsewhere = Elsewhere::default();
+    // Those of `elsewhere.outside` a configuration says: Cargo also reads it from above.
+    let mut configured = Vec::new();
     for (index, file) in files.iter().enumerate() {
         if file.path.ends_with(LOCK) && file.dependencies.is_ok() {
             locks.insert(dir_of(&file.path), (index, members(&file.content)));
@@ -331,7 +333,9 @@ pub(super) fn pair(files: &mut [ExtractedFile]) {
         } else if is_config(&file.path) {
             // Its paths start beside `.cargo`.
             let dir = dir_of(&dir_of(&file.path));
+            let before = elsewhere.outside.len();
             elsewhere.read(&dir, &file.content);
+            configured.extend_from_slice(&elsewhere.outside[before..]);
             // One that cannot be read may replace it too.
             if replaces_crates_io(&file.content).unwrap_or(true) || file.dependencies.is_err() {
                 replaced.push(dir);
@@ -340,6 +344,7 @@ pub(super) fn pair(files: &mut [ExtractedFile]) {
     }
     for (dir, (index, _)) in &locks {
         let under = elsewhere.outside.iter().filter(|(d, _)| d.starts_with(dir));
+        let under = under.chain(configured.iter().filter(|(d, _)| dir.starts_with(d)));
         let outside: BTreeSet<String> = under.map(|(_, name)| name.clone()).collect();
         if !outside.is_empty() {
             let file = &mut files[*index];

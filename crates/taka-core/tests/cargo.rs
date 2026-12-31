@@ -180,6 +180,21 @@ fn manifests_and_lock_files_are_paired() {
     );
     write("corp/Cargo.toml", &member("corp", "secret = \"=1.0.0\"\n"));
 
+    // A configuration above a lock file patches what that file locks.
+    write(
+        "up/.cargo/config.toml",
+        "[patch.crates-io]\nacme-up = { path = \"../../acme-up\" }\n",
+    );
+    write("up/app/Cargo.toml", &member("app", "foo = \"1\"\n"));
+    write(
+        "up/app/Cargo.lock",
+        &format!(
+            "version = 4\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\"foo\"]\n\
+             [[package]]\nname = \"foo\"\nversion = \"1.0.0\"\nsource = \"{IO}\"\ndependencies = [\"acme-up\"]\n\
+             [[package]]\nname = \"acme-up\"\nversion = \"0.1.0\"\n"
+        ),
+    );
+
     let config = config::load(repo.path(), None).unwrap();
     let found = discover(repo.path(), &config, &[&Cargo]);
     assert!(found.errors.is_empty(), "{:?}", found.errors);
@@ -203,6 +218,8 @@ fn manifests_and_lock_files_are_paired() {
         "lone/Cargo.toml:5: acme-old 1.0.0 foreign",
         "tools/Cargo.toml:4: exact 1.0.0",
         "tools/Cargo.toml:5: range ?",
+        "up/app/Cargo.lock:12: acme-up 0.1.0 foreign transitive",
+        "up/app/Cargo.toml:4: foo 1.0.0",
     ];
     assert_eq!(all, want);
 

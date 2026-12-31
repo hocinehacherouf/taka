@@ -30,7 +30,8 @@ expression: "mixed(Mode::Plan)"
       "github-actions": 4.55
     },
     "libyears_total": 5.53,
-    "undated": 1
+    "undated": 1,
+    "advisories_only": 0
   },
   "dependencies": [
     {
@@ -85,6 +86,9 @@ expression: "mixed(Mode::Plan)"
         "vulnerabilities": {
           "state": "value",
           "value": 0
+        },
+        "withdrawn": {
+          "state": "not_applicable"
         }
       },
       "finding": {
@@ -134,6 +138,9 @@ expression: "mixed(Mode::Plan)"
           "vulnerabilities": {
             "state": "value",
             "value": 0
+          },
+          "withdrawn": {
+            "state": "not_applicable"
           }
         },
         "verdict": {
@@ -197,6 +204,9 @@ expression: "mixed(Mode::Plan)"
         "vulnerabilities": {
           "state": "value",
           "value": 1
+        },
+        "withdrawn": {
+          "state": "not_applicable"
         }
       },
       "finding": {
@@ -258,6 +268,9 @@ expression: "mixed(Mode::Plan)"
           "vulnerabilities": {
             "state": "value",
             "value": 0
+          },
+          "withdrawn": {
+            "state": "not_applicable"
           }
         },
         "verdict": {
@@ -324,6 +337,9 @@ expression: "mixed(Mode::Plan)"
         "vulnerabilities": {
           "state": "value",
           "value": 0
+        },
+        "withdrawn": {
+          "state": "not_applicable"
         }
       },
       "finding": {
@@ -372,6 +388,9 @@ expression: "mixed(Mode::Plan)"
           "vulnerabilities": {
             "state": "value",
             "value": 0
+          },
+          "withdrawn": {
+            "state": "not_applicable"
           }
         },
         "verdict": {
@@ -420,6 +439,9 @@ expression: "mixed(Mode::Plan)"
           "vulnerabilities": {
             "state": "value",
             "value": 0
+          },
+          "withdrawn": {
+            "state": "not_applicable"
           }
         },
         "verdict": {
@@ -479,6 +501,9 @@ expression: "mixed(Mode::Plan)"
         },
         "vulnerabilities": {
           "state": "not_assessed"
+        },
+        "withdrawn": {
+          "state": "not_applicable"
         }
       },
       "finding": {
@@ -521,6 +546,9 @@ expression: "mixed(Mode::Plan)"
           },
           "vulnerabilities": {
             "state": "not_assessed"
+          },
+          "withdrawn": {
+            "state": "not_applicable"
           }
         },
         "verdict": {
@@ -563,6 +591,9 @@ expression: "mixed(Mode::Plan)"
           },
           "vulnerabilities": {
             "state": "not_assessed"
+          },
+          "withdrawn": {
+            "state": "not_applicable"
           }
         },
         "verdict": {

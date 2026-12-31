@@ -25,6 +25,15 @@ Images in workflows and action metadata are read only when `github-actions` is e
 Local `./` references and a `runs.image` that names a file are skipped. An image or
 reference written with a variable or `${{ … }}` is reported as unresolved.
 
+The files of Cargo, npm, pnpm, pip and uv projects, and what is not read, are listed in the
+[README](../README.md#supported-managers). Their ids are `cargo`, `npm` (npm and pnpm) and
+`pypi` (pip and uv). A package from anywhere but the public registry of its ecosystem is
+`review` (`source-not-assessed`); no rule changes that.
+
+The lock files of these package managers are read up to 32 MiB, every other file up to 1 MiB:
+a larger one is an error in the report. Symbolic links are not followed: a linked file is an
+error, a linked directory is not entered. A `package.json` under `node_modules` is skipped.
+
 ## Keys
 
 ```yaml
@@ -32,12 +41,13 @@ reference written with a variable or `${{ … }}` is reported as unresolved.
 # A file without this key extends `balanced`; `[]` extends nothing.
 extends: [balanced, ./policies/ours.yaml]
 
-# Both ecosystems are enabled by default.
+# All ecosystems are enabled by default: docker, github-actions, cargo, npm, pypi.
 ecosystems:
   docker: { enabled: true }
   github-actions: { enabled: false }
 
 # Whether `plan` proposes to pin what is not pinned (digest or commit).
+# No effect for cargo, npm and pypi: their lock files pin.
 pin:
   docker: false
   github-actions: true
@@ -55,7 +65,7 @@ rules:
   - name: trust-our-actions      # unique within its file
     on: candidate                # or `current`; defaults to `candidate`
     match:                       # all optional
-      ecosystem: github-actions  # or `docker`
+      ecosystem: github-actions  # or docker, cargo, npm, pypi
       name: "my-org/*"           # glob on the dependency name
       update_type: minor         # major, minor, patch, digest or pin
     when: { age: ">= 1d", vulnerabilities: none }
@@ -99,8 +109,10 @@ cannot resolve, such as `${BASE}`, is `review` (`unresolved-reference`).
 | `review` | A person must decide. |
 | `block` | Do not use. |
 
-A candidate is a newer tag of the same format: as many number parts and the same
-suffix. At most 20 are judged per dependency, newest first. With the presets, a candidate
+For an image or an action, a candidate is a newer tag of the same format: as many number
+parts and the same suffix. For a package, it is a newer version that is not withdrawn (a
+pre-release only when one is in use). Transitive packages get no candidate: only their
+`vulnerabilities`, `malicious`, `exploited` and `pinned` facts are assessed. At most 20 are judged per dependency, newest first. With the presets, a candidate
 that is itself known to be exploited is `block`; one that keeps a known vulnerability of the
 version in use, not exploited, can be allowed, and the report shows how many it has.
 
@@ -137,6 +149,8 @@ The reasons include:
 - the new line would not read back as this dependency and version (the text on the line
   is not the reference);
 - two dependencies share the line: neither is edited;
+- any update of a Cargo, npm, pnpm, pip or uv dependency: taka does not write these files
+  yet;
 - an action to pin whose version does not start with `v`: taka only reads `# v…`
   comments, so the next scan would lose the version.
 
@@ -170,10 +184,13 @@ says which files were written: the directory is then partly updated.
 ```sh
 taka check docker nginx:1.27
 taka check github-actions actions/checkout@v4.2.2
+taka check cargo serde@1.0.200
+taka check npm @scope/name@1.2.3
+taka check pypi requests==2.32.0
 ```
 
 `check` judges one named version before you download it, with the configuration of the
-current directory. It judges it twice: by the `on: current` rules, and, as `adoption`, by
+current directory and what its manifests and package-manager settings (`package.json`, `Cargo.toml`, `pyproject.toml`, `requirements.txt` and the files it includes among them) say of where the package comes from. It judges it twice: by the `on: current` rules, and, as `adoption`, by
 the `on: candidate` rules on its `age`, `vulnerabilities`, `malicious` and `exploited`; the facts about an
 update do not apply. `pinned` does not apply either, as there is no file to pin in. The
 stricter verdict decides. An image given with both a tag and a digest has the age of the tag
@@ -198,10 +215,11 @@ records for Docker images, whose contents are `not_assessed`, and few for Action
 | `vulnerabilities` | both | advisories affecting it | `none`, `any` |
 | `malicious` | both | known as malicious | `true`, `false` |
 | `exploited` | both | a vulnerability of it is exploited | `true`, `false` |
-| `pinned` | current | pinned to a digest or commit | `true`, `false` |
+| `pinned` | current | pinned to a digest or commit; for a package, its checksum is in the lock file or in a `--hash` option | `true`, `false` |
 | `moved_tag` | current | the tag no longer points to the pinned commit | `true`, `false` |
 | `eol` | current | the release line reached its end of life | `true`, `false` |
 | `archived` | current | the repository is archived | `true`, `false` |
+| `withdrawn` | both | the registry withdrew the version: yanked (crates.io, PyPI) or deprecated (npm). Not applicable to images and actions | `true`, `false` |
 
 ### The four states
 
@@ -231,6 +249,7 @@ rules:
   - { name: exploited-candidate, when: { exploited: "true" }, action: block }
   - { name: vulnerabilities-unknown, when: { vulnerabilities: unknown }, action: review }
   - { name: exploited-candidate-unknown, when: { exploited: unknown }, action: review }
+  - { name: withdrawn-candidate, when: { withdrawn: "true" }, action: review }
   - { name: exploited-fix, when: { fixes.exploited: "true", vulnerabilities: none, malicious: "false" }, action: allow }
   - { name: exploited-fix-unclean, when: { fixes.exploited: "true" }, action: review }
   - { name: introduces-vulnerability, when: { introduces_vulnerability: "true" }, action: review }
@@ -245,9 +264,11 @@ rules:
   - { name: unknown-vulnerabilities, on: current, when: { vulnerabilities: unknown }, action: review }
   - { name: unknown-exploitation, on: current, when: { exploited: unknown }, action: review }
   - { name: unknown-moved-tag, on: current, when: { moved_tag: unknown }, action: review }
+  - { name: unknown-withdrawn, on: current, when: { withdrawn: unknown }, action: review }
   - { name: vulnerable-current, on: current, when: { vulnerabilities: any }, action: review }
   - { name: end-of-life, on: current, when: { eol: "true" }, action: review }
   - { name: archived, on: current, when: { archived: "true" }, action: review }
+  - { name: withdrawn, on: current, when: { withdrawn: "true" }, action: review }
   - { name: unpinned-action, on: current, match: { ecosystem: github-actions }, when: { pinned: "false" }, action: review }
   - { name: default-current, on: current, action: allow }
 ```
@@ -262,6 +283,7 @@ rules:
   - { name: exploited-candidate, when: { exploited: "true" }, action: block }
   - { name: vulnerabilities-unknown, when: { vulnerabilities: unknown }, action: review }
   - { name: exploited-candidate-unknown, when: { exploited: unknown }, action: review }
+  - { name: withdrawn-candidate, when: { withdrawn: "true" }, action: review }
   - { name: exploited-fix, when: { fixes.exploited: "true", vulnerabilities: none, malicious: "false" }, action: review }
   - { name: exploited-fix-unclean, when: { fixes.exploited: "true" }, action: review }
   - { name: introduces-vulnerability, when: { introduces_vulnerability: "true" }, action: review }
@@ -277,9 +299,11 @@ rules:
   - { name: unknown-vulnerabilities, on: current, when: { vulnerabilities: unknown }, action: review }
   - { name: unknown-exploitation, on: current, when: { exploited: unknown }, action: review }
   - { name: unknown-moved-tag, on: current, when: { moved_tag: unknown }, action: review }
+  - { name: unknown-withdrawn, on: current, when: { withdrawn: unknown }, action: review }
   - { name: vulnerable-current, on: current, when: { vulnerabilities: any }, action: review }
   - { name: end-of-life, on: current, when: { eol: "true" }, action: review }
   - { name: archived, on: current, when: { archived: "true" }, action: review }
+  - { name: withdrawn, on: current, when: { withdrawn: "true" }, action: review }
   - { name: unpinned, on: current, when: { pinned: "false" }, action: review }
   - { name: default-current, on: current, action: allow }
 ```

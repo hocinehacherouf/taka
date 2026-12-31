@@ -55,6 +55,8 @@ pub fn action_dependency(
         location,
         raw: uses.to_string(),
         transitive: false,
+        unresolved_reason: None,
+        foreign: None,
     })
 }
 

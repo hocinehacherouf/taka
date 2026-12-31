@@ -5,6 +5,7 @@ rules:
   - { name: exploited-candidate, when: { exploited: "true" }, action: block }
   - { name: vulnerabilities-unknown, when: { vulnerabilities: unknown }, action: review }
   - { name: exploited-candidate-unknown, when: { exploited: unknown }, action: review }
+  - { name: withdrawn-candidate, when: { withdrawn: "true" }, action: review }
   - { name: exploited-fix, when: { fixes.exploited: "true", vulnerabilities: none, malicious: "false" }, action: allow }
   - { name: exploited-fix-unclean, when: { fixes.exploited: "true" }, action: review }
   - { name: introduces-vulnerability, when: { introduces_vulnerability: "true" }, action: review }
@@ -19,8 +20,10 @@ rules:
   - { name: unknown-vulnerabilities, on: current, when: { vulnerabilities: unknown }, action: review }
   - { name: unknown-exploitation, on: current, when: { exploited: unknown }, action: review }
   - { name: unknown-moved-tag, on: current, when: { moved_tag: unknown }, action: review }
+  - { name: unknown-withdrawn, on: current, when: { withdrawn: unknown }, action: review }
   - { name: vulnerable-current, on: current, when: { vulnerabilities: any }, action: review }
   - { name: end-of-life, on: current, when: { eol: "true" }, action: review }
   - { name: archived, on: current, when: { archived: "true" }, action: review }
+  - { name: withdrawn, on: current, when: { withdrawn: "true" }, action: review }
   - { name: unpinned-action, on: current, match: { ecosystem: github-actions }, when: { pinned: "false" }, action: review }
   - { name: default-current, on: current, action: allow }

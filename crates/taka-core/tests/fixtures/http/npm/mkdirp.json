@@ -1,0 +1,37 @@
+{
+  "name": "mkdirp",
+  "dist-tags": {
+    "latest": "0.5.6"
+  },
+  "versions": {
+    "0.5.1": {
+      "name": "mkdirp",
+      "version": "0.5.1",
+      "dist": {
+        "integrity": "sha512-SknJC52obPfGQPnjIkXbmA6+5H15E+fR+E4iR2oQ3zzCLbd7/ONua69R/Gw7AgkTLsRG+r5fzksYwWe1AgTyWA=="
+      },
+      "deprecated": "Legacy versions of mkdirp are no longer supported. Please update to mkdirp 1.x. (Note that the API surface has changed to use Promises in 1.x.)"
+    },
+    "0.5.5": {
+      "name": "mkdirp",
+      "version": "0.5.5",
+      "dist": {
+        "integrity": "sha512-NKmAlESf6jMGym1++R0Ra7wvhV+wFW63FaSOFPwRahvea0gMUcGUhVeAg/0BC0wiv9ih5NYPB1Wn1UEI1/L+xQ=="
+      }
+    },
+    "0.5.6": {
+      "name": "mkdirp",
+      "version": "0.5.6",
+      "dist": {
+        "integrity": "sha512-FP+p8RB8OWpF3YZBCrP5gtADmtXApB5AMLn+vdyA+PyxCjrCs00mjyUozssO33cwDeT3wNGdLxJ5M//YqtHAJw=="
+      }
+    }
+  },
+  "time": {
+    "created": "2011-01-06T02:54:36.080Z",
+    "modified": "2026-11-16T13:52:33.339Z",
+    "0.5.1": "2015-05-14T02:27:01.553Z",
+    "0.5.5": "2020-04-03T17:12:26.436Z",
+    "0.5.6": "2022-03-22T23:48:15.108Z"
+  }
+}

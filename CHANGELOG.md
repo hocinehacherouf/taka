@@ -5,6 +5,13 @@ Each breaking change is listed here.
 
 ## Unreleased
 
+- `scan`, `plan` and `check` read Cargo, npm, pnpm, pip and uv projects. The ecosystems
+  `cargo`, `npm` and `pypi` are enabled by default. Locked transitive packages are checked
+  against advisories only. `apply` does not write their files yet.
+- New fact `withdrawn` (yanked or deprecated). The presets send it to `review`.
+- The JSON report summary has `advisories_only`, and a report can show the rule
+  `source-not-assessed`.
+
 ## 0.1.0 - 2026-12-29
 
 Scan and plan without changing any file, then apply a plan.

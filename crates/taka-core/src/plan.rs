@@ -14,9 +14,9 @@ use sha2::{Digest, Sha256};
 use crate::actions::LOCK_PATH;
 use crate::config::Config;
 use crate::discovery::ignore_set;
-use crate::ecosystem::Ecosystem;
+use crate::ecosystem::{Ecosystem, max_bytes};
 use crate::model::{Dependency, EcosystemId, PinSource, Signal};
-use crate::parse::{made_of, read_text, read_text_up_to};
+use crate::parse::{made_of, read_text_up_to};
 use crate::policy::Action;
 use crate::report::{DependencyReport, Proposal, Report, ReportError, SCHEMA_VERSION};
 
@@ -82,8 +82,10 @@ pub struct Applied {
 /// The text of a file and its SHA-256, or why it could not be read.
 type Source = Result<(String, String), String>;
 
-fn read_source(path: &Path) -> Source {
-    let text = read_text(path).map_err(|error| format!("cannot read the file: {error}"))?;
+/// `path` is relative to `root`.
+fn read_source(root: &Path, path: &Path, ecosystems: &[&dyn Ecosystem]) -> Source {
+    let text = read_text_up_to(&root.join(path), max_bytes(ecosystems, path))
+        .map_err(|error| format!("cannot read the file: {error}"))?;
     let hash = Sha256::digest(text.as_bytes());
     let sha256 = hash.iter().map(|byte| format!("{byte:02x}")).collect();
     Ok((text, sha256))
@@ -241,7 +243,7 @@ pub fn build(
         };
         let source = match sources.entry(path.clone()) {
             Entry::Occupied(entry) => entry.into_mut(),
-            Entry::Vacant(entry) => entry.insert(read_source(&root.join(&location.path))),
+            Entry::Vacant(entry) => entry.insert(read_source(root, &location.path, ecosystems)),
         };
         let (text, sha256) = match source {
             Ok(source) => source,
@@ -258,6 +260,8 @@ pub fn build(
         let pin = match &proposal.pin {
             _ if !must_pin(dep, config) => None,
             Signal::Value(pin) => Some(pin.clone()),
+            // An ecosystem without digests: its `rewrite` decides.
+            Signal::NotApplicable => None,
             _ => {
                 skip(format!(
                     "the reference must be pinned and the digest or commit of {} is unknown",
@@ -445,8 +449,8 @@ pub fn apply(
     let mut texts = BTreeMap::new();
     for file in &plan.files {
         let path = &file.path;
-        let (text, sha256) =
-            read_source(&root.join(path)).map_err(|error| format!("{path}: {error}"))?;
+        let (text, sha256) = read_source(root, Path::new(path), &enabled)
+            .map_err(|error| format!("{path}: {error}"))?;
         if sha256 != file.sha256 {
             return Err(
                 format!("{path} changed since the plan was made; run taka plan again").into(),
@@ -852,7 +856,9 @@ mod tests {
         let copy = "COPY --chown=nginx \\\n  --from=nginx /a /b\n";
         fs::write(root.join("sub/Dockerfile"), copy).unwrap();
         let mut elsewhere = good.clone();
-        elsewhere.files[0].sha256 = read_source(&root.join("sub/Dockerfile")).unwrap().1;
+        elsewhere.files[0].sha256 = read_source(&root, Path::new("sub/Dockerfile"), &[])
+            .unwrap()
+            .1;
         let edit = &mut elsewhere.edits[0];
         (edit.raw, edit.from, edit.version) = ("nginx".into(), "latest".into(), "latest".into());
         edit.pin = None;

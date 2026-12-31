@@ -3,11 +3,64 @@
 > **Work in progress: expect breaking changes until 1.0.**
 
 taka is a security-first dependency updater, written in Rust.
-It finds the Docker images and GitHub Actions a repository uses.
+It reads Docker images, GitHub Actions, and Cargo, npm, pnpm, pip and uv projects.
 It judges the version in use, and each newer one, with ordered rules you can read and change.
 It weighs known and exploited vulnerabilities, age, pinning, moved tags and end of life.
 It reports what it could not check.
 Only `apply` changes files, and only the dependency references a plan lists.
+
+## Supported managers
+
+| Manager | Files read | Registry | `scan` / `plan` / `check` | `apply` |
+| --- | --- | --- | --- | --- |
+| Docker | `Dockerfile`, Compose files, images named in workflows and actions | the registry of each image | yes | yes |
+| GitHub Actions | workflows, `action.yml`, `actions.lock` | GitHub | yes | yes, not while there is an `actions.lock` |
+| Cargo | `Cargo.toml`, `Cargo.lock` (versions 3 and 4), `.cargo/config.toml` | crates.io | yes | not yet |
+| npm | `package.json`, `package-lock.json` and `npm-shrinkwrap.json` (lockfileVersion 2 and 3), `.npmrc` | registry.npmjs.org | yes | not yet |
+| pnpm | `package.json`, `pnpm-lock.yaml` (lockfileVersion 6.x, 9.x and 13.0), `pnpm-workspace.yaml`, `.npmrc` | registry.npmjs.org | yes | not yet |
+| pip | `requirements*.txt`, `requirements/*.txt`, `constraints*.txt`, `pip.conf` and `pip.ini` (these three for their index options only) | pypi.org | yes | not yet |
+| uv | `pyproject.toml`, `uv.lock` (version 1), `uv.toml` (for its index options only) | pypi.org | yes | not yet |
+
+With a lock file, every locked package is judged, transitive ones included. Without one,
+only an exact version (`=1.2.3` in Cargo, `1.2.3` in npm, `==1.2.3` in Python) is judged; the
+rest is `unresolved`. A declaration that the lock file lacks is judged the same way. A lock
+file in a version taka does not read is an error, and what it covers is not looked up.
+
+Lock files are read up to 32 MiB, other files up to 1 MiB: a larger one is an error. Symbolic
+links are not followed: a linked file is an error, a linked directory is not entered. A
+`package.json` under `node_modules` is skipped.
+
+### Not read yet
+
+Yarn, Bun, Poetry, Pipenv, pip-tools `.in` files, `setup.py`, `setup.cfg`, Go, Maven and
+private registries.
+
+### Limits of the package managers
+
+- **Transitive packages are checked against advisories only** (vulnerable, malicious,
+  exploited). A yanked or deprecated one is not flagged, its age is not checked and no
+  update is proposed for it.
+- **Nothing is written for Cargo, npm, pnpm, pip or uv.** `apply` leaves their updates out.
+- **A private package name can be sent to the public registry and to OSV** when its registry
+  is set outside the scanned directory, and the lock file does not say where the package
+  comes from: `~/.npmrc`, pnpm's global settings, the `pip.conf` or `uv.toml` of the user or
+  the system, a `.cargo/config.toml` above the scanned directory, or environment variables.
+  taka does not read them. Inside the scanned directory, `.npmrc`, `pnpm-workspace.yaml`,
+  `.cargo/config.toml`, `uv.toml`, `pip.conf` and `pip.ini` hold for all below them, and the
+  index options of a `pyproject.toml` for the requirements files below it. When one
+  of them, an included requirements file or a manifest above cannot be read, or a
+  `.cargo/config.toml` uses `include`, the packages that depend on it are
+  `source-not-assessed` and their names are not sent.
+- A package from git, a URL, a path outside the scanned directory or another registry, or
+  under a Cargo `paths` override, is not judged: it is `review` (`source-not-assessed`).
+- Code of the project itself (workspace members, local paths inside it) is not judged.
+- pip: a requirements file that includes one taka does not read, such as `base.in` or a URL,
+  is `source-not-assessed` as a whole. Abbreviated options
+  (`--extra-index`) are not recognised.
+- Cargo: scanning a workspace member without its root misses its `workspace = true`
+  dependencies.
+- PyPI malware that OSV lists without a `MAL-` id shows as a vulnerability, not as
+  `malicious`.
 
 ## Install
 
@@ -101,9 +154,12 @@ metadata is read: nothing of the dependency is downloaded.
 ```sh
 taka check docker nginx:1.27
 taka check github-actions actions/checkout@v4.2.2
+taka check cargo serde@1.0.200
+taka check npm @scope/name@1.2.3
+taka check pypi requests==2.32.0
 ```
 
-The configuration of the current directory applies (or `--config`). The last line is
+A reference without a version is refused. The configuration of the current directory applies (or `--config`), and what its manifests and package-manager settings (`package.json`, `Cargo.toml`, `pyproject.toml`, `requirements.txt` and the files it includes among them) say of where the package comes from. The last line is
 `OK to download` or `Do not download: <reason>`. When something was not assessed, as for
 every Docker image, it says so: `OK to download (not assessed: exploited, malicious,
 vulnerabilities)`. The exit code, without `--exit-code`, does not tell the two apart: `0`
@@ -117,9 +173,9 @@ the content is safe.
 ## No-execution guarantee
 
 taka never runs code that comes from a dependency, and never spawns an external
-program (no `npm`, `cargo`, `docker` or `git`). It does not download a
-dependency's content (no image layer, no action source): it reads registry metadata
-only.
+program (no `npm`, `pnpm`, `pip`, `uv`, `cargo`, `docker` or `git`). It does not download a
+dependency's content (no image layer, no action source, no package archive): it reads
+registry metadata only.
 
 ## Contributing
 

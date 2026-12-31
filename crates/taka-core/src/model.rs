@@ -15,6 +15,9 @@ use crate::version::UpdateType;
 pub enum EcosystemId {
     Docker,
     GithubActions,
+    Cargo,
+    Npm,
+    Pypi,
 }
 
 impl EcosystemId {
@@ -23,6 +26,9 @@ impl EcosystemId {
         match self {
             EcosystemId::Docker => "docker",
             EcosystemId::GithubActions => "github-actions",
+            EcosystemId::Cargo => "cargo",
+            EcosystemId::Npm => "npm",
+            EcosystemId::Pypi => "pypi",
         }
     }
 }
@@ -58,6 +64,13 @@ pub struct Dependency {
     pub location: Option<Location>,
     pub raw: String,
     pub transitive: bool,
+    /// Why the reference is unresolved, when the ecosystem can say.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unresolved_reason: Option<String>,
+    /// Set when the package does not come from the ecosystem's own registry: why, such as
+    /// `not from crates.io`. It is then reviewed as it is, and no source is told its name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub foreign: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -90,6 +103,8 @@ pub struct Dated {
 pub struct Release {
     pub version: String,
     pub pin: Option<String>,
+    /// Yanked or deprecated: never proposed.
+    pub withdrawn: bool,
 }
 
 /// An answer from a source. `Unknown` and `NotAssessed` never mean clean.
@@ -174,6 +189,7 @@ pub mod fact {
     pub const EXPLOITED: &str = "exploited";
     pub const EOL: &str = "eol";
     pub const ARCHIVED: &str = "archived";
+    pub const WITHDRAWN: &str = "withdrawn";
     pub const ALL: &[&str] = &[
         AGE,
         VULNERABILITIES,
@@ -186,6 +202,7 @@ pub mod fact {
         EXPLOITED,
         EOL,
         ARCHIVED,
+        WITHDRAWN,
     ];
 }
 
@@ -216,10 +233,14 @@ mod tests {
 
     #[test]
     fn configuration_names() {
-        let names =
-            serde_json::to_value([EcosystemId::Docker, EcosystemId::GithubActions]).unwrap();
-        assert_eq!(names, json!(["docker", "github-actions"]));
-        let named = [EcosystemId::Docker, EcosystemId::GithubActions].map(EcosystemId::name);
+        use EcosystemId::{Cargo, Docker, GithubActions, Npm, Pypi};
+        let all = [Docker, GithubActions, Cargo, Npm, Pypi];
+        let names = serde_json::to_value(all).unwrap();
+        assert_eq!(
+            names,
+            json!(["docker", "github-actions", "cargo", "npm", "pypi"])
+        );
+        let named = all.map(EcosystemId::name);
         assert_eq!(names, json!(named));
         let kind: UpdateType = serde_json::from_value(json!("minor")).unwrap();
         assert_eq!(kind, UpdateType::Minor);

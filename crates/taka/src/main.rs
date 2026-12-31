@@ -10,13 +10,16 @@ use std::process::ExitCode;
 
 use clap::{ArgAction, Parser, Subcommand, ValueEnum};
 use taka_core::actions::GithubActions;
+use taka_core::cargo::Cargo;
 use taka_core::config::{self, Config};
 use taka_core::docker::Docker;
 use taka_core::ecosystem::{Ecosystem, Env, Net};
 use taka_core::engine::{self, Mode};
 use taka_core::fetch::{CachedFetch, Fetch, FixtureFetch, HttpFetch};
+use taka_core::npm::Npm;
 use taka_core::plan::{self, Applied};
 use taka_core::policy::Action;
+use taka_core::pypi::Pypi;
 use taka_core::report::{DependencyReport, Report, ReportError, SCHEMA_VERSION};
 
 use crate::render::clean;
@@ -81,7 +84,7 @@ enum Command {
     /// Say whether to download one dependency, from registry metadata only.
     Check {
         ecosystem: Kind,
-        /// As written in a file, such as `nginx:1.27` or `actions/checkout@v4.2.2`.
+        /// Such as `nginx:1.27`, `actions/checkout@v4.2.2` or `serde@1.0.200`.
         reference: String,
     },
     /// Work with the configuration.
@@ -95,6 +98,9 @@ enum Command {
 enum Kind {
     Docker,
     GithubActions,
+    Cargo,
+    Npm,
+    Pypi,
 }
 
 #[derive(Subcommand)]
@@ -190,8 +196,8 @@ fn repository(
     accept: &[String],
 ) -> Result<u8, Box<dyn Error>> {
     let config = load(cli, path)?;
-    let docker = Docker::default();
-    let ecosystems: [&dyn Ecosystem; 2] = [&docker, &GithubActions];
+    let (docker, npm) = (Docker::default(), Npm::default());
+    let ecosystems: [&dyn Ecosystem; 5] = [&docker, &GithubActions, &Cargo, &npm, &Pypi];
     let report = report(cli, &config, |net| {
         let mut report = engine::run(path, &config, &ecosystems, net, mode);
         if matches!(mode, Mode::Plan) {
@@ -223,8 +229,8 @@ fn repository(
 /// Writes the edits of a plan file under `path`. A refusal is a report too.
 fn apply(cli: &Cli, file: &Path, path: &Path) -> Result<u8, Box<dyn Error>> {
     let config = load(cli, path)?;
-    let docker = Docker::default();
-    let ecosystems: [&dyn Ecosystem; 2] = [&docker, &GithubActions];
+    let (docker, npm) = (Docker::default(), Npm::default());
+    let ecosystems: [&dyn Ecosystem; 5] = [&docker, &GithubActions, &Cargo, &npm, &Pypi];
     let now = now()?;
     let mut report = Applied {
         schema_version: SCHEMA_VERSION,
@@ -264,16 +270,20 @@ fn apply(cli: &Cli, file: &Path, path: &Path) -> Result<u8, Box<dyn Error>> {
 fn check(cli: &Cli, kind: Kind, reference: &str) -> Result<u8, Box<dyn Error>> {
     // The project's own policy applies.
     let config = load(cli, Path::new("."))?;
-    let docker = Docker::default();
+    let (docker, npm) = (Docker::default(), Npm::default());
     let (ecosystem, form): (&dyn Ecosystem, _) = match kind {
         Kind::Docker => (&docker, "an image such as `nginx:1.27`"),
         Kind::GithubActions => (&GithubActions, "`owner/repo@ref`"),
+        Kind::Cargo => (&Cargo, "a crate such as `serde@1.0.200`"),
+        Kind::Npm => (&npm, "a package such as `@scope/name@1.2.3`"),
+        Kind::Pypi => (&Pypi, "a package such as `requests==2.32.0`"),
     };
     // `docker://` in an action reference names an image, which is not this ecosystem's.
-    let dep = ecosystem
+    let mut dep = ecosystem
         .parse_arg(reference)
         .filter(|dep| dep.ecosystem == ecosystem.id())
         .ok_or_else(|| format!("`{reference}`: expected {form}"))?;
+    dep.foreign = engine::foreign_by_settings(&dep, ecosystem, Path::new("."));
     let report = report(cli, &config, |net| {
         Ok(engine::check(dep, &config, ecosystem, net))
     })?;

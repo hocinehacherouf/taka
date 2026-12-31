@@ -1,0 +1,8 @@
+{
+  "name": "app",
+  "dependencies": {
+    "mkdirp": "^0.5.1",
+    "@acme/secret": "^1.0.0",
+    "patched": "https://npm.acme.example/patched.tgz"
+  }
+}

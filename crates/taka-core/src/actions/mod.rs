@@ -55,6 +55,20 @@ impl Ecosystem for GithubActions {
         }
     }
 
+    /// A branch has no pin to propose, and a tag that left its pin is the `moved_tag` fact.
+    fn repins(&self, dep: &Dependency, version: &str, versions: &[Release]) -> bool {
+        dep.reference.pin.is_none() && versions.iter().any(|r| r.version == version)
+    }
+
+    fn exact_version(
+        &self,
+        version: Option<&str>,
+        pin: Option<&str>,
+        versions: &[Release],
+    ) -> Option<String> {
+        github::exact_version_for(version, pin, versions)
+    }
+
     /// The release date; for a tag without a release, the date of its commit.
     fn date(&self, dep: &Dependency, version: &str, net: &Net) -> Signal<Dated> {
         let dated = repo_of(dep).and_then(|repo| {
@@ -102,7 +116,7 @@ impl Ecosystem for GithubActions {
     fn advisories(&self, dep: &Dependency, net: &Net) -> Signal<Vec<Advisory>> {
         match repository_advisories(dep, net) {
             Ok(mut found) => {
-                mark_exploitation(&mut found, net);
+                advisories::mark_exploitation(found.iter_mut().collect(), net);
                 Signal::Value(found)
             }
             Err(error) => Signal::Unknown(error.to_string()),
@@ -134,33 +148,6 @@ fn repository_advisories(dep: &Dependency, net: &Net) -> Result<Vec<Advisory>, S
         }
     }
     Ok(found.into_values().collect())
-}
-
-/// Best effort: without KEV or EPSS the advisories still stand.
-fn mark_exploitation(found: &mut [Advisory], net: &Net) {
-    let cves: Vec<String> = found
-        .iter()
-        .flat_map(|a| &a.aliases)
-        .filter(|alias| alias.starts_with("CVE-"))
-        .cloned()
-        .collect();
-    if found.is_empty() {
-        return;
-    }
-    let exploited = advisories::kev(net)
-        .inspect_err(|error| log::warn!("known exploited vulnerabilities not checked: {error}"))
-        .ok();
-    let scores = advisories::epss(&cves, net).unwrap_or_else(|error| {
-        log::warn!("exploitation probabilities not read: {error}");
-        BTreeMap::new()
-    });
-    for advisory in found {
-        advisory.exploited = exploited
-            .as_ref()
-            .map(|kev| advisory.aliases.iter().any(|a| kev.contains(a)));
-        let scored = advisory.aliases.iter().filter_map(|a| scores.get(a));
-        advisory.epss = scored.copied().reduce(f64::max);
-    }
 }
 
 /// `owner/repo`: the name of a resolved reference, checked before it goes into a URL.

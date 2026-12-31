@@ -190,7 +190,7 @@ taka check pypi requests==2.32.0
 ```
 
 `check` judges one named version before you download it, with the configuration of the
-current directory and its package-manager settings. It judges it twice: by the `on: current` rules, and, as `adoption`, by
+current directory and what its manifests and package-manager settings (`package.json`, `Cargo.toml`, `pyproject.toml`, `requirements.txt` and the files it includes among them) say of where the package comes from. It judges it twice: by the `on: current` rules, and, as `adoption`, by
 the `on: candidate` rules on its `age`, `vulnerabilities`, `malicious` and `exploited`; the facts about an
 update do not apply. `pinned` does not apply either, as there is no file to pin in. The
 stricter verdict decides. An image given with both a tag and a digest has the age of the tag

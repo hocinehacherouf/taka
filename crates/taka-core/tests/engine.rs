@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 use taka_core::actions::GithubActions;
+use taka_core::cargo::Cargo;
 use taka_core::config;
 use taka_core::docker::Docker;
 use taka_core::ecosystem::{Ecosystem, Env, Net};
@@ -16,6 +17,7 @@ use taka_core::model::{
 use taka_core::npm::Npm;
 use taka_core::plan;
 use taka_core::policy::{Action, Verdict};
+use taka_core::pypi::Pypi;
 use taka_core::report::{DependencyReport, Report};
 use taka_core::version::{UpdateType, VersionOrder};
 
@@ -518,15 +520,45 @@ fn a_package_from_elsewhere_is_reviewed_and_named_to_no_source() {
     assert!(fetch.requests().is_empty());
 }
 
-/// `check` names a package to no source when the root's settings route it elsewhere.
+/// `check` names a package to no source when the root's files route it elsewhere.
 #[test]
 fn check_follows_the_settings_of_the_root() {
     let root = tempfile::tempdir().unwrap();
-    let npmrc = "@acme:registry=https://npm.acme.example/\n";
-    fs::write(root.path().join(".npmrc"), npmrc).unwrap();
+    for (path, content) in [
+        (".npmrc", "@acme:registry=https://npm.acme.example/\n"),
+        (
+            "Cargo.toml",
+            "[patch.crates-io]\nacme_internal = { git = \"https://example.com/a\" }\n",
+        ),
+        (
+            "pyproject.toml",
+            "[tool.uv.sources]\nPrivate_Thing = { git = \"https://example.com/p\" }\nsibling = { workspace = true }\n",
+        ),
+    ] {
+        fs::write(root.path().join(path), content).unwrap();
+    }
+    fs::write(
+        root.path().join("package.json"),
+        r#"{"dependencies": {"gitted": "github:acme/gitted", "aliased": "npm:other@1.0.0",
+            "own": "workspace:*", "listed": "^1.0.0"}}"#,
+    )
+    .unwrap();
     let config = config::load(root.path(), None).unwrap();
     let npm = Npm::default();
-    for (arg, foreign) in [("@acme/secret@1.0.0", true), ("left-pad@1.0.0", false)] {
+    let cases: [(&dyn Ecosystem, &str, bool); 11] = [
+        (&npm, "gitted@1.0.0", true),
+        (&npm, "aliased@1.0.0", true),
+        (&npm, "own@1.0.0", true),
+        (&npm, "listed@1.0.0", false),
+        (&npm, "@acme/secret@1.0.0", true),
+        (&npm, "left-pad@1.0.0", false),
+        (&Cargo, "acme_internal@1.0.0", true),
+        (&Cargo, "serde@1.0.0", false),
+        (&Pypi, "private-thing==1.0.0", true),
+        (&Pypi, "sibling==1.0.0", true),
+        (&Pypi, "requests==2.32.0", false),
+    ];
+    for (ecosystem, arg, foreign) in cases {
         let fetch = answers_with("http/osv", &[]);
         let net = Net {
             fetch: &fetch,
@@ -534,12 +566,29 @@ fn check_follows_the_settings_of_the_root() {
             now: "2026-12-28T00:00:00Z".parse().unwrap(),
             env: &Env::new(),
         };
-        let mut dep = npm.parse_arg(arg).unwrap();
-        dep.foreign = engine::foreign_by_settings(&dep, &npm, root.path());
-        let report = engine::check(dep, &config, &npm, &net);
+        let mut dep = ecosystem.parse_arg(arg).unwrap();
+        dep.foreign = engine::foreign_by_settings(&dep, ecosystem, root.path());
+        let report = engine::check(dep, &config, ecosystem, &net);
         let rule = &report.dependencies[0].finding.rule;
         assert_eq!(rule == "source-not-assessed", foreign, "{arg}");
         assert_eq!(fetch.requests().is_empty(), foreign, "{arg}");
+    }
+}
+
+/// pip takes the options of the files a `requirements.txt` includes for all it installs.
+#[test]
+fn check_follows_the_requirements_of_the_root() {
+    let requests = Pypi.parse_arg("requests==2.32.0").unwrap();
+    for (base, foreign) in [("-i https://example.com/simple\n", true), ("a==1\n", false)] {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(
+            root.path().join("requirements.txt"),
+            "-r requirements-base.txt\n",
+        )
+        .unwrap();
+        fs::write(root.path().join("requirements-base.txt"), base).unwrap();
+        let found = engine::foreign_by_settings(&requests, &Pypi, root.path());
+        assert_eq!(found.is_some(), foreign, "{base}");
     }
 }
 

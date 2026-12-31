@@ -1,7 +1,7 @@
 //! `requirements*.txt`, written by hand or compiled by `pip-compile` or `uv pip compile`.
 
 use std::collections::{BTreeSet, HashMap};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use super::{all_foreign, declared, file_name, is_name, is_vcs};
 use crate::ecosystem::ExtractedFile;
@@ -52,9 +52,20 @@ pub(super) fn extract(path: &Path, content: &str) -> Vec<Dependency> {
     found
 }
 
+/// The files under the scanned root that the file at `path` installs with `-r` and `-c`.
+pub(super) fn included(path: &Path, content: &str) -> Vec<PathBuf> {
+    let directory = path.parent().unwrap_or(Path::new(""));
+    let (_, included) = options(content);
+    included
+        .iter()
+        .filter_map(|p| inside(directory, p))
+        .collect()
+}
+
 /// pip takes the index options of a file for everything it installs, the files it includes
 /// too: all of them are then read from that index. A file that was not read may name one.
-pub(super) fn inherit(files: &mut [ExtractedFile]) {
+/// `held` says whether the settings of its directory name one for what a file installs.
+pub(super) fn inherit(files: &mut [ExtractedFile], held: impl Fn(&Path) -> bool) {
     let paths = files.iter().map(|file| file.path.as_path());
     let places: HashMap<&Path, usize> = paths.zip(0..).collect();
     let read: Vec<(bool, Vec<usize>)> = files
@@ -84,7 +95,7 @@ pub(super) fn inherit(files: &mut [ExtractedFile]) {
         while let Some(at) = pending.pop() {
             pending.extend(read[at].1.iter().filter(|&&next| installed.insert(next)));
         }
-        if installed.iter().any(|&at| read[at].0) {
+        if held(&files[start].path) || installed.iter().any(|&at| read[at].0) {
             for &at in &installed {
                 all_foreign(files[at].dependencies.as_deref_mut().unwrap_or_default());
             }

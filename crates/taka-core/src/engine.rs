@@ -3,7 +3,7 @@
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
 use std::io::ErrorKind;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{self, AtomicUsize};
 
 use jiff::SignedDuration;
@@ -145,20 +145,45 @@ pub fn foreign_by_settings(
         content: content.unwrap_or_default(),
     };
     let mut files = Vec::new();
-    for path in ecosystem.settings().iter().map(Path::new) {
+    let mut pending: Vec<PathBuf> = ecosystem.settings().iter().map(PathBuf::from).collect();
+    let mut seen: BTreeSet<PathBuf> = pending.iter().cloned().collect();
+    while let Some(path) = pending.pop() {
+        let path = path.as_path();
+        // A scan does not go through a linked directory: such a file stays not read.
+        let linked = |above: &Path| !above.as_os_str().is_empty() && root.join(above).is_symlink();
+        if path.ancestors().skip(1).any(linked) {
+            continue;
+        }
         let content = match read_text_up_to(&root.join(path), ecosystem.max_bytes(path)) {
             Err(error) if error.kind() == ErrorKind::NotFound => continue,
             read => read.map_err(|error| error.to_string()),
         };
-        files.push(extracted(path, content));
+        let file = extracted(path, content);
+        for next in ecosystem.includes(path, &file.content) {
+            if ecosystem.matches(&next) && seen.insert(next.clone()) {
+                pending.push(next);
+            }
+        }
+        files.push(file);
     }
     if files.is_empty() {
         return None;
     }
-    let (name, content) = ecosystem.declare(dep)?;
-    files.push(extracted(Path::new(name), Ok(content)));
+    let (name, content) = ecosystem.declare(dep, &files)?;
+    // Below the root, so that what holds there holds for it, and in a directory no file can
+    // be in, so that it is never taken for the project's own manifest.
+    let path = Path::new("\0check").join(name);
+    files.push(extracted(&path, Ok(content)));
     ecosystem.pair(&mut files);
-    let declared = files.iter().find(|file| file.path == Path::new(name));
+    let (declared, settings): (Vec<_>, Vec<_>) = files.iter().partition(|file| file.path == path);
+    let routed = settings.iter();
+    if let Some(why) = routed
+        .filter_map(|file| ecosystem.routed(&dep.name, file))
+        .next()
+    {
+        return Some(why);
+    }
+    let declared = declared.first();
     match declared.and_then(|file| file.dependencies.as_deref().ok()) {
         Some([declared]) => declared.foreign.clone(),
         // Not read back: the name is not sent.

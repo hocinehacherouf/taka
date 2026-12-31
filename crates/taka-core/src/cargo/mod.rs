@@ -101,10 +101,21 @@ impl Ecosystem for Cargo {
     }
 
     fn settings(&self) -> &'static [&'static str] {
-        &[".cargo/config.toml", ".cargo/config"]
+        // The manifest for its `[patch]` and `[replace]`.
+        &[".cargo/config.toml", ".cargo/config", files::MANIFEST]
     }
 
-    fn declare(&self, dep: &Dependency) -> Option<(&'static str, String)> {
+    fn routed(&self, name: &str, file: &ExtractedFile) -> Option<String> {
+        // Cargo takes `a_b` for the crate `a-b`.
+        let key = |name: &str| name.replace('_', "-");
+        let mut declared = file.dependencies.iter().flatten();
+        declared.find_map(|dep| {
+            let foreign = dep.foreign.clone();
+            foreign.filter(|_| key(&dep.name) == key(name))
+        })
+    }
+
+    fn declare(&self, dep: &Dependency, _: &[ExtractedFile]) -> Option<(&'static str, String)> {
         let version = dep.reference.version.as_deref()?;
         // `parse_arg` let neither hold a quote.
         let manifest = format!("[dependencies]\n{} = \"={version}\"\n", dep.name);

@@ -4,7 +4,7 @@ mod index;
 mod project;
 mod requirements;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::ecosystem::{Ecosystem, ExtractedFile, Net};
 use crate::fetch::SourceError;
@@ -20,8 +20,9 @@ const LOCK: &str = "uv.lock";
 const MANIFEST: &str = "pyproject.toml";
 /// Read to know where packages come from, by `pair`.
 const SETTINGS: [&str; 3] = ["uv.toml", "pip.conf", "pip.ini"];
-/// `SETTINGS`, and the manifest, whose options hold for requirements files.
-const ROOT_SETTINGS: [&str; 4] = ["uv.toml", "pip.conf", "pip.ini", MANIFEST];
+/// `SETTINGS`, and what else holds for requirements installed at the root.
+const REQUIREMENTS: &str = "requirements.txt";
+const ROOT_SETTINGS: [&str; 5] = ["uv.toml", "pip.conf", "pip.ini", MANIFEST, REQUIREMENTS];
 
 pub struct Pypi;
 
@@ -82,8 +83,6 @@ impl Ecosystem for Pypi {
     }
 
     fn pair(&self, files: &mut [ExtractedFile]) {
-        requirements::inherit(files);
-        project::pair(files);
         // The settings of a directory hold for all below it, but for what a lock file says.
         // Those of a `pyproject.toml` are for requirements files: its workspace is `pair`ed above.
         let settings = files.iter().filter_map(|file| {
@@ -99,6 +98,10 @@ impl Ecosystem for Pypi {
             holds.then_some((file.path.parent()?.to_path_buf(), manifest))
         });
         let settings: Vec<_> = settings.collect();
+        requirements::inherit(files, |path| {
+            settings.iter().any(|(above, _)| path.starts_with(above))
+        });
+        project::pair(files);
         for file in files.iter_mut().filter(|f| file_name(&f.path) != LOCK) {
             let listed = file_name(&file.path).ends_with(".txt");
             let mut held = settings.iter().filter(|(_, manifest)| listed || !manifest);
@@ -112,9 +115,32 @@ impl Ecosystem for Pypi {
         &ROOT_SETTINGS
     }
 
-    fn declare(&self, dep: &Dependency) -> Option<(&'static str, String)> {
+    fn routed(&self, name: &str, file: &ExtractedFile) -> Option<String> {
+        let manifest = file_name(&file.path) == MANIFEST;
+        // A source of the project's own is not on PyPI either.
+        if manifest && project::sourced(&file.content, name) {
+            return Some(FOREIGN.into());
+        }
+        let mut declared = file.dependencies.iter().flatten();
+        declared.find_map(|dep| dep.foreign.clone().filter(|_| dep.name == name))
+    }
+
+    fn includes(&self, path: &Path, content: &str) -> Vec<PathBuf> {
+        match file_name(path).ends_with(".txt") {
+            true => requirements::included(path, content),
+            false => Vec::new(),
+        }
+    }
+
+    fn declare(&self, dep: &Dependency, files: &[ExtractedFile]) -> Option<(&'static str, String)> {
         let version = dep.reference.version.as_deref()?;
-        Some(("requirements.txt", format!("{}=={version}\n", dep.name)))
+        let mut content = format!("{}=={version}\n", dep.name);
+        // Installed with the project's own, so that their options hold for it, as `pair`
+        // reads them. The declaration is one directory below the root.
+        if files.iter().any(|f| f.path == Path::new(REQUIREMENTS)) {
+            content += &format!("-r ../{REQUIREMENTS}\n");
+        }
+        Some((REQUIREMENTS, content))
     }
 
     fn parse_arg(&self, arg: &str) -> Option<Dependency> {

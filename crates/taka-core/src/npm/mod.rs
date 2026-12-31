@@ -434,10 +434,16 @@ impl Ecosystem for Npm {
     }
 
     fn settings(&self) -> &'static [&'static str] {
-        &[NPMRC, WORKSPACE]
+        &[NPMRC, WORKSPACE, MANIFEST]
     }
 
-    fn declare(&self, dep: &Dependency) -> Option<(&'static str, String)> {
+    fn routed(&self, name: &str, file: &ExtractedFile) -> Option<String> {
+        let manifest = file_name(&file.path) == MANIFEST;
+        let routed = manifest && manifest::routed(&file.path, &file.content, name);
+        routed.then(|| NOT_NPM.into())
+    }
+
+    fn declare(&self, dep: &Dependency, _: &[ExtractedFile]) -> Option<(&'static str, String)> {
         let version = dep.reference.version.as_deref()?;
         let manifest = serde_json::json!({ "dependencies": { &dep.name: version } });
         Some((MANIFEST, manifest.to_string()))

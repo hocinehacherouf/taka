@@ -77,6 +77,12 @@ pub(super) fn manifest_settings(content: &str) -> Result<bool, String> {
     Ok(toml_document::<Manifest>(content)?.tool.uv.names_index())
 }
 
+/// Whether `[tool.uv.sources]` says where `name`, normalised, comes from.
+pub(super) fn sourced(content: &str, name: &str) -> bool {
+    toml_document::<Manifest>(content)
+        .is_ok_and(|m| m.tool.uv.sources.keys().any(|key| normalise(key) == name))
+}
+
 /// Whether the specifier of the requirement `text` admits `version`. What cannot be evaluated,
 /// such as a wildcard or `===`, admits none.
 fn admits(text: &str, version: &str) -> bool {

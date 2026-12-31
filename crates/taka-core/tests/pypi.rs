@@ -336,6 +336,13 @@ fn another_index_holds_across_files() {
             "[tool.uv.pip]\nextra-index-url = [\"https://example.com\"]\n",
         ),
         ("p/sub/requirements.txt", "secret-l==1\n"),
+        // An included file outside the manifest's directory is installed with the rest.
+        (
+            "r/pyproject.toml",
+            "[tool.uv.pip]\nindex-url = \"https://example.com\"\n",
+        ),
+        ("r/requirements.txt", "-r ../requirements-r.txt\n"),
+        ("requirements-r.txt", "secret-o==1\n"),
         ("q/pyproject.toml", "not toml"),
         ("q/requirements.txt", "secret-m==1\n"),
         // A uv workspace without a lock file.
@@ -366,7 +373,7 @@ fn another_index_holds_across_files() {
         env: &Env::new(),
     };
     let report = engine::run(root.path(), &config, &[&Pypi], &net, Mode::Plan);
-    assert_eq!(report.dependencies.len(), 13);
+    assert_eq!(report.dependencies.len(), 14);
     for one in &report.dependencies {
         assert_eq!(
             one.finding.rule, "source-not-assessed",

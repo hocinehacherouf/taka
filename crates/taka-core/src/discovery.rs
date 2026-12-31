@@ -111,7 +111,8 @@ pub fn discover(root: &Path, config: &Config, ecosystems: &[&dyn Ecosystem]) -> 
     }
     found
         .dependencies
-        .sort_by(|a, b| a.location.cmp(&b.location));
+        // By name too: the order of the walk differs from one file system to the next.
+        .sort_by(|a, b| (&a.location, &a.name).cmp(&(&b.location, &b.name)));
     found.errors.sort_by(|a, b| a.path.cmp(&b.path));
     found
 }

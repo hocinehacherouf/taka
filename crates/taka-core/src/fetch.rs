@@ -15,6 +15,8 @@ use ureq::http::Uri;
 /// For one answer, and for all the pages of a tag listing: `gcr.io/distroless/base` sends
 /// 14.5 MB at once.
 const MAX_BODY: u64 = 32 * 1024 * 1024;
+/// For the document of an npm package, which holds every version: `vite`'s is 39 MB.
+pub(crate) const MAX_NPM_DOCUMENT: u64 = 128 * 1024 * 1024;
 /// For an answer kept as a `Value`, which takes many times more memory than its text. The
 /// largest known one, the CISA KEV catalogue, is about 2 MB.
 const MAX_VALUE: usize = 8 * 1024 * 1024;
@@ -136,8 +138,21 @@ impl HttpFetch {
         Ok(Response {
             status: res.status().as_u16(),
             headers: headers.collect(),
-            body: res.body_mut().with_config().limit(MAX_BODY).read_to_vec()?,
+            body: res
+                .body_mut()
+                .with_config()
+                .limit(max_body(&req.url))
+                .read_to_vec()?,
         })
+    }
+}
+
+/// The most read of the answer at `url`.
+fn max_body(url: &str) -> u64 {
+    if url.starts_with("https://registry.npmjs.org/") {
+        MAX_NPM_DOCUMENT
+    } else {
+        MAX_BODY
     }
 }
 
@@ -541,6 +556,18 @@ mod tests {
 
     fn calls(fetch: &CachedFetch<Stub>) -> usize {
         fetch.inner.1.load(Ordering::Relaxed)
+    }
+
+    #[test]
+    fn only_npm_documents_may_be_larger() {
+        let npm = "https://registry.npmjs.org/vite";
+        assert_eq!(max_body(npm), MAX_NPM_DOCUMENT);
+        for url in [
+            "https://registry.npmjs.org.example/vite",
+            "https://api.osv.dev/v1/query",
+        ] {
+            assert_eq!(max_body(url), MAX_BODY, "{url}");
+        }
     }
 
     #[test]

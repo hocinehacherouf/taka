@@ -413,6 +413,29 @@ dependencies = [{ name = "a" }]
     assert_eq!(discovered(&files), want);
 }
 
+/// A version locked for another package is the declared one only when the range admits it.
+#[test]
+fn a_locked_version_must_fit_the_declaration() {
+    let mut lock = String::from("version = 1\n");
+    for name in ["low", "fits", "wild"] {
+        lock += &format!(
+            "[[package]]\nname = \"{name}\"\nversion = \"1.4\"\nsource = {{ registry = \"https://pypi.org/simple\" }}\n"
+        );
+    }
+    let manifest = "[project]\ndependencies = [\"low>=2\", \"fits[x] (~=1.2, !=1.3) ; os_name == 'posix'\", \"wild==1.*\"]\n";
+    let want = [
+        "pyproject.toml:2 fits 1.4",
+        "pyproject.toml:2 low - unresolved",
+        "pyproject.toml:2 wild - unresolved",
+        "uv.lock:3 low 1.4 transitive",
+        "uv.lock:11 wild 1.4 transitive",
+    ];
+    assert_eq!(
+        discovered(&[("uv.lock", &lock), ("pyproject.toml", manifest)]),
+        want
+    );
+}
+
 /// The registry's yanked flag reaches the verdict.
 #[test]
 fn a_yanked_version_in_use_is_reviewed() {

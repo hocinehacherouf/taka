@@ -1,6 +1,6 @@
 //! `pyproject.toml` and `uv.lock`.
 
-use std::cmp::Ordering;
+use std::cmp::Ordering::{self, Equal, Greater, Less};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -75,6 +75,53 @@ pub(super) fn settings(content: &str) -> Result<bool, String> {
 /// Whether the `[tool.uv]` of a `pyproject.toml` names another index.
 pub(super) fn manifest_settings(content: &str) -> Result<bool, String> {
     Ok(toml_document::<Manifest>(content)?.tool.uv.names_index())
+}
+
+/// Whether the specifier of the requirement `text` admits `version`. What cannot be evaluated,
+/// such as a wildcard or `===`, admits none.
+fn admits(text: &str, version: &str) -> bool {
+    let text = text.split(';').next().unwrap_or_default();
+    let Some(at) = text.find(['<', '>', '=', '!', '~']) else {
+        return true;
+    };
+    let clauses = text[at..].trim_end_matches([')', ' ', '\t']).split(',');
+    clauses.map(str::trim).all(|clause| {
+        let end = clause.find(|c: char| !"<>=!~".contains(c));
+        let (operator, wanted) = clause.split_at(end.unwrap_or(clause.len()));
+        let wanted = wanted.trim();
+        let Some(found) = VersionOrder::Pep440.compare(version, wanted) else {
+            return false;
+        };
+        let is = |one_of: &[Ordering]| one_of.contains(&found);
+        match operator {
+            "==" => is(&[Equal]),
+            "!=" => is(&[Less, Greater]),
+            ">=" => is(&[Equal, Greater]),
+            "<=" => is(&[Less, Equal]),
+            ">" => is(&[Greater]),
+            "<" => is(&[Less]),
+            "~=" => is(&[Equal, Greater]) && same_series(version, wanted),
+            _ => false,
+        }
+    })
+}
+
+/// The second half of `~=`: all of `wanted` but its last number starts `version`.
+fn same_series(version: &str, wanted: &str) -> bool {
+    let numbers = |v: &str| {
+        v.split('.')
+            .map(|n| n.parse().ok())
+            .collect::<Vec<Option<u64>>>()
+    };
+    let (version, mut wanted) = (numbers(version), numbers(wanted));
+    // shortcut: plain numbers only; a pre or post release here leaves the range unresolved.
+    wanted.len() > 1 && wanted.iter().all(Option::is_some) && {
+        wanted.pop();
+        wanted
+            .iter()
+            .enumerate()
+            .all(|(i, n)| version.get(i).unwrap_or(&Some(0)) == n)
+    }
 }
 
 /// The declarations, as they are without a lock file.
@@ -365,15 +412,11 @@ pub(super) fn pair(files: &mut [ExtractedFile]) {
                     }
                     let found: Vec<usize> = match places.get(&dep.name) {
                         Some([direct, _]) if !direct.is_empty() => direct.clone(),
-                        // Locked for another package only: an exact version must be that one.
+                        // Locked for another package only: the declaration must admit it.
                         Some([_, transitive]) => {
-                            let wanted = dep.reference.version.as_deref();
                             let fits = |at: &usize| {
                                 let version = locked[*at].reference.version.as_deref();
-                                let same = |a, b| VersionOrder::Pep440.compare(a, b);
-                                wanted.is_none_or(|wanted| {
-                                    version.and_then(|v| same(wanted, v)) == Some(Ordering::Equal)
-                                })
+                                version.is_some_and(|v| admits(&dep.raw, v))
                             };
                             transitive.iter().copied().filter(fits).collect()
                         }

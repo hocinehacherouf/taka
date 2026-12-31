@@ -279,7 +279,7 @@ pub(super) fn members(root: &Path, manifests: &[(&Path, &str)]) -> Result<Member
     let alone = workspace.is_none();
     let workspace = workspace.unwrap_or_default();
     let excluded = workspace.exclude.iter();
-    let excluded: Vec<_> = excluded.filter_map(|path| inside(root, path)).collect();
+    let excluded: BTreeSet<_> = excluded.filter_map(|path| inside(root, path)).collect();
 
     let mut packages = BTreeMap::new();
     let mut names = BTreeSet::new();
@@ -289,7 +289,7 @@ pub(super) fn members(root: &Path, manifests: &[(&Path, &str)]) -> Result<Member
     let mut left = 4 * 1024 * 1024_usize;
     for &(path, content) in manifests {
         let of = |why: String| format!("{}: {why}", path.display());
-        if path != top && (alone || excluded.iter().any(|dir| path.starts_with(dir))) {
+        if path != top && (alone || path.ancestors().any(|dir| excluded.contains(dir))) {
             return Err(of("not a member of the workspace".into()));
         }
         let rest: Rest = toml_document(content).map_err(of)?;

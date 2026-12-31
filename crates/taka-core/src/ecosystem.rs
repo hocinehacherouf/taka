@@ -1,6 +1,6 @@
 //! What an ecosystem must provide.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 use crate::advisories::{self, Advisory};
@@ -127,6 +127,19 @@ pub(crate) fn lock_not_read(dependencies: &mut [Dependency]) {
         dep.reference.unresolved = true;
         dep.unresolved_reason = Some("lockfile not read".into());
     }
+}
+
+/// The places of a lock file's entries by name: the direct ones, then the transitive ones.
+pub(crate) type ByName = HashMap<String, [Vec<usize>; 2]>;
+
+/// `key` gives the spellings of one name the same key.
+pub(crate) fn by_name(locked: &[Dependency], key: impl Fn(&str) -> String) -> ByName {
+    let mut places = ByName::new();
+    for (at, dep) in locked.iter().enumerate() {
+        let of_name = places.entry(key(&dep.name)).or_default();
+        of_name[usize::from(dep.transitive)].push(at);
+    }
+    places
 }
 
 /// The largest size at which one of `ecosystems` reads the file at `path`.

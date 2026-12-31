@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 use toml::{Spanned, Value};
 
-use crate::ecosystem::{ExtractedFile, lock_not_read};
+use crate::ecosystem::{ByName, ExtractedFile, by_name, lock_not_read};
 use crate::model::{Dependency, EcosystemId, Location, PinSource, Reference};
 use crate::parse::{Lines, inside, toml_document};
 
@@ -18,7 +18,7 @@ const CRATES_IO: [&str; 2] = [
 ];
 const FOREIGN: &str = "not from crates.io";
 const NO_LOCK: &str = "no lockfile: the version in use is not known";
-const NOT_LOCKED: &str = "not in Cargo.lock: the version in use is not known";
+const NOT_LOCKED: &str = "not in Cargo.lock";
 
 pub(super) fn is_config(path: &Path) -> bool {
     path.parent().is_some_and(|p| p.ends_with(".cargo"))
@@ -248,11 +248,13 @@ pub(super) fn manifest(path: &Path, content: &str) -> Result<Vec<Dependency>, St
     Ok(found.collect())
 }
 
-/// Whether a configuration takes crates.io elsewhere.
+/// Whether a configuration takes crates.io elsewhere, or includes a file, which taka does not
+/// read and which could.
 pub(super) fn replaces_crates_io(content: &str) -> Result<bool, String> {
     let config: toml::Table = toml_document(content)?;
     let source = config.get("source").and_then(|s| s.get("crates-io"));
-    Ok(source.is_some_and(|s| s.get("replace-with").is_some()))
+    let replaced = source.is_some_and(|s| s.get("replace-with").is_some());
+    Ok(replaced || config.contains_key("include"))
 }
 
 fn package_name(content: &str) -> Option<String> {
@@ -271,38 +273,43 @@ fn members(content: &str) -> BTreeSet<String> {
 }
 
 /// Cargo takes `a_b` for the crate `a-b`.
-fn same_crate(a: &str, b: &str) -> bool {
-    a.replace('_', "-") == b.replace('_', "-")
+fn crate_key(name: &str) -> String {
+    name.replace('_', "-")
 }
 
-/// The entries of a lock file that the declaration `declared` of one of its members names.
-fn locked_as(declared: &Dependency, locked: &[Dependency]) -> Vec<usize> {
-    let named = |i: &usize| {
-        let entry = &locked[*i];
-        !entry.transitive && same_crate(&entry.name, &declared.name)
+/// The entries of a lock file that the declaration `declared` of one of its members names:
+/// the direct ones, else what is locked for another package and fits.
+fn locked_as(declared: &Dependency, locked: &[Dependency], places: &ByName) -> Vec<usize> {
+    let Some([direct, transitive]) = places.get(&crate_key(&declared.name)) else {
+        return Vec::new();
     };
-    let mut found: Vec<usize> = (0..locked.len()).filter(named).collect();
+    let wanted = semver::VersionReq::parse(&declared.raw).ok();
+    let fits = |i: &usize| {
+        let version = locked[*i].reference.version.as_deref();
+        let version = version.and_then(|v| semver::Version::parse(v).ok());
+        let matches = |wanted: &semver::VersionReq| version.is_some_and(|v| wanted.matches(&v));
+        wanted.as_ref().is_none_or(matches)
+    };
+    let mut found = direct.clone();
+    if found.is_empty() {
+        found = transitive.iter().copied().filter(fits).collect();
+    }
     let same_source = |i: &usize| locked[*i].foreign.is_some() == declared.foreign.is_some();
     // A registry declaration that was patched is locked from elsewhere. The reverse would
     // hide a foreign declaration behind a crate of the same name.
     if declared.foreign.is_some() || found.iter().any(same_source) {
         found.retain(same_source);
     }
-    if found.len() > 1
-        && let Ok(wanted) = semver::VersionReq::parse(&declared.raw)
-    {
-        found.retain(|&i| {
-            let version = locked[i].reference.version.as_deref();
-            let version = version.and_then(|v| semver::Version::parse(v).ok());
-            version.is_some_and(|v| wanted.matches(&v))
-        });
+    if found.len() > 1 {
+        found.retain(fits);
     }
     found
 }
 
 /// The lock file of a manifest's own directory, else of a workspace above that lists it,
 /// gives its direct dependencies their manifest line; the declarations it covers are then
-/// left out. Under a replaced crates.io, what no lock file covers is foreign; so is a patched
+/// left out. Under a replaced crates.io, what no lock file covers is foreign, as it is under a
+/// manifest that cannot be read: it may be the workspace's and patch it. So is a patched
 /// declaration, under the directory of the patch.
 pub(super) fn pair(files: &mut [ExtractedFile]) {
     // The first manifest to declare a dependency gives its place.
@@ -324,7 +331,11 @@ pub(super) fn pair(files: &mut [ExtractedFile]) {
                 Err(_) => refused.push(dir_of(&file.path)),
             }
         } else if file.path.ends_with(MANIFEST) {
-            elsewhere.read(&dir_of(&file.path), &file.content);
+            let dir = dir_of(&file.path);
+            elsewhere.read(&dir, &file.content);
+            if file.dependencies.is_err() {
+                replaced.push(dir);
+            }
         } else if is_config(&file.path) {
             // Its paths start beside `.cargo`.
             let dir = dir_of(&dir_of(&file.path));
@@ -346,6 +357,14 @@ pub(super) fn pair(files: &mut [ExtractedFile]) {
             file.dependencies = lockfile(&file.path, &file.content, &outside);
         }
     }
+    // Before any entry moves: which are direct is what the lock file says.
+    let places: BTreeMap<usize, ByName> = locks
+        .values()
+        .map(|(index, _)| {
+            let locked = files[*index].dependencies.as_deref().unwrap_or_default();
+            (*index, by_name(locked, crate_key))
+        })
+        .collect();
     for index in 0..files.len() {
         let file = &mut files[index];
         if !file.path.ends_with(MANIFEST) {
@@ -363,19 +382,21 @@ pub(super) fn pair(files: &mut [ExtractedFile]) {
             covers.then_some(*lock)
         });
         let under_replaced = replaced.iter().any(|r| dir.starts_with(r));
+        let patched = elsewhere.patched.iter();
+        let patched = patched.filter(|(d, _)| dir.starts_with(d));
+        let patched: BTreeSet<String> = patched.map(|(_, name)| crate_key(name)).collect();
         let mut left = Vec::new();
         for mut dep in declared {
-            let patched = elsewhere.patched.iter();
-            let mut patched = patched.filter(|(d, _)| dir.starts_with(d));
-            if patched.any(|(_, name)| same_crate(name, &dep.name)) {
+            if patched.contains(&crate_key(&dep.name)) {
                 dep.foreign = Some(FOREIGN.into());
             }
             if let Some(lock) = lock {
                 let lock_path = files[lock].path.clone();
                 if let Ok(locked) = &mut files[lock].dependencies {
-                    let found = locked_as(&dep, locked);
+                    let found = locked_as(&dep, locked, &places[&lock]);
                     for &i in &found {
                         let entry = &mut locked[i];
+                        entry.transitive = false;
                         if entry.location.as_ref().is_some_and(|l| l.path == lock_path) {
                             entry.location = dep.location.clone();
                             entry.raw = dep.raw.clone();

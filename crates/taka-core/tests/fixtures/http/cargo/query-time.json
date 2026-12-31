@@ -1,0 +1,218 @@
+{
+ "vulns": [
+  {
+   "id": "GHSA-r6v5-fh4h-64xc",
+   "aliases": [
+    "CVE-2026-25727",
+    "RUSTSEC-2026-0009"
+   ],
+   "summary": "time vulnerable to stack exhaustion Denial of Service attack",
+   "modified": "2026-09-10T03:50:35.583241382Z",
+   "published": "2026-02-05T17:57:55Z",
+   "affected": [
+    {
+     "package": {
+      "name": "time",
+      "ecosystem": "crates.io",
+      "purl": "pkg:cargo/time"
+     },
+     "ranges": [
+      {
+       "type": "SEMVER",
+       "events": [
+        {
+         "introduced": "0.3.6"
+        },
+        {
+         "fixed": "0.3.47"
+        }
+       ]
+      }
+     ]
+    }
+   ],
+   "severity": [
+    {
+     "type": "CVSS_V4",
+     "score": "CVSS:4.0/AV:N/AC:H/AT:N/PR:L/UI:A/VC:N/VI:N/VA:H/SC:N/SI:N/SA:H"
+    }
+   ]
+  },
+  {
+   "id": "GHSA-wcg3-cvx6-7396",
+   "aliases": [
+    "CVE-2020-26235",
+    "RUSTSEC-2020-0071"
+   ],
+   "summary": "Segmentation fault in time",
+   "modified": "2026-09-10T03:49:08.359875406Z",
+   "published": "2021-08-25T20:56:46Z",
+   "affected": [
+    {
+     "package": {
+      "name": "time",
+      "ecosystem": "crates.io",
+      "purl": "pkg:cargo/time"
+     },
+     "ranges": [
+      {
+       "type": "SEMVER",
+       "events": [
+        {
+         "introduced": "0.1.0"
+        },
+        {
+         "fixed": "0.2.23"
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "package": {
+      "name": "time",
+      "ecosystem": "crates.io",
+      "purl": "pkg:cargo/time"
+     },
+     "ranges": [
+      {
+       "type": "SEMVER",
+       "events": [
+        {
+         "introduced": "0.2.7"
+        },
+        {
+         "fixed": "0.2.23"
+        }
+       ]
+      }
+     ]
+    }
+   ],
+   "severity": [
+    {
+     "type": "CVSS_V3",
+     "score": "CVSS:3.1/AV:L/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:H"
+    }
+   ]
+  },
+  {
+   "id": "RUSTSEC-2020-0071",
+   "aliases": [
+    "CVE-2020-26235",
+    "GHSA-wcg3-cvx6-7396"
+   ],
+   "summary": "Potential segfault in the time crate",
+   "modified": "2026-02-04T02:31:56.682937Z",
+   "published": "2020-11-18T12:00:00Z",
+   "affected": [
+    {
+     "package": {
+      "name": "time",
+      "ecosystem": "crates.io",
+      "purl": "pkg:cargo/time"
+     },
+     "ranges": [
+      {
+       "type": "SEMVER",
+       "events": [
+        {
+         "introduced": "0.0.0-0"
+        },
+        {
+         "fixed": "0.2.0"
+        },
+        {
+         "introduced": "0.2.1-0"
+        },
+        {
+         "fixed": "0.2.1"
+        },
+        {
+         "introduced": "0.2.2-0"
+        },
+        {
+         "fixed": "0.2.2"
+        },
+        {
+         "introduced": "0.2.3-0"
+        },
+        {
+         "fixed": "0.2.3"
+        },
+        {
+         "introduced": "0.2.4-0"
+        },
+        {
+         "fixed": "0.2.4"
+        },
+        {
+         "introduced": "0.2.5-0"
+        },
+        {
+         "fixed": "0.2.5"
+        },
+        {
+         "introduced": "0.2.6-0"
+        },
+        {
+         "fixed": "0.2.6"
+        },
+        {
+         "introduced": "0.2.7-0"
+        },
+        {
+         "fixed": "0.2.23"
+        }
+       ]
+      }
+     ]
+    }
+   ],
+   "severity": [
+    {
+     "type": "CVSS_V3",
+     "score": "CVSS:3.1/AV:L/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:H"
+    }
+   ]
+  },
+  {
+   "id": "RUSTSEC-2026-0009",
+   "aliases": [
+    "CVE-2026-25727",
+    "GHSA-r6v5-fh4h-64xc"
+   ],
+   "summary": "Denial of Service via Stack Exhaustion",
+   "modified": "2026-02-06T09:17:04.230802Z",
+   "published": "2026-02-05T12:00:00Z",
+   "affected": [
+    {
+     "package": {
+      "name": "time",
+      "ecosystem": "crates.io",
+      "purl": "pkg:cargo/time"
+     },
+     "ranges": [
+      {
+       "type": "SEMVER",
+       "events": [
+        {
+         "introduced": "0.3.6"
+        },
+        {
+         "fixed": "0.3.47"
+        }
+       ]
+      }
+     ]
+    }
+   ],
+   "severity": [
+    {
+     "type": "CVSS_V4",
+     "score": "CVSS:4.0/AV:N/AC:H/AT:N/PR:L/UI:A/VC:N/VI:N/VA:H/SC:N/SI:N/SA:H"
+    }
+   ]
+  }
+ ]
+}

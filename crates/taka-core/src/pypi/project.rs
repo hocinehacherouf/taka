@@ -7,7 +7,7 @@ use serde::Deserialize;
 use toml::Spanned;
 
 use super::{FOREIGN, LOCK, MANIFEST, declared, dependency, file_name, normalise, unresolve};
-use crate::ecosystem::ExtractedFile;
+use crate::ecosystem::{ExtractedFile, lock_not_read};
 use crate::model::{Dependency, Location, PinSource};
 use crate::parse::{Lines, toml_document};
 
@@ -310,8 +310,14 @@ pub(super) fn pair(files: &mut [ExtractedFile]) {
     // For each lock file that was read: its index, the directories it speaks for and the
     // names of the project's own packages.
     let mut locks = Vec::new();
+    // The directories of those that could not be read.
+    let mut refused = Vec::new();
     for (index, file) in files.iter().enumerate() {
-        if file_name(&file.path) != LOCK || file.dependencies.is_err() {
+        if file_name(&file.path) != LOCK {
+            continue;
+        }
+        if file.dependencies.is_err() {
+            refused.extend(file.path.parent().map(Path::to_path_buf));
             continue;
         }
         let Ok(lock) = read_lock(&file.content) else {
@@ -340,6 +346,11 @@ pub(super) fn pair(files: &mut [ExtractedFile]) {
             .find(|(lock, ..)| files[*lock].path.parent() == Some(directory));
         let covering = || locks.iter().find(|(_, c, _)| c.contains(directory));
         let Some((lock, _, own)) = beside.or_else(covering) else {
+            if refused.iter().any(|r| directory.starts_with(r))
+                && let Ok(declared) = &mut files[index].dependencies
+            {
+                lock_not_read(declared);
+            }
             continue;
         };
         // What could not be read stays an error.

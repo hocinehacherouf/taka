@@ -289,3 +289,37 @@ fn workspace_scan() {
     assert_eq!(git.finding.rule, "source-not-assessed");
     assert_not_sent(&fetch, "secret-tool");
 }
+
+#[test]
+fn nothing_is_looked_up_under_a_refused_lockfile() {
+    let fetch = FixtureFetch::new(&fixtures("http/cargo"));
+    for lock in ["version = 5\n", "not toml"] {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir(root.path().join("sub")).unwrap();
+        fs::write(root.path().join("Cargo.lock"), lock).unwrap();
+        for path in ["Cargo.toml", "sub/Cargo.toml"] {
+            fs::write(
+                root.path().join(path),
+                "[dependencies]\ntime = \"=0.3.47\"\n",
+            )
+            .unwrap();
+        }
+        let config = config::load(root.path(), None).unwrap();
+        let env = Env::new();
+        let net = Net {
+            fetch: &fetch,
+            github_api_url: &config.github_api_url,
+            now: "2026-12-31T00:00:00Z".parse().unwrap(),
+            env: &env,
+        };
+        let report = engine::run(root.path(), &config, &[&Cargo], &net, Mode::Plan);
+        assert_eq!(report.errors.len(), 1, "{:?}", report.errors);
+        assert_eq!(report.dependencies.len(), 2);
+        for one in &report.dependencies {
+            let dep = &one.dependency;
+            assert!(dep.reference.unresolved && dep.reference.version.is_none());
+            assert_eq!(dep.unresolved_reason.as_deref(), Some("lockfile not read"));
+        }
+        assert!(fetch.requests().is_empty());
+    }
+}

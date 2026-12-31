@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::ecosystem::{Ecosystem, ExtractedFile, Net};
+use crate::ecosystem::{Ecosystem, ExtractedFile, Net, lock_not_read};
 use crate::fetch::{SourceError, host_of};
 use crate::model::{
     DateOrigin, Dated, Dependency, EcosystemId, Location, NO_RELEASE_DATE, PinSource, Reference,
@@ -343,7 +343,7 @@ impl Ecosystem for Npm {
             if let Some((_, names)) = lock {
                 dependencies = manifest::read(&path, &file.content, names).unwrap_or(dependencies);
             } else if refused.iter().any(|dir| path.starts_with(dir)) {
-                manifest::unread(&mut dependencies);
+                lock_not_read(&mut dependencies);
             }
             apply_registries(files, directory(&path), &mut dependencies);
             // A manifest can be outside its lock file's directory.

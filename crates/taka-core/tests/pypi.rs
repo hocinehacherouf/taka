@@ -432,3 +432,37 @@ fn check_argument() {
         assert!(Pypi.parse_arg(arg).is_none(), "{arg}");
     }
 }
+
+#[test]
+fn nothing_is_looked_up_under_a_refused_lockfile() {
+    let fetch = FixtureFetch::new(&fixtures("http/pypi"));
+    for lock in ["version = 2\n", "not toml"] {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("sub")).unwrap();
+        std::fs::write(root.path().join("uv.lock"), lock).unwrap();
+        for path in ["pyproject.toml", "sub/pyproject.toml"] {
+            std::fs::write(
+                root.path().join(path),
+                "[project]\ndependencies = [\"requests==2.32.0\"]\n",
+            )
+            .unwrap();
+        }
+        let config = config::load(root.path(), None).unwrap();
+        let env = Env::new();
+        let net = Net {
+            fetch: &fetch,
+            github_api_url: &config.github_api_url,
+            now: "2026-12-31T00:00:00Z".parse().unwrap(),
+            env: &env,
+        };
+        let report = engine::run(root.path(), &config, &[&Pypi], &net, Mode::Plan);
+        assert_eq!(report.errors.len(), 1, "{:?}", report.errors);
+        assert_eq!(report.dependencies.len(), 2);
+        for one in &report.dependencies {
+            let dep = &one.dependency;
+            assert!(dep.reference.unresolved && dep.reference.version.is_none());
+            assert_eq!(dep.unresolved_reason.as_deref(), Some("lockfile not read"));
+        }
+        assert!(fetch.requests().is_empty());
+    }
+}

@@ -63,16 +63,6 @@ pub(super) fn read(
     Ok(declared.filter_map(|d| judge(path, dir, &d)).collect())
 }
 
-/// For a manifest whose lock file could not be read: the versions in use are there, so nothing
-/// is looked up.
-pub(super) fn unread(dependencies: &mut [Dependency]) {
-    for dep in dependencies {
-        dep.reference.version = None;
-        dep.reference.unresolved = true;
-        dep.unresolved_reason = Some("lockfile not read".into());
-    }
-}
-
 enum Spec {
     /// The project's own code.
     Own,

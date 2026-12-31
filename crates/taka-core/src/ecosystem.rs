@@ -119,6 +119,16 @@ pub trait Ecosystem: Sync {
     ) -> Result<String, String>;
 }
 
+/// For a manifest whose lock file could not be read: the versions in use are there, so nothing
+/// is looked up.
+pub(crate) fn lock_not_read(dependencies: &mut [Dependency]) {
+    for dep in dependencies {
+        dep.reference.version = None;
+        dep.reference.unresolved = true;
+        dep.unresolved_reason = Some("lockfile not read".into());
+    }
+}
+
 /// The largest size at which one of `ecosystems` reads the file at `path`.
 pub(crate) fn max_bytes(ecosystems: &[&dyn Ecosystem], path: &Path) -> u64 {
     let readers = ecosystems.iter().filter(|e| e.matches(path));

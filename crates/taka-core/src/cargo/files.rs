@@ -6,7 +6,7 @@ use std::path::{Component, Path, PathBuf};
 use serde::Deserialize;
 use toml::{Spanned, Value};
 
-use crate::ecosystem::ExtractedFile;
+use crate::ecosystem::{ExtractedFile, lock_not_read};
 use crate::model::{Dependency, EcosystemId, Location, PinSource, Reference};
 use crate::parse::{Lines, toml_document};
 
@@ -323,13 +323,20 @@ pub(super) fn pair(files: &mut [ExtractedFile]) {
     files.sort_by(|a, b| a.path.cmp(&b.path));
     let dir_of = |path: &Path| path.parent().map(PathBuf::from).unwrap_or_default();
     let mut locks = BTreeMap::new();
+    // The directories of the lock files that could not be read.
+    let mut refused = Vec::new();
     let mut replaced = Vec::new();
     let mut elsewhere = Elsewhere::default();
     // Those of `elsewhere.outside` a configuration says: Cargo also reads it from above.
     let mut configured = Vec::new();
     for (index, file) in files.iter().enumerate() {
-        if file.path.ends_with(LOCK) && file.dependencies.is_ok() {
-            locks.insert(dir_of(&file.path), (index, members(&file.content)));
+        if file.path.ends_with(LOCK) {
+            match file.dependencies {
+                Ok(_) => {
+                    locks.insert(dir_of(&file.path), (index, members(&file.content)));
+                }
+                Err(_) => refused.push(dir_of(&file.path)),
+            }
         } else if file.path.ends_with(MANIFEST) {
             elsewhere.read(&dir_of(&file.path), &file.content);
         } else if is_config(&file.path) {
@@ -399,6 +406,10 @@ pub(super) fn pair(files: &mut [ExtractedFile]) {
                 dep.unresolved_reason = Some(NOT_LOCKED.into());
             }
             left.push(dep);
+        }
+        // What a lock file that was not read covers is not read as lockless.
+        if lock.is_none() && refused.iter().any(|r| dir.starts_with(r)) {
+            lock_not_read(&mut left);
         }
         files[index].dependencies = Ok(left);
     }

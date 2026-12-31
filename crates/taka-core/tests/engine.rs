@@ -607,6 +607,21 @@ fn check_follows_the_requirements_of_the_root() {
         let found = engine::foreign_by_settings(&requests, &Pypi, root.path());
         assert_eq!(found.is_some(), foreign, "{base}");
     }
+
+    // An included file is read with the settings beside and above it, as a scan reads it.
+    let root = tempfile::tempdir().unwrap();
+    fs::create_dir_all(root.path().join("api/deep")).unwrap();
+    for (path, content) in [
+        ("requirements.txt", "-r api/deep/requirements.txt\n"),
+        ("api/deep/requirements.txt", "requests==2.32.0\n"),
+        (
+            "api/pyproject.toml",
+            "[[tool.uv.index]]\nurl = \"https://example.com\"\n",
+        ),
+    ] {
+        fs::write(root.path().join(path), content).unwrap();
+    }
+    assert!(engine::foreign_by_settings(&requests, &Pypi, root.path()).is_some());
 }
 
 /// OSV answers nothing for such a version, which must not read as clean.

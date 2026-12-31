@@ -158,8 +158,14 @@ pub fn foreign_by_settings(
         };
         let file = extracted(path, content);
         for next in ecosystem.includes(path, &file.content) {
-            if ecosystem.matches(&next) && seen.insert(next.clone()) {
-                pending.push(next);
+            // A scan also reads the settings beside and above an included file.
+            let above = next.ancestors().skip(1);
+            let beside =
+                above.flat_map(|above| ecosystem.settings().iter().map(|name| above.join(name)));
+            for next in beside.chain([next.clone()]) {
+                if ecosystem.matches(&next) && seen.insert(next.clone()) {
+                    pending.push(next);
+                }
             }
         }
         files.push(file);

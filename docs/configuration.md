@@ -232,6 +232,7 @@ rules:
   - { name: exploited-candidate, when: { exploited: "true" }, action: block }
   - { name: vulnerabilities-unknown, when: { vulnerabilities: unknown }, action: review }
   - { name: exploited-candidate-unknown, when: { exploited: unknown }, action: review }
+  - { name: withdrawn-candidate, when: { withdrawn: "true" }, action: review }
   - { name: exploited-fix, when: { fixes.exploited: "true", vulnerabilities: none, malicious: "false" }, action: allow }
   - { name: exploited-fix-unclean, when: { fixes.exploited: "true" }, action: review }
   - { name: introduces-vulnerability, when: { introduces_vulnerability: "true" }, action: review }
@@ -265,6 +266,7 @@ rules:
   - { name: exploited-candidate, when: { exploited: "true" }, action: block }
   - { name: vulnerabilities-unknown, when: { vulnerabilities: unknown }, action: review }
   - { name: exploited-candidate-unknown, when: { exploited: unknown }, action: review }
+  - { name: withdrawn-candidate, when: { withdrawn: "true" }, action: review }
   - { name: exploited-fix, when: { fixes.exploited: "true", vulnerabilities: none, malicious: "false" }, action: review }
   - { name: exploited-fix-unclean, when: { fixes.exploited: "true" }, action: review }
   - { name: introduces-vulnerability, when: { introduces_vulnerability: "true" }, action: review }

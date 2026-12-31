@@ -379,7 +379,7 @@ impl Ecosystem for Stub {
                 ecosystem: self.id(),
                 name: name.into(),
                 reference: Reference {
-                    version: Some(version.into()),
+                    version: (version != "-").then(|| version.into()),
                     pin: None,
                     pin_source: None,
                     unresolved: false,
@@ -517,6 +517,23 @@ fn a_package_from_elsewhere_is_reviewed_and_named_to_no_source() {
     assert!(fetch.requests().is_empty());
 }
 
+/// OSV answers nothing for such a version, which must not read as clean.
+#[test]
+fn a_transitive_package_without_a_readable_version_is_unknown() {
+    let fetch = answers_with("http/osv", &[]);
+    let (report, _) = run_stub("transitive none -\ntransitive odd 1.x\n", &fetch);
+    for name in ["none", "odd"] {
+        let one = find(&report, name);
+        let want = (Action::Review, "unknown-vulnerabilities");
+        assert_eq!(ruling(&one.finding), want, "{name}");
+        for key in [fact::VULNERABILITIES, fact::MALICIOUS, fact::EXPLOITED] {
+            assert!(matches!(one.facts[key], Fact::Unknown(_)), "{name} {key}");
+        }
+    }
+    assert_eq!(report.summary.advisories_only, 0);
+    assert!(fetch.requests().is_empty());
+}
+
 #[test]
 fn withdrawn_versions_are_reviewed_and_never_proposed() {
     let versions = json!({"1.0.0": true, "1.1.0": false, "1.2.0": true, "1.3.0-rc.1": false});
@@ -530,6 +547,20 @@ fn withdrawn_versions_are_reviewed_and_never_proposed() {
     assert_eq!(proposal.facts[fact::WITHDRAWN], Fact::Bool(false));
     assert!(one.held_back.is_none());
     assert_eq!(skipped, ["taka does not write stub.lock yet"]);
+
+    let config = config::load(&fixtures("config/empty"), None).unwrap();
+    let net = Net {
+        fetch: &fetch,
+        github_api_url: &config.github_api_url,
+        now: "2026-12-28T00:00:00Z".parse().unwrap(),
+        env: &Env::new(),
+    };
+    let checked = engine::check(one.dependency.clone(), &config, &Stub, &net);
+    let want = [
+        (Action::Review, "withdrawn"),
+        (Action::Review, "withdrawn-candidate"),
+    ];
+    assert_eq!(rulings(&checked.dependencies[0]), want);
 
     // A version the registry no longer lists may have been removed for a reason.
     let (report, _) = run_stub("direct left-pad 0.9.0\n", &fetch);

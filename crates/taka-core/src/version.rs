@@ -126,6 +126,14 @@ impl VersionOrder {
         })
     }
 
+    /// A build of a version, such as `2.0+cpu`, has the flaws of that version.
+    pub(crate) fn without_build(self, version: &str) -> &str {
+        match self {
+            VersionOrder::Tag => version,
+            _ => version.split('+').next().unwrap_or(version),
+        }
+    }
+
     fn is_prerelease(self, version: &str) -> bool {
         match self {
             VersionOrder::Tag => false,

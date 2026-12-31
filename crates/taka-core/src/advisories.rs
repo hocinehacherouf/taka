@@ -100,11 +100,7 @@ impl Advisory {
         let Some(version) = exact_version else {
             return false;
         };
-        // A local build of a version, such as `2.0+cpu`, has the flaws of that version.
-        let version = match self.order {
-            VersionOrder::Tag => version,
-            _ => version.split('+').next().unwrap_or(version),
-        };
+        let version = self.order.without_build(version);
         let bare = |v: &str| v.strip_prefix('v').unwrap_or(v).to_string();
         let same = |v: &String| match self.order {
             VersionOrder::Tag => bare(v) == bare(version),
@@ -369,7 +365,8 @@ fn osv_batch_page(
     let query = |(package, token): &(&Package, Option<String>)| {
         let mut query = json!({
             "package": {"ecosystem": package.ecosystem, "name": package.name},
-            "version": package.version,
+            // OSV misses what a record lists by version when a local build follows.
+            "version": package.order.without_build(&package.version),
         });
         if let Some(token) = token {
             query["page_token"] = token.as_str().into();
@@ -392,12 +389,13 @@ fn osv_record(id: &str, net: &Net) -> Result<Value, SourceError> {
     if !made_of(id, "-_:") {
         return Err(SourceError::Unexpected("OSV: unusable record id".into()));
     }
-    get_json(
-        net.fetch,
-        &format!("{OSV_RECORD_URL}/{id}"),
-        vec![],
-        OSV_TTL,
-    )
+    let url = format!("{OSV_RECORD_URL}/{id}");
+    let record = get_json(net.fetch, &url, vec![], OSV_TTL)?;
+    if record["id"] != id {
+        let text = format!("OSV: another record instead of {id}");
+        return Err(SourceError::Unexpected(text));
+    }
+    Ok(record)
 }
 
 /// Says which advisories are exploited, and how likely it is. Best effort: without KEV or
@@ -634,8 +632,12 @@ mod tests {
         };
         let index = json!([
             batch("page_token", json!([{"vulns": [{"id": "MAL-1"}]}])),
+            // Asked for without its local build, as the direct path matches it.
+            batch("\"2.0.0\"", json!([{"vulns": [{"id": "MAL-2"}]}])),
             batch("queries", json!([{"next_page_token": "more"}, {}, {"vulns": [{"id": "../x"}]}])),
             {"method": "GET", "url": format!("{OSV_RECORD_URL}/MAL-1"), "error": "timeout"},
+            {"method": "GET", "url": format!("{OSV_RECORD_URL}/MAL-2"), "status": 200,
+                "body": "{\"id\": \"GHSA-2\"}"},
         ]);
         std::fs::write(dir.path().join("index.json"), index.to_string()).unwrap();
         let package = |name: &str| Package {
@@ -654,6 +656,16 @@ mod tests {
         let clean = &found[&package("b")];
         assert!(clean.advisories.is_empty() && clean.error.is_none());
         assert!(found[&package("c")].error.is_some());
+
+        // A record under another id is not the one asked for.
+        let local = BTreeSet::from([Package {
+            version: "2.0.0+cpu".into(),
+            ..package("d")
+        }]);
+        let found = for_locked(&local, &net(&fetch, &env));
+        let known = found.values().next().unwrap();
+        assert_eq!(known.advisories[0].id, "MAL-2");
+        assert!(known.error.is_some());
     }
 
     #[test]

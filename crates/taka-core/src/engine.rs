@@ -71,6 +71,16 @@ pub fn run(
     }));
     let assessed = in_parallel(&covered, |(dep, ecosystem)| match locked(dep, *ecosystem) {
         Some(package) => assess_locked(dep, config, *ecosystem, net, &known[&package]),
+        None if osv_alone(dep, *ecosystem) => {
+            let unread = Known {
+                error: Some(UNMATCHED.into()),
+                ..Known::default()
+            };
+            Assessed {
+                advisories_only: false,
+                ..assess_locked(dep, config, *ecosystem, net, &unread)
+            }
+        }
         None => assess(dep, config, *ecosystem, net, mode),
     });
     let command = match mode {
@@ -333,17 +343,24 @@ fn withdrawn(
     }
 }
 
-/// The package to look up in the OSV batch, when that is all a dependency is judged from: a
-/// registry document for each transitive package would be too much to ask.
+/// Whether OSV is all a dependency is judged from: a registry document for each transitive
+/// package would be too much to ask.
+fn osv_alone(dep: &Dependency, ecosystem: &dyn Ecosystem) -> bool {
+    dep.transitive && fixed_rule(dep).is_none() && ecosystem.osv_ecosystem().is_some()
+}
+
+/// The package to look up in the OSV batch. `None` too when its version cannot be read: OSV
+/// finding nothing would prove nothing.
 fn locked(dep: &Dependency, ecosystem: &dyn Ecosystem) -> Option<Package> {
-    if !dep.transitive || fixed_rule(dep).is_some() {
+    if !osv_alone(dep, ecosystem) {
         return None;
     }
+    let order = ecosystem.version_order();
     Some(Package {
         ecosystem: ecosystem.osv_ecosystem()?,
-        order: ecosystem.version_order(),
+        order,
         name: dep.name.clone(),
-        version: dep.reference.version.clone()?,
+        version: dep.reference.version.clone().filter(|v| order.reads(v))?,
     })
 }
 

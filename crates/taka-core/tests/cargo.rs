@@ -849,7 +849,7 @@ fn a_paired_entry_keeps_every_declaration() {
     // known.
     type Asked<'a> = Result<&'a [(&'a str, &'a str)], &'a str>;
     type Case<'a> = (&'a [(&'a str, &'a str)], Asked<'a>);
-    let cases: [Case; 13] = [
+    let cases: [Case; 14] = [
         (&[], Ok(&[("a", "1.0"), ("b", ">=1.0")])),
         (
             &[
@@ -863,6 +863,14 @@ fn a_paired_entry_keeps_every_declaration() {
         (&[("Cargo.lock", &ghost)], Err("`ghost`")),
         (&[("Cargo.toml", &patched)], Err("patched")),
         (&[("Cargo.toml", &patched_other)], Err("patched")),
+        // Cargo then takes the locked packages from there, not from the index taka asks.
+        (
+            &[(
+                ".cargo/config.toml",
+                "[source.crates-io]\nreplace-with = \"m\"\n",
+            )],
+            Err("replace crates.io"),
+        ),
         (&[("Cargo.lock", &unused)], Err("unused patch")),
         // One that another locked version of the name answers is listed too.
         (

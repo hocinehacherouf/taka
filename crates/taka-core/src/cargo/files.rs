@@ -583,7 +583,9 @@ pub(super) fn pair(files: &mut [ExtractedFile]) {
         let missing = members.iter().find(|member| {
             away[index].contains(*member) || !bound.is_some_and(|names| names.contains(*member))
         });
-        let incomplete = if unread.iter().any(|u| u.starts_with(dir)) {
+        // One above may be the workspace's and patch it.
+        let above_or_under = |u: &PathBuf| u.starts_with(dir) || dir.starts_with(u);
+        let incomplete = if unread.iter().any(above_or_under) {
             Some("a manifest could not be read".into())
         } else if let Some(member) = missing {
             Some(format!(
@@ -594,6 +596,10 @@ pub(super) fn pair(files: &mut [ExtractedFile]) {
         };
         // Of any package: the graph check does not model them.
         let near = |d: &PathBuf| d.starts_with(dir) || dir.starts_with(d);
+        // The lock keeps the source crates.io, but cargo reads the packages elsewhere.
+        let mirrored = replaced.iter().any(|r| dir.starts_with(r));
+        let incomplete =
+            incomplete.or_else(|| mirrored.then(|| "a configuration may replace crates.io".into()));
         let patched = elsewhere.overrides.iter().any(near);
         let incomplete =
             incomplete.or_else(|| patched.then(|| "a package is patched or replaced".into()));

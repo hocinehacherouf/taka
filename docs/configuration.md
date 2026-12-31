@@ -156,7 +156,7 @@ The reasons include:
 - a Cargo update that `Cargo.lock` alone cannot take, with the cargo command that does it
   (see [Writing `Cargo.lock`](../README.md#writing-cargolock)), and one of a dependency
   without a lock file;
-- two updates that change the same line, or that are not safe together: the first is kept;
+- two updates of one lock file that are not safe together: the first is kept;
 - any update of an npm, pnpm, pip or uv dependency: taka does not write these files yet;
 - an action to pin whose version does not start with `v`: taka only reads `# v…`
   comments, so the next scan would lose the version.

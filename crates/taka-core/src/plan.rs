@@ -330,15 +330,7 @@ pub fn build(
     let mut texts = BTreeMap::new();
     for update in updates {
         let dep = update.dep;
-        match lock_edit(
-            root,
-            &update,
-            &mut sources,
-            &mut texts,
-            &edits,
-            ecosystems,
-            net,
-        ) {
+        match lock_edit(root, &update, &mut sources, &mut texts, ecosystems, net) {
             Ok((edit, hashes)) => {
                 files.extend(hashes);
                 edits.push(edit);
@@ -404,7 +396,6 @@ fn lock_edit(
     update: &Update,
     sources: &mut BTreeMap<String, Source>,
     texts: &mut BTreeMap<String, String>,
-    edits: &[Edit],
     ecosystems: &[&dyn Ecosystem],
     net: &Net,
 ) -> Result<(Edit, Vec<(String, String)>), String> {
@@ -460,13 +451,6 @@ fn lock_edit(
         verdict: proposal.verdict.action,
         accepted: update.accepted,
     };
-    let mut changed = edits
-        .iter()
-        .filter(|e| e.path == edit.path)
-        .flat_map(lines_of);
-    if changed.any(|line| lines_of(&edit).any(|own| own == line)) {
-        return Err("another update changes the same line".into());
-    }
     *text = rewritten(ecosystems, &edit.path, text, &[&edit])?;
     Ok((edit, hashes))
 }

@@ -1049,25 +1049,19 @@ fn holds<'a>(lock: &'a Lock, known: &Known, id: &'a Id) -> &'a Id {
     fixed.get(before).copied().unwrap_or(id)
 }
 
-/// Puts `old` back in `after`, with those from crates.io that named it and still admit it.
-fn stay(lock: &Lock, now: &Known, old: &Id, moves: &BTreeMap<Id, Id>, after: &mut Lock) {
+/// Puts `old` back in `after`, with those from crates.io that named it.
+fn stay(lock: &Lock, old: &Id, moves: &BTreeMap<Id, Id>, after: &mut Lock) {
     let moved = |id: &Id| moves.get(id).unwrap_or(id).clone();
-    let new = moved(old);
     for (id, entry) in &lock.packages {
         if id == old {
             let mut entry = entry.clone();
             entry.dependencies = entry.dependencies.iter().map(moved).collect();
             after.packages.insert(old.clone(), entry);
-        } else if id.listed() && entry.dependencies.contains(old) {
-            let id = moved(id);
-            let needs = now.packages.get(&id).into_iter();
-            let mut needs = needs.flat_map(|package| &package.dependencies);
-            if needs.any(|needs| now.fits(needs, old))
-                && let Some(entry) = after.packages.get_mut(&id)
-            {
-                entry.dependencies.remove(&new);
-                entry.dependencies.insert(old.clone());
-            }
+        } else if id.listed()
+            && entry.dependencies.contains(old)
+            && let Some(entry) = after.packages.get_mut(&moved(id))
+        {
+            entry.dependencies.insert(old.clone());
         }
     }
 }
@@ -1158,7 +1152,7 @@ pub(super) fn solve(
             && !after.packages.contains_key(old)
             && !unmet.1.wants.as_ref().is_some_and(|w| w.matches(&new));
         if stays {
-            stay(lock, &now, old, &moves, &mut after);
+            stay(lock, old, &moves, &mut after);
             continue;
         }
         let locked = now.fitting(unmet.1, after.packages.keys());

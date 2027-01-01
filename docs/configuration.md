@@ -116,14 +116,39 @@ cannot resolve, such as `${BASE}`, is `review` (`unresolved-reference`).
 
 For an image or an action, a candidate is a newer tag of the same format: as many number
 parts and the same suffix. For a package, it is a newer version that is not withdrawn (a
-pre-release only when one is in use). Transitive packages get no candidate: only their
-`vulnerabilities`, `malicious`, `exploited` and `pinned` facts are assessed. A crate of a project
-with a lock file has one more condition: its
+pre-release only when one is in use). Of a transitive package only the `vulnerabilities`,
+`malicious`, `exploited` and `pinned` facts of the version in use are assessed, and it gets no
+candidate, except a [vulnerable one of a Cargo lock file](#fixes-of-transitive-packages). A crate
+of a project with a lock file has one more condition: its
 [`rust-version`](../README.md#the-rust-version) must be allowed by the project's. At most 20 are judged per dependency, newest first;
 when the requirements in `Cargo.toml` admit none of those, up to 20 older ones that they admit are
 judged too. With the presets, a candidate
 that is itself known to be exploited is `block`; one that keeps a known vulnerability of the
 version in use, not exploited, can be allowed, and the report shows how many it has.
+
+### Fixes of transitive packages
+
+In `plan`, a crates.io package of a Cargo lock file that no manifest declares and that has an
+advisory gets candidates of its own: the newer versions of its semver range that are not yanked and
+leave strictly fewer advisories than the one in use. They are ordered by how many they leave, then
+from the lowest, and the first that the rules allow is the proposal. At most 20 are judged, and one
+fix moves or adds at most 20 other packages. See
+[Vulnerable transitive packages](../README.md#vulnerable-transitive-packages).
+
+In the report, such a package has:
+
+- `proposal`, and `held_back` when the version that leaves the fewest advisories is not allowed and
+  the proposal leaves more;
+- `newer_rust` when the version that leaves the fewest needs a newer Rust than the project declares
+  and the proposal, if any, leaves more;
+- `unfixed`, the reason, when there is no version to show: the fix is in another range, no newer
+  version that can be proposed is known to fix it, the checksum in `Cargo.lock` is not that of
+  crates.io, or the fix could not be looked for (a source failed, which is also an error);
+- `locked`, only with a `proposal` or a `held_back`.
+
+A fix that has a version but cannot be written is in `skipped`, like a direct update.
+`summary.proposals` counts the fixes. A package that one member declares and another only needs is
+a direct dependency.
 
 ## Update types
 
@@ -146,10 +171,14 @@ The plan is the `plan` field of the JSON report: `files` (with their SHA-256), `
 entry's `name` line, which does not change. Its `requirements`, absent when none changes, are the
 manifest lines that change with it, each with `path`, `line`, `before` and `after` (see
 [Writing `Cargo.lock`](../README.md#writing-cargolock)). `lock.kept` is `true` when the version
-updated stays beside the new one. Its `lock` names, as `name version`, the packages the
+updated stays beside the new one. A fix of a transitive package has neither. Its `lock` names, as
+`name version`, the packages the
 entry depends on from now on (`added`), those it no longer does (`dropped`) and the entries that go
 (`removed`); `files` then has every manifest the lock file covers too. The terminal report ends
 with `Plan: N edits in M files`, which counts the files that are written.
+
+The edits of a lock file are in the order they were made, which is the order `apply` takes them:
+the direct updates, then the fixes of transitive packages. Those of other files are by line.
 
 The other entries that change are in `lock.entries`, sorted by name and version, each with:
 
@@ -180,7 +209,8 @@ proposal does not. `newest` and the libyears count every version, whatever Rust 
 
 Only `allow` updates become edits. `--accept <NAME>`, repeatable, also takes the newest
 candidate of that dependency when its verdict is `review`; the name is the one the report
-shows (`docker.io/library/nginx`, `actions/checkout`), and an unknown one is an error.
+shows (`docker.io/library/nginx`, `actions/checkout`), and an unknown one is an error. It also takes
+the reviewed fix (`held_back`) of every transitive package of that name.
 `wait` and `block` never become edits.
 
 ### What a plan leaves out
@@ -199,7 +229,8 @@ The reasons include:
   is not the reference);
 - two dependencies share the line: neither is edited;
 - a Cargo update that taka cannot write, with the cargo command to run when there is one to
-  propose (never to another range), and one of a dependency without a lock file
+  propose (never to another range, never for a transitive package), and one of a dependency
+  without a lock file
   (see [Writing `Cargo.lock`](../README.md#writing-cargolock));
 - a requirement that holds the version on purpose (`=`, `~`, `<`, `>`, a list, a wildcard) or
   whose text taka does not rewrite;
@@ -231,8 +262,8 @@ It also refuses:
   is ignored by `ignore.paths`, or is not a file an enabled ecosystem reads;
 - an edit whose verdict is not `allow`, or `review` with `accepted`;
 - an update of a lock file whose `lock` is not what taka computes from the file, that
-  is of a transitive package, or `lock` on another kind of edit, or line edits and lock file
-  updates in one file;
+  takes a transitive package to another range (a pre-release only of the same version), or
+  `lock` on another kind of edit, or line edits and lock file updates in one file;
 - `requirements` that are not those taka recomputes from the manifests the plan lists (another
   text, a line missing or added), a lock file update that no listed manifest declares, and
   `requirements` on another kind of edit;
@@ -250,6 +281,9 @@ It also refuses:
 
 `apply` reads the configuration only to know which ecosystems are enabled, which must be
 pinned and which paths are ignored. It does not look at git: nothing is committed.
+
+`apply` cannot tell that a transitive package is vulnerable: a hand-edited plan can move one that
+has no advisory, within its range. Trust a plan file as you would a pull request.
 
 It checks only the files the plan lists: it does not look for a lock file or a manifest that the
 plan leaves out, nor repeat the check of the other lock files.

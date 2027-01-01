@@ -48,11 +48,47 @@ index. About 9 in 10 of the updates that `Cargo.toml` already allows, and whose 
 policy allows, are written, in a project with no package from git, from another registry or from a
 path outside the workspace.
 
+#### Vulnerable transitive packages
+
+For a crates.io package that no manifest declares and that has an advisory, `plan` proposes a
+version of its own semver range that leaves strictly fewer advisories and that the policy allows:
+among those, one that leaves the fewest, then the lowest of them, where a declared dependency gets
+the newest. The smallest move is the smallest exposure. It is judged like a direct dependency, by
+the same rules, cooldown and `rust-version` included. The version proposed can still have
+advisories when it has fewer: the report shows those that stay.
+
+A transitive package without an advisory, or with only `unmaintained` or `notice` ones, which no
+version fixes, is never updated for its own sake. Other packages move only when a fix needs it, at
+most 20 for one fix, each judged. The direct updates come first in the plan, so that none is lost
+to a fix.
+
+Nothing is written, and the report says why (`no fix`, a held back or newer Rust version, or a line
+of what the plan left out), when:
+
+- the fix is only in another range: a package that needs this one must change, and taka does not
+  move it;
+- no newer version that can be proposed is known to fix it;
+- every better version needs a newer Rust, is in its cooldown or is not allowed for another reason;
+- another package holds it, a package not from crates.io may need it, more than 20 other packages
+  would move, or a manifest was not read;
+- the checksum in `Cargo.lock` is not that of crates.io;
+- only a line of `[workspace.dependencies]` that no member uses names it.
+
+No cargo command is printed for a transitive package. Each vulnerable name costs an index file, an
+OSV query and the EPSS scores of what that answers. No name of a package from git, from a path or
+from another registry is sent.
+
+Measured on 224 projects under the default policy: `plan` writes 1,194 such fixes beside 3,538
+direct edits. Of 1,654 vulnerable transitive entries with a fix in their range, the direct updates
+alone leave 1,520 on the vulnerable version; with the fixes, 219 stay there. Real cargo 1.100.1
+judged every `Cargo.lock`: none went from accepted to refused.
+
 #### The `rust-version`
 
-The version proposed is the newest that the lowest `rust-version` declared by the members of the
-workspace allows; a package taken from a path outside of them does not count, as for cargo. This is stricter than cargo, which prefers such a version only with resolver 3,
-and takes a newer one when none fits. A version that declares no Rust fits,
+The version proposed for a declared dependency is the newest that the lowest `rust-version`
+declared by the members of the workspace allows; a package taken from a path outside of them does
+not count, as for cargo. This is stricter than cargo, which prefers such a version only with
+resolver 3, and takes a newer one when none fits. A version that declares no Rust fits,
 `resolver.incompatible-rust-versions` is not read, and without a `rust-version` nothing is left out.
 
 The newest version left out for its Rust, when it is newer than the proposal, is shown with the
@@ -97,10 +133,6 @@ exploited vulnerability that the preset allows is written, unless the exploited 
 in the lock file beside the new one; it then needs `--accept <name>`. taka does not see that a
 crate was renamed between two majors, that some crates must move together, or a comment such as
 "do not update".
-
-Measured on 224 projects: 4,329 edits with every version allowed and 3,534 under the default
-policy, against 3,864 and 3,210 when a version needing a newer Rust was proposed and then left out.
-Real cargo refused none of the lock files that it accepted before the update.
 
 The promise is this: if cargo accepts the manifests and the lock file before the update, it accepts
 them after (the other lock files of a repository are covered only as said above). taka
@@ -178,8 +210,10 @@ also cannot know that a new version was yanked after the plan was made.
 ### Limits of the package managers
 
 - **Transitive packages are checked against advisories only** (vulnerable, malicious,
-  exploited). A yanked or deprecated one is not flagged, its age is not checked and no
-  update is proposed for it.
+  exploited). A yanked or deprecated one is not flagged, and the age of the version in use is not
+  checked. No update is proposed for one of npm, pnpm, pip or uv, and for Cargo only a
+  [fix](#vulnerable-transitive-packages). A vulnerable Cargo package that only an unused
+  `[workspace.dependencies]` line names is not fixed.
 - **Nothing is written for npm, pnpm, pip or uv.** `apply` leaves their updates out.
 - **A private package name can be sent to the public registry and to OSV** when its registry
   is set outside the scanned directory, and the lock file does not say where the package
@@ -194,7 +228,8 @@ also cannot know that a new version was yanked after the plan was made.
 - A package from git, a URL, a path outside the scanned directory or another registry, or
   under a Cargo `paths` override, is not judged: it is `review` (`source-not-assessed`). So is a
   direct Cargo dependency whose locked checksum is not that of crates.io; that entry is then not
-  looked up in OSV. The checksum is compared for direct dependencies only.
+  looked up in OSV. That of a transitive package is compared only when `plan` looks for a fix:
+  with another checksum, none is proposed and OSV is not asked about it by name again.
 - When a configuration replaces crates.io, taka trusts `Cargo.lock`: cargo requires a replacement
   to hold only crates.io's crates. A private crate served by such a mirror is locked as if from
   crates.io, so its name is sent to index.crates.io and OSV. Give private crates their own registry
@@ -271,7 +306,8 @@ tj-actions/changed-files  v45.0.0  .github/workflows/ci.yml:7
 
 For `scan` and `plan`, exit code `1` means an error, including a source that could not
 be reached. Otherwise it is `0`, unless `--exit-code` is given: `3` when a version in use
-is `review` or `block`, else `2` when `plan` shows an update, even one held back or that needs
+is `review` or `block`, else `2` when `plan` shows an update, a
+[transitive fix](#vulnerable-transitive-packages) included, even one held back or that needs
 a newer Rust, else `0`.
 
 ## Apply updates

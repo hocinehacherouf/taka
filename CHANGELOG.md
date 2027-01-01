@@ -5,6 +5,19 @@ Each breaking change is listed here.
 
 ## Unreleased
 
+- `plan` proposes, and `plan` and `apply` write, the fix of a vulnerable transitive crates.io
+  package of a Cargo lock file: a version of its own semver range that leaves fewer advisories, the
+  lowest of those that leave the fewest. The direct updates come first. `apply` now accepts a
+  transitive package within its range.
+- A dependency of the report of `plan` has `unfixed` when it is such a package and there is no
+  version to show, with the reason. `summary.proposals` counts the fixes, and `--accept` takes the
+  reviewed fix of that name.
+- With a policy that allows a vulnerable version in use, `--exit-code` can now give `2` for such a
+  fix.
+- `plan` asks more of its sources for these fixes (an index file, an OSV query and EPSS scores per
+  vulnerable name), and one that fails is an error (exit code `1`).
+- An advisory that spells a crate with `_` now matches the crate locked with `-`, and the reverse,
+  as crates.io takes them for the same crate.
 - For a crate of a project with a lock file that declares a `rust-version`, `plan` proposes the
   newest version that it allows, instead of proposing a newer one and leaving it out. The newer one
   is in the report as `newer_rust`, with the advisories it fixes, and `--accept` does not take it.
@@ -19,7 +32,8 @@ Each breaking change is listed here.
   the files written when a failure left the others as they were.
 - `scan`, `plan` and `check` read Cargo, npm, pnpm, pip and uv projects. The ecosystems
   `cargo`, `npm` and `pypi` are enabled by default. Locked transitive packages are checked
-  against advisories only. `apply` does not write the files of npm, pnpm, pip or uv yet.
+  against advisories only (`plan` also fixes the vulnerable ones of Cargo, above). `apply` does
+  not write the files of npm, pnpm, pip or uv yet.
 - `plan` and `apply` write `Cargo.lock`. Packages
   may move within their range, be added (at most 20 in all for one update) or be removed. Only a
   version that `check` allows enters, whatever `--accept` says. The whole lock file is checked

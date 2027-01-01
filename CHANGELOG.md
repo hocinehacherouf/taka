@@ -11,7 +11,10 @@ Each breaking change is listed here.
 - `plan` and `apply` write `Cargo.lock` for updates that the requirement already allows. Packages
   may move within their range, be added (at most 20 in all for one update) or be removed. Only a
   version that `check` allows enters, whatever `--accept` says. The whole lock file is checked
-  against the manifests and the crates.io index. A plan edit of a lock file has `lock`: the
+  against the manifests and the crates.io index: if cargo accepts it before, it accepts it after.
+  Projects with packages from git, from another registry or from a path outside the workspace, and
+  with a `[patch.crates-io]`, are written too: taka fetches none of them and changes nothing they may
+  need. Their names are sent to no service. A plan edit of a lock file has `lock`: the
   dependencies the updated entry gains and loses, the other entries that change and the packages
   removed. The report lists the entering versions in `entering`, and a Cargo dependency paired with
   a lock file has `locked`.

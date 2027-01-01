@@ -28,7 +28,12 @@ reference written with a variable or `${{ … }}` is reported as unresolved.
 The files of Cargo, npm, pnpm, pip and uv projects, and what is not read, are listed in the
 [README](../README.md#supported-managers). Their ids are `cargo`, `npm` (npm and pnpm) and
 `pypi` (pip and uv). A package from anywhere but the public registry of its ecosystem is
-`review` (`source-not-assessed`); no rule changes that.
+`review` (`source-not-assessed`); no rule changes that. For Cargo this is also:
+
+- a direct dependency whose checksum in `Cargo.lock` is not the one crates.io lists for that
+  version: no update is proposed and OSV is not asked about it;
+- a declaration of a name that `[patch]` or `[replace]` replaces, even with a path inside the
+  project.
 
 The lock files of these package managers are read up to 32 MiB, every other file up to 1 MiB:
 a larger one is an error in the report. Symbolic links are not followed: a linked file is an
@@ -179,6 +184,11 @@ The reasons include:
   a requirement in `Cargo.toml` keeps the version out, the file and requirement to change first
   (see [Writing `Cargo.lock`](../README.md#writing-cargolock)), and one of a dependency
   without a lock file;
+- a Cargo update beside a package from git, from another registry or from a path outside the
+  workspace, whose requirements taka does not know: the package to update or one that would have to
+  move may be needed by it, it would be asked other features, a `links` library would come in that it
+  may link too, or a dependency is met by no locked package and is patched or not from crates.io;
+- a Cargo update of a name that `[patch]` provides;
 - an update of a lock file that an earlier one has already made ("moves it to" a version) or
   removes, or no longer leaves possible;
 - any update of an npm, pnpm, pip or uv dependency: taka does not write these files yet;
@@ -207,6 +217,8 @@ It also refuses:
   hexadecimal characters (or one while its version stays), adds a version already locked or a
   second one of a range, adds a package that nothing needs, or does not give back the same
   `lock` once applied;
+- an update of `Cargo.lock` that updates, moves or removes a package that one from git or another
+  registry reaches (`may be needed by a package not from crates.io`);
 - an edit that does not match its file, is not a plain version and pin, would drop a
   pin written in the file or required by `pin`, or gives a file that does not read back
   as the plan says;

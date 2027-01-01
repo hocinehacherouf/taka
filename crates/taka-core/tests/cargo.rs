@@ -1838,9 +1838,12 @@ fn apply_writes_a_transitive_package_in_its_range() {
     let (repo, good) = golden_requirement("transitive", &[""]);
     let lock = read(repo.path(), "Cargo.lock");
     type Case = (&'static str, fn(&mut Plan));
-    let cases: [Case; 4] = [
+    let cases: [Case; 5] = [
         ("is not in the range of 1.11.0", |p| {
             p.edits[0].version = "2.0.0".into()
+        }),
+        ("is not in the range of 1.11.0", |p| {
+            p.edits[0].version = "1.12.0-rc.1".into()
         }),
         // Beside the new one.
         ("in the range of", |p| {

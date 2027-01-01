@@ -185,12 +185,18 @@ pub(crate) fn also_locked(manifests: &[(&Path, &str)], other: &str) -> Option<St
     names.find(|name| taken.contains(name))
 }
 
+/// Whether what admits `old` can admit `new`. No requirement that a stable version meets admits a
+/// pre-release of another version.
+fn same_range(old: &semver::Version, new: &semver::Version) -> bool {
+    range(old) == range(new) && (new.pre.is_empty() || !old.pre.is_empty())
+}
+
 /// `why` taka does not write the update, and the command that does it if its range stays.
 fn with_command(dep: &Dependency, version: &str, why: String) -> String {
     let old = dep.reference.version.as_deref().unwrap_or_default();
     // No command from a name or version that could be more than that in a shell.
-    let range_of = |v: &str| semver::Version::parse(v).ok().map(|v| range(&v));
-    let same = range_of(old).is_some_and(|old| range_of(version) == Some(old));
+    let versions = (semver::Version::parse(old), semver::Version::parse(version));
+    let same = matches!(&versions, (Ok(old), Ok(new)) if same_range(old, new));
     if !is_crate_name(&dep.name) || !same {
         return why;
     }
@@ -435,7 +441,7 @@ impl Ecosystem for Cargo {
             let old = dep.reference.version.as_deref().unwrap_or_default();
             let old = lock.entry(&dep.name, old)?;
             // No requirement that taka writes could admit another range.
-            if dep.transitive && range(&lock::version_of(version)?) != range(&old.version) {
+            if dep.transitive && !same_range(&old.version, &lock::version_of(version)?) {
                 return Err(format!(
                     "{version} is not in the range of {}, and a package that needs {} must change for that",
                     old.version, dep.name

@@ -37,7 +37,8 @@ struct Cli {
     /// Answer from the cache only.
     #[arg(long, global = true)]
     offline: bool,
-    /// Exit with 3 on a block or review finding, 2 on a proposed or held-back update.
+    /// Exit with 3 on a block or review finding, 2 on an update, even one held back or that needs
+    /// a newer Rust.
     #[arg(long, global = true)]
     exit_code: bool,
     /// Also write the log, at debug level, to this file.

@@ -260,7 +260,8 @@ tj-actions/changed-files  v45.0.0  .github/workflows/ci.yml:7
 
 For `scan` and `plan`, exit code `1` means an error, including a source that could not
 be reached. Otherwise it is `0`, unless `--exit-code` is given: `3` when a version in use
-is `review` or `block`, else `2` when `plan` shows an update, else `0`.
+is `review` or `block`, else `2` when `plan` shows an update, even one held back or that needs
+a newer Rust, else `0`.
 
 ## Apply updates
 

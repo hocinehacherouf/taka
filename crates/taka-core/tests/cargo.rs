@@ -2042,6 +2042,34 @@ fn two_breaking_updates_share_a_line() {
     }
 }
 
+/// `fuzz` is a project of its own that takes `app` by its path, and locks what `app` needs.
+#[test]
+fn a_requirement_that_another_lock_file_follows_is_left() {
+    let repo = hand_made(&["p"], &[("p", &[])]);
+    let fuzz = repo.path().join("fuzz");
+    fs::create_dir(&fuzz).unwrap();
+    let manifest = "[package]\nname = \"fuzz\"\nversion = \"0.1.0\"\n\n\
+                    [dependencies]\napp = { path = \"..\" }\n\n[workspace]\n";
+    fs::write(fuzz.join("Cargo.toml"), manifest).unwrap();
+    let lock = lock_file(&[
+        block("app", "0.1.0", "", &["p"]),
+        block("fuzz", "0.1.0", "", &["app"]),
+        block("p", "1.0.0", "b", &[]),
+    ]);
+    fs::write(fuzz.join("Cargo.lock"), lock).unwrap();
+    let lines = ["1.0.0", "1.0.1", "2.0.0"].map(|version| ("p", version, json!([])));
+    let why = "`app` is also locked in fuzz/Cargo.lock, which would no longer match its manifest";
+    for (version, left) in [("2.0.0", Some(why)), ("1.0.1", None)] {
+        let mut report = all_proposed(repo.path(), version);
+        let fetch = hand_index(&lines, &[]);
+        let plan = planned(repo.path(), &fetch, Some(&mut report), &[]);
+        assert_eq!(plan.edits.is_empty(), left.is_some(), "{:?}", plan.edits);
+        let mut skipped = plan.skipped.iter();
+        let of_app = skipped.find(|one| one.path.as_deref() == Some("Cargo.toml"));
+        assert_eq!(of_app.map(|one| &*one.reason), left);
+    }
+}
+
 /// From git, another registry or a `[patch]`, one of them to a path inside the project.
 #[test]
 fn no_name_from_elsewhere_is_sent() {

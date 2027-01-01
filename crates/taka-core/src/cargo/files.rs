@@ -483,7 +483,7 @@ pub(super) fn replaces_crates_io(content: &str) -> Result<bool, String> {
     Ok(source.is_some() || may_override(content))
 }
 
-fn package_name(content: &str) -> Option<String> {
+pub(super) fn package_name(content: &str) -> Option<String> {
     let manifest: toml::Table = toml_document(content).ok()?;
     let name = manifest.get("package")?.get("name")?;
     name.as_str().map(String::from)
@@ -554,7 +554,7 @@ impl Listed {
 
 /// The names of the packages a lock file has no source for, its workspace, and whether it
 /// lists a patch it does not use.
-fn members(content: &str) -> (BTreeSet<String>, bool) {
+pub(super) fn members(content: &str) -> (BTreeSet<String>, bool) {
     let Ok(lock) = toml_document::<Lock>(content) else {
         return Default::default();
     };

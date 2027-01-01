@@ -704,6 +704,23 @@ fn lock_edit(
         return Err("a transitive package is not updated".into());
     }
     let requirements = ecosystem.requirements(dep, &proposal.version, &manifests)?;
+    if !requirements.is_empty() {
+        // Another project that takes a package of this one by its path locks what it requires.
+        let places = run.dependencies.iter().map(|one| &one.dependency);
+        let places = places.filter(|one| one.ecosystem == dep.ecosystem);
+        let paths = places.filter_map(|one| slashed(&place(one)?.path));
+        let locks: BTreeSet<String> = paths
+            .filter(|other| *other != path && cargo::is_lock(other))
+            .collect();
+        for lock in locks {
+            let (other, _) = cached(&mut run.sources, root, &lock, ecosystems).clone()?;
+            if let Some(name) = cargo::also_locked(&manifests, &other) {
+                return Err(format!(
+                    "`{name}` is also locked in {lock}, which would no longer match its manifest"
+                ));
+            }
+        }
+    }
     let mut manifests_after = Vec::new();
     for (manifest, text) in &manifests {
         let changes = requirements.iter();

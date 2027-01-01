@@ -173,6 +173,18 @@ pub(crate) fn writable(dep: &Dependency, version: &str, lock: &str) -> Result<()
     Ok(())
 }
 
+pub(crate) fn is_lock(path: &str) -> bool {
+    Path::new(path).ends_with(files::LOCK)
+}
+
+/// The first package of `manifests` that the lock file `other` takes from a path, by its name.
+pub(crate) fn also_locked(manifests: &[(&Path, &str)], other: &str) -> Option<String> {
+    let (taken, _) = files::members(other);
+    let names = manifests.iter();
+    let mut names = names.filter_map(|(_, content)| files::package_name(content));
+    names.find(|name| taken.contains(name))
+}
+
 /// `why` taka does not write the update, and the command that does it if its range stays.
 fn with_command(dep: &Dependency, version: &str, why: String) -> String {
     let old = dep.reference.version.as_deref().unwrap_or_default();

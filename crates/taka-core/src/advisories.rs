@@ -7,6 +7,7 @@ use std::time::Duration;
 use jiff::tz::TimeZone;
 use serde_json::{Value, json};
 
+use crate::cargo::crate_key;
 use crate::ecosystem::Net;
 use crate::engine::in_parallel;
 use crate::fetch::{Method, Request, SourceError, get_json, send_json};
@@ -141,6 +142,7 @@ fn parse_package(
 ) -> Option<Advisory> {
     let same = |found: &str| match order {
         VersionOrder::Pep440 => pypi::normalise(found) == pypi::normalise(name),
+        _ if ecosystem == "crates.io" => crate_key(found) == crate_key(name),
         _ => found == name,
     };
     parse_affected(record, order, |package| {
@@ -634,20 +636,23 @@ mod tests {
             {"package": {"ecosystem": "PyPI", "name": "A_b"}, "versions": ["3.0"], "ranges": [
                 {"type": "ECOSYSTEM", "events": [{"introduced": "0"}, {"last_affected": "1.0"}]},
             ]},
+            {"package": {"ecosystem": "crates.io", "name": "a_b"}, "versions": ["1.0.0"]},
         ]});
-        for (ecosystem, order, version, want) in [
-            ("npm", Semver, "1.9.0", true),
-            ("npm", Semver, "1.10.0-rc.1", true),
-            ("npm", Semver, "1.10.0", false),
-            ("npm", Semver, "1.0.0-rc.1", false),
+        for (ecosystem, name, order, version, want) in [
+            ("npm", "a.b", Semver, "1.9.0", true),
+            ("npm", "a.b", Semver, "1.10.0-rc.1", true),
+            ("npm", "a.b", Semver, "1.10.0", false),
+            ("npm", "a.b", Semver, "1.0.0-rc.1", false),
             // Affected in the other ecosystem only.
-            ("npm", Semver, "3.0.0", false),
-            ("PyPI", Pep440, "0.dev1", true),
-            ("PyPI", Pep440, "1.0.0+cpu", true),
-            ("PyPI", Pep440, "1.0.post1", false),
-            ("PyPI", Pep440, "3.0.0", true),
+            ("npm", "a.b", Semver, "3.0.0", false),
+            // crates.io takes `a_b` for the crate `a-b`.
+            ("crates.io", "a-b", Semver, "1.0.0", true),
+            ("PyPI", "a.b", Pep440, "0.dev1", true),
+            ("PyPI", "a.b", Pep440, "1.0.0+cpu", true),
+            ("PyPI", "a.b", Pep440, "1.0.post1", false),
+            ("PyPI", "a.b", Pep440, "3.0.0", true),
         ] {
-            let advisory = parse_package(&record, ecosystem, "a.b", order).unwrap();
+            let advisory = parse_package(&record, ecosystem, name, order).unwrap();
             assert_eq!(advisory.affects(Some(version), None), want, "{version}");
         }
     }

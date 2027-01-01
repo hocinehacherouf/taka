@@ -23,6 +23,8 @@ use crate::policy::Action;
 use crate::report::ReportError;
 use crate::version::{VersionOrder, same_range};
 
+pub(crate) use files::crate_key;
+
 const INDEX_HOST: &str = "index.crates.io";
 const INDEX_TTL: Duration = Duration::from_secs(3600);
 

@@ -563,7 +563,7 @@ pub(super) fn members(content: &str) -> (BTreeSet<String>, bool) {
 }
 
 /// Cargo takes `a_b` for the crate `a-b`.
-pub(super) fn crate_key(name: &str) -> String {
+pub(crate) fn crate_key(name: &str) -> String {
     name.replace('_', "-")
 }
 

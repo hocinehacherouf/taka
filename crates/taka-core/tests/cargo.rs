@@ -1998,6 +1998,17 @@ fn the_newest_version_the_rust_version_allows_is_proposed() {
             edits: &["2.0.0"],
             ..case("a fitting major", vec![fits("2.0.0"), newer("3.0.0")])
         },
+        // Not the newest of all, which fits but is a major.
+        Case {
+            vulnerable: true,
+            proposal: Some("1.0.1"),
+            held_back: Some(("2.0.0", Action::Review)),
+            edits: &["1.0.1"],
+            ..case(
+                "one between that does not fit",
+                vec![fits("1.0.1"), newer("1.0.2"), fits("2.0.0")],
+            )
+        },
         Case {
             accept: &["p"],
             ..case("nothing fits", vec![newer("1.0.2")])

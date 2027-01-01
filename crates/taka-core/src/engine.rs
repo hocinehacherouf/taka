@@ -402,9 +402,8 @@ fn assess(
     let usable: Vec<&Release> = (newer.iter().copied())
         .filter(|release| release.unusable.is_none())
         .collect();
-    let too_new = newer.first().and_then(|r| Some((*r, r.unusable.clone()?)));
     let first_date = match usable.first() {
-        Some(first) if judged && too_new.is_some() => {
+        Some(first) if judged && newer.first().is_some_and(|r| r.unusable.is_some()) => {
             noted(ecosystem.date(dep, &first.version, net), &mut errors)
         }
         _ => newest_date.clone(),
@@ -423,8 +422,14 @@ fn assess(
                 errors: &mut errors,
             };
             let (proposal, held_back) = judge.propose(&usable, &first_date, &release_date);
+            // The newest left out for its Rust, if newer than what is proposed.
+            let proposed = proposal.as_ref().map(|one| one.version.as_str());
+            let above = (newer.iter()).take_while(|r| Some(r.version.as_str()) != proposed);
+            let too_new = above.filter_map(|r| Some((*r, r.unusable.clone()?))).next();
             let newer_rust = too_new.map(|(release, reason)| {
-                let mut left_out = judge.judge(release, judge.kind(release), &newest_date);
+                let date = ecosystem.date(dep, &release.version, net);
+                let date = noted(date, judge.errors);
+                let mut left_out = judge.judge(release, judge.kind(release), &date);
                 if let Some(proposal) = &proposal {
                     left_out.fixes.retain(|id| !proposal.fixes.contains(id));
                 }

@@ -62,7 +62,8 @@ pub struct DependencyReport {
     pub proposal: Option<Proposal>,
     /// The newest candidate, when it is not the proposal.
     pub held_back: Option<Proposal>,
-    /// The newest version, when the project's Rust is too old for it. Only `plan` answers.
+    /// The newest version newer than the proposal that the project's Rust is too old for. Only
+    /// `plan` answers.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub newer_rust: Option<NewerRust>,
     pub candidates_capped: bool,

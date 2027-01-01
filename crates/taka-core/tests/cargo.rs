@@ -1788,6 +1788,13 @@ fn another_checksum_than_crates_io_is_reviewed() {
         Some("the checksum in Cargo.lock is not that of crates.io")
     );
     assert!(p.proposal.is_none() && p.held_back.is_none());
+    // The same from `check`, which finds it out by itself.
+    let found = Dependency {
+        foreign: None,
+        ..p.dependency.clone()
+    };
+    let checked = engine::check(found, &config, &cargo, &net);
+    assert_eq!(checked.dependencies[0].verdict(), &p.finding);
     // OSV was told `q` only.
     let sent = fetch.requests();
     let osv = sent.iter().filter(|r| r.url.contains("osv.dev"));

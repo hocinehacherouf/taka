@@ -214,8 +214,8 @@ pub fn check(dep: Dependency, config: &Config, ecosystem: &dyn Ecosystem, net: &
             one.libyears = None;
         }
     }
-    // An unresolved reference was not assessed: its verdict stands.
-    if fixed_rule(&dep).is_none() {
+    // What was not assessed keeps its verdict. `assess` may have found that out by itself.
+    if fixed_rule(&report.dependency).is_none() {
         // There is no file to pin it in.
         report.facts.insert(fact::PINNED, Fact::NotApplicable);
         report.finding = evaluate(&config.rules, Scope::Current, &dep, &report.facts);

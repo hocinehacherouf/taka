@@ -75,7 +75,7 @@ enum Command {
         #[arg(long, value_name = "NAME")]
         accept: Vec<String>,
     },
-    /// Write the edits of a plan, all of them or none. No network.
+    /// Write the edits of a plan, once all of them are checked. No network.
     Apply {
         /// A file written by `plan --out`.
         plan: PathBuf,

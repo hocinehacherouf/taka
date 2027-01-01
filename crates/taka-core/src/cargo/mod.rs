@@ -428,32 +428,26 @@ impl Ecosystem for Cargo {
             return Err(cargo(files::FOREIGN.into()));
         }
         let lock = lock::Lock::read(lock).map_err(cargo)?;
-        // The search asks the index for every package with a source.
-        if lock.packages.keys().any(lock::Id::elsewhere) {
-            let why = format!("the lock file has a package {}", files::FOREIGN);
-            return Err(cargo(why));
-        }
         let old = dep.reference.version.as_deref().unwrap_or_default();
         let old = lock.entry(&dep.name, old).map_err(cargo)?;
         let root = entry.at.path.parent().unwrap_or(Path::new(""));
         let members = graph::members(root, manifests).map_err(cargo)?;
-        let (registry, path): (Vec<_>, Vec<_>) =
-            lock.packages.keys().partition(|id| id.source.is_some());
-        let own: Result<Vec<_>, String> = path
-            .into_iter()
-            .map(|id| {
-                let found = members.packages.get(&(id.name.clone(), id.version.clone()));
-                let why = || format!("no manifest that was read is of {}", id.label());
-                Ok((id.clone(), found.ok_or_else(why)?.clone()))
-            })
-            .collect();
-        let own = own.map_err(cargo)?;
+        // What is neither a member nor from crates.io is left out: the graph takes it as fixed.
+        let own = lock.packages.keys().filter(|id| id.source.is_none());
+        let own = own.filter_map(|id| {
+            let found = members
+                .packages
+                .get(&(id.name.clone(), id.version.clone()))?;
+            Some((id.clone(), found.clone()))
+        });
 
         let new = lock::Id {
             version: lock::version_of(version).map_err(cargo)?,
             ..old.clone()
         };
-        let registry: Vec<&lock::Id> = registry.into_iter().chain([&new]).collect();
+        // No other name is sent.
+        let registry = lock.packages.keys().filter(|id| id.listed());
+        let registry: Vec<&lock::Id> = registry.chain([&new]).collect();
         let asked = |id: &lock::Id| (id.name.clone(), id.version.to_string());
         let answers = self.said(&registry.iter().map(|id| asked(id)).collect(), net);
         let mut said = Vec::new();
@@ -473,7 +467,7 @@ impl Ecosystem for Cargo {
             }
         }
         let mut known = graph::Known {
-            packages: own.into_iter().collect(),
+            packages: own.collect(),
             patches: members.patches,
         };
         for &(id, one) in &said {

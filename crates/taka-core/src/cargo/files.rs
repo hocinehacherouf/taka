@@ -216,11 +216,14 @@ fn entries(table: Option<&Value>) -> impl Iterator<Item = (&String, &Value)> {
 /// directory it says so from.
 #[derive(Default)]
 struct Elsewhere {
-    /// By `[patch]` or `[replace]`: declarations of these names are foreign.
+    /// By `[patch]` or `[replace]`, wherever to: declarations of these names are foreign.
     patched: Vec<(PathBuf, String)>,
-    /// The directory of each `[patch]` or `[replace]` entry, wherever to: a lock file may not
-    /// follow the requirements.
+    /// The directory of each `[replace]` entry, and of each `[patch]` one that is in a
+    /// configuration or of another source than crates.io: the graph check does not model them.
     overrides: Vec<PathBuf>,
+    /// The directory of each manifest with a `[patch.crates-io]`: the graph check reads only that
+    /// of the manifest beside the lock file.
+    patches: Vec<PathBuf>,
     /// By a path that leaves the scanned root: a lock file has no source for these.
     outside: Vec<(PathBuf, String)>,
     /// By any path, wherever it leads: `check` sends none of these names anywhere.
@@ -228,8 +231,9 @@ struct Elsewhere {
 }
 
 impl Elsewhere {
-    /// Adds what `content`, a manifest or configuration, says for the directory `dir`.
-    fn read(&mut self, dir: &Path, content: &str) {
+    /// Adds what `content`, a manifest or, if `config`, a configuration, says for the directory
+    /// `dir`.
+    fn read(&mut self, dir: &Path, content: &str, config: bool) {
         let Ok(file) = toml_document::<toml::Table>(content) else {
             return;
         };
@@ -257,19 +261,25 @@ impl Elsewhere {
         }
 
         let patches = entries(file.get("patch"));
-        let patches = patches.flat_map(|(_, of)| entries(Some(of)));
-        for (key, spec) in patches.chain(entries(file.get("replace"))) {
+        let patches = patches.flat_map(|(of, table)| {
+            let modelled = of == "crates-io" && !config;
+            entries(Some(table)).map(move |entry| (modelled, entry))
+        });
+        let replaced = entries(file.get("replace")).map(|entry| (false, entry));
+        for (modelled, (key, spec)) in patches.chain(replaced) {
             if spec.get("path").is_some() {
                 self.local.push(name_of(key, spec));
             }
-            let outside = leaves_root(dir, spec);
-            if outside {
+            if leaves_root(dir, spec) {
                 self.outside.push((dir.into(), name_of(key, spec)));
             }
-            self.overrides.push(dir.into());
-            if outside || from_registry_or_git(spec) {
-                self.patched.push((dir.into(), name_of(key, spec)));
-            }
+            let all = if modelled {
+                &mut self.patches
+            } else {
+                &mut self.overrides
+            };
+            all.push(dir.into());
+            self.patched.push((dir.into(), name_of(key, spec)));
         }
     }
 }
@@ -277,7 +287,7 @@ impl Elsewhere {
 /// The names a manifest or configuration takes from a path, as `crate_key`s.
 pub(super) fn from_path(content: &str) -> BTreeSet<String> {
     let mut elsewhere = Elsewhere::default();
-    elsewhere.read(Path::new(""), content);
+    elsewhere.read(Path::new(""), content, false);
     elsewhere.local.iter().map(|name| crate_key(name)).collect()
 }
 
@@ -495,7 +505,7 @@ pub(super) fn pair(files: &mut [ExtractedFile]) {
         } else if file.path.ends_with(MANIFEST) {
             let dir = dir_of(&file.path);
             manifest_dirs.insert(dir.clone());
-            elsewhere.read(&dir, &file.content);
+            elsewhere.read(&dir, &file.content, false);
             packages.extend(package_name(&file.content));
             let manifest = toml_document::<toml::Table>(&file.content);
             if let Some(workspace) = manifest.ok().and_then(|mut m| m.remove("workspace")) {
@@ -509,7 +519,7 @@ pub(super) fn pair(files: &mut [ExtractedFile]) {
             // Its paths start beside `.cargo`.
             let dir = dir_of(&dir_of(&file.path));
             let before = elsewhere.outside.len();
-            elsewhere.read(&dir, &file.content);
+            elsewhere.read(&dir, &file.content, true);
             configured.extend_from_slice(&elsewhere.outside[before..]);
             // One that cannot be read may replace it too.
             if replaces_crates_io(&file.content).unwrap_or(true) || file.dependencies.is_err() {
@@ -555,8 +565,9 @@ pub(super) fn pair(files: &mut [ExtractedFile]) {
     let mut covering: BTreeMap<usize, Vec<PathBuf>> = BTreeMap::new();
     // For each lock file, the packages whose manifest's declarations are bound to it.
     let mut covered: BTreeMap<usize, BTreeSet<String>> = BTreeMap::new();
-    // For each lock file and name, every declaration of the manifests it covers.
-    let mut asked: BTreeMap<(usize, String), Result<Vec<Declared>, String>> = BTreeMap::new();
+    // For each lock file and name, every declaration of the manifests it covers, those that are
+    // foreign apart: they are another entry's.
+    let mut asked: BTreeMap<(usize, String, bool), Result<Vec<Declared>, String>> = BTreeMap::new();
     // For each lock file, the names of those of its declarations that no entry answers.
     let mut unbound: BTreeMap<usize, BTreeSet<String>> = BTreeMap::new();
     for index in 0..files.len() {
@@ -597,7 +608,7 @@ pub(super) fn pair(files: &mut [ExtractedFile]) {
                 dep.foreign = Some(FOREIGN.into());
             }
             if let (Some(lock), Some(at)) = (lock, &dep.location) {
-                let all = asked.entry((lock, crate_key(&dep.name)));
+                let all = asked.entry((lock, crate_key(&dep.name), dep.foreign.is_some()));
                 declare(all.or_insert_with(|| Ok(Vec::new())), &at.path, &dep.raw);
             }
             if let Some(lock) = lock {
@@ -671,8 +682,9 @@ pub(super) fn pair(files: &mut [ExtractedFile]) {
         let mirrored = replaced.iter().any(|r| dir.starts_with(r));
         let incomplete =
             incomplete.or_else(|| mirrored.then(|| "a configuration may replace crates.io".into()));
-        // Of any package: the graph check does not model them.
-        let patched = elsewhere.overrides.iter().any(near);
+        // Of any package.
+        let mut patches = elsewhere.patches.iter().filter(|d| *d != dir);
+        let patched = elsewhere.overrides.iter().any(near) || patches.any(near);
         let incomplete =
             incomplete.or_else(|| patched.then(|| "a package is patched or replaced".into()));
         let manifests: Arc<[PathBuf]> = covering.remove(index).unwrap_or_default().into();
@@ -689,7 +701,7 @@ pub(super) fn pair(files: &mut [ExtractedFile]) {
             entry.declared = match incomplete.clone().or_else(by_name) {
                 Some(why) => Err(why),
                 None => asked
-                    .get(&(*index, key.clone()))
+                    .get(&(*index, key.clone(), dep.foreign.is_some()))
                     .cloned()
                     .unwrap_or_else(|| Ok(Vec::new())),
             };

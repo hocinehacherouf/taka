@@ -731,6 +731,11 @@ fn relocks_accepts_the_golden_cases() {
             ],
         ),
         ("added-package", &["in/do/indoc", "ru/st/rustversion"]),
+        // `unicode-ident` and one of the two `itoa` are from git.
+        (
+            "patched",
+            &["it/oa/itoa", "pr/oc/proc-macro2", "qu/ot/quote"],
+        ),
     ] {
         let dir = fixtures("relock").join(case);
         let update = fs::read_to_string(dir.join("case.txt")).unwrap();
@@ -835,8 +840,8 @@ fn relocks_refuses() {
         ),
         ("unread manifest", |w| w.declared = Err("unread manifest")),
         ("not from crates.io", |w| w.foreign = true),
-        // Any entry, not only one that depends on `p`.
-        ("not from crates.io", |w| {
+        // The index asks for the `d` of crates.io.
+        ("p 1.0.0 needs d ^1", |w| {
             let git = "source = \"git+https://example.com/d#abc\"";
             let io = format!("name = \"d\"\nversion = \"1.0.0\"\nsource = \"{IO}\"");
             let git = format!("name = \"d\"\nversion = \"1.0.0\"\n{git}");
@@ -914,6 +919,9 @@ fn relocks_refuses() {
         if why == "not from crates.io" {
             assert!(fetch.requests().is_empty());
         }
+        if why == "p 1.0.0 needs d ^1" {
+            assert_not_sent(&fetch, "1/d");
+        }
         if why.is_empty() {
             assert_eq!(result, Ok(LockChange::default()));
         } else {
@@ -928,7 +936,7 @@ fn relocks_refuses() {
             assert!(error.contains(why), "{error}, not {why}");
             let command = "; run cargo update -p p@1.0.0 --precise 1.0.1";
             // Cargo cannot do an update a manifest keeps out either.
-            let no_command = why.ends_with("requirement first") || why.contains("needs Rust");
+            let no_command = why.ends_with("requirement first") || why.contains(" needs ");
             // Nor is it known what cargo would lock when a source fails.
             let no_command = no_command || outage.is_some();
             assert_eq!(!error.ends_with(command), no_command, "{error}");
@@ -997,9 +1005,13 @@ fn a_paired_entry_keeps_every_declaration() {
     ]
     .concat();
     let workspace = "[workspace]\nmembers = [\"a\", \"b\"]\n";
-    let patched = format!("{workspace}[patch.crates-io]\ntwo = {{ path = \"two\" }}\n");
     // Of another package than the one asked about.
-    let patched_other = format!("{workspace}[patch.crates-io]\nx = {{ path = \"x\" }}\n");
+    let crates_io = "[patch.crates-io]\nx = { path = \"x\" }\n";
+    let patched_other = format!("{workspace}{crates_io}");
+    let replaced = format!("{workspace}[replace]\n\"x:1.0.0\" = {{ path = \"x\" }}\n");
+    let patched_url =
+        format!("{workspace}[patch.\"https://example.com/x\"]\nx = {{ path = \"x\" }}\n");
+    let patched_member = member("a", &format!("two = \"1.0\"\n{crates_io}"));
     let ghost = format!("{lock}{}", package("ghost", ""));
     let unused = format!("{lock}[[patch.unused]]\nname = \"x\"\nversion = \"1.0.0\"\n");
     // Another registry than crates.io as far as taka knows: it binds to no entry.
@@ -1058,7 +1070,7 @@ fn a_paired_entry_keeps_every_declaration() {
     // known.
     type Asked<'a> = Result<&'a [(&'a str, &'a str)], &'a str>;
     type Case<'a> = (&'a [(&'a str, &'a str)], Asked<'a>);
-    let cases: [Case; 20] = [
+    let cases: [Case; 23] = [
         (&[], Ok(&[("a", "1.0"), ("b", ">=1.0")])),
         (
             &[
@@ -1066,12 +1078,24 @@ fn a_paired_entry_keeps_every_declaration() {
                 ("b/Cargo.toml", &named),
                 ("Cargo.lock", &both),
             ],
-            Ok(&[("a", ""), ("a", "1.0"), ("b", "=1.0.0")]),
+            Ok(&[("a", "1.0"), ("b", "=1.0.0")]),
         ),
         (&[("c/Cargo.toml", "=")], Err("could not be read")),
         (&[("Cargo.lock", &ghost)], Err("`ghost`")),
-        (&[("Cargo.toml", &patched)], Err("patched")),
-        (&[("Cargo.toml", &patched_other)], Err("patched")),
+        (
+            &[("Cargo.toml", &patched_other)],
+            Ok(&[("a", "1.0"), ("b", ">=1.0")]),
+        ),
+        (&[("Cargo.toml", &replaced)], Err("patched or replaced")),
+        (&[("Cargo.toml", &patched_url)], Err("patched or replaced")),
+        (
+            &[(".cargo/config.toml", crates_io)],
+            Err("patched or replaced"),
+        ),
+        (
+            &[("a/Cargo.toml", &patched_member)],
+            Err("patched or replaced"),
+        ),
         // Cargo then takes the locked packages from there, not from the index taka asks.
         (
             &[(
@@ -1616,6 +1640,80 @@ fn a_second_update_sees_the_first() {
     let errors = errors.iter().map(|e| (&*e.scope, &*e.message));
     let failed = ("r", "index.crates.io: unexpected status 503");
     assert_eq!(errors.collect::<Vec<_>>(), [failed]);
+}
+
+/// From git, another registry or a `[patch]`, one of them to a path inside the project.
+#[test]
+fn no_name_from_elsewhere_is_sent() {
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    let manifest = "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\n\
+        acme-git = { git = \"https://corp.example/acme-git\" }\nacme-path = \"=1.0.5\"\n\
+        acme-reg = { version = \"1\", registry = \"corp\" }\np = \"1\"\nq = \"1\"\n\n\
+        [patch.crates-io]\nacme-deep = { git = \"https://corp.example/acme-deep\" }\n\
+        acme-path = { path = \"vendor/acme-path\" }\n";
+    fs::write(root.join("Cargo.toml"), manifest).unwrap();
+    fs::create_dir_all(root.join("vendor/acme-path")).unwrap();
+    fs::write(
+        root.join("vendor/acme-path/Cargo.toml"),
+        "[package]\nname = \"acme-path\"\nversion = \"1.0.5\"\n",
+    )
+    .unwrap();
+    let from = |name: &str, version: &str, source: &str| {
+        format!("\n[[package]]\nname = \"{name}\"\nversion = \"{version}\"\n{source}")
+    };
+    let git = |name: &str| {
+        let commit = "a".repeat(40);
+        let source = format!("source = \"git+https://corp.example/{name}#{commit}\"\n");
+        from(name, "1.0.0", &source)
+    };
+    let corp = format!(
+        "source = \"registry+https://corp.example/index\"\nchecksum = \"{}\"\n",
+        "b".repeat(64)
+    );
+    let uses =
+        "dependencies = [\n \"acme-git\",\n \"acme-path\",\n \"acme-reg\",\n \"p\",\n \"q\",\n]\n";
+    let p = |version: &str, checksum: &str| block("p", version, checksum, &[]);
+    let before = lock_file(&[
+        git("acme-deep"),
+        git("acme-git"),
+        from("acme-path", "1.0.5", ""),
+        from("acme-reg", "1.0.0", &corp),
+        from("app", "0.1.0", uses),
+        p("1.0.0", "b"),
+        block("q", "1.0.0", "b", &["acme-deep"]),
+    ]);
+    fs::write(root.join("Cargo.lock"), &before).unwrap();
+
+    let on_deep = json!([{"name": "acme-deep", "req": "^1", "kind": "normal"}]);
+    let lines = [
+        ("p", "1.0.0", json!([])),
+        ("p", "1.0.1", json!([])),
+        ("q", "1.0.0", on_deep),
+    ];
+    let fetch = hand_index(&lines, &[]);
+    let config = config::load(root, None).unwrap();
+    let env = Env::new();
+    let net = Net {
+        fetch: &fetch,
+        github_api_url: &config.github_api_url,
+        now: "2026-12-31T00:00:00Z".parse().unwrap(),
+        env: &env,
+    };
+    let cargo = Cargo::default();
+    let mut report = engine::run(root, &config, &[&cargo], &net, Mode::Plan);
+    let plan = planned(root, &fetch, Some(&mut report));
+    written(root, &plan).unwrap();
+
+    assert_not_sent(&fetch, "acme");
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    // Not because nothing was tried.
+    let names: Vec<_> = plan.edits.iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(names, ["p"], "{:?}", plan.skipped);
+    assert_eq!(
+        read(root, "Cargo.lock"),
+        before.replace(&p("1.0.0", "b"), &p("1.0.1", "b"))
+    );
 }
 
 /// The lock file has another package of that name than the one crates.io lists.

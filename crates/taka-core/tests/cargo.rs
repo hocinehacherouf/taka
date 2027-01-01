@@ -2001,12 +2001,16 @@ fn two_breaking_updates_share_a_line() {
         "{manifest}"
     );
 
-    // `q` has no 2.0.0: an exploited `p` 1.0.0 stays only if the user accepts the update.
+    // `q` has no 2.0.0: an exploited `p` 1.0.0 stays only if the user names the update, which
+    // `balanced` allows, so that nothing holds it back.
     for (requirement, accept, why) in [
         (
             "1",
             &[][..],
-            Some("p 1.0.0, which is exploited, would stay in the lock file"),
+            Some(
+                "p 1.0.0, which is exploited, would stay in the lock file; \
+                 pass --accept p to include it",
+            ),
         ),
         ("1", &["p"], None),
         ("=1.0.0", &["p"], Some("on purpose")),
@@ -2020,10 +2024,6 @@ fn two_breaking_updates_share_a_line() {
         let proposal = p.proposal.as_mut().unwrap();
         let fixes = (fact::FIXES_EXPLOITED, Fact::Bool(true));
         proposal.facts.extend([fixes]);
-        if !accept.is_empty() {
-            proposal.verdict.action = Action::Review;
-            p.held_back = p.proposal.take();
-        }
         let fetch = hand_index(&lines[..3], &[]);
         let plan = planned(repo.path(), &fetch, Some(&mut report), accept);
         match why {

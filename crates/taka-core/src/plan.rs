@@ -724,11 +724,14 @@ fn lock_edit(
     })?;
     // The rules may allow such an update, a major too, only for what it fixes.
     let fixes = proposal.facts.get(fact::FIXES_EXPLOITED);
-    if change.kept && !update.accepted && fixes == Some(&Fact::Bool(true)) {
+    // By name: what the rules allow is never `accepted`.
+    let named = run.accept.contains(&dep.name);
+    if change.kept && !named && fixes == Some(&Fact::Bool(true)) {
         return Err(format!(
-            "{} {}, which is exploited, would stay in the lock file",
-            dep.name,
-            current(alone)
+            "{name} {}, which is exploited, would stay in the lock file; \
+             pass --accept {name} to include it",
+            current(alone),
+            name = dep.name
         ));
     }
     // Those with a checksum move or are added.

@@ -440,6 +440,9 @@ pub(super) fn members(root: &Path, manifests: &[(&Path, &str)]) -> Result<Member
                         let found = found.as_ref().map_err(|why| of_key(why.clone()))?;
                         let texts = found.features.iter();
                         let texts = texts.chain(&found.version).chain(&found.package);
+                        let texts = texts.chain(&found.path).chain(&found.git);
+                        let texts = texts.chain(&found.branch).chain(&found.tag);
+                        let texts = texts.chain(&found.rev);
                         let rest = left.checked_sub(texts.map(|text| text.len() + 1).sum());
                         left = rest.ok_or("the workspace gives its members too much")?;
                         base = Some(found);

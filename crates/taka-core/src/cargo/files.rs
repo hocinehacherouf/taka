@@ -340,7 +340,9 @@ fn renewed(requirement: &str, version: &semver::Version) -> Result<String, Strin
     let [one] = &parsed.comparators[..] else {
         return Err(ON_PURPOSE.into());
     };
-    if one.op != semver::Op::Caret {
+    // A pre-release may hold an `x`.
+    let numbers = requirement.split(['-', '+']).next().unwrap_or_default();
+    if one.op != semver::Op::Caret || numbers.contains(['*', 'x', 'X']) {
         return Err(ON_PURPOSE.into());
     }
     let full = !one.pre.is_empty() || !version.pre.is_empty();

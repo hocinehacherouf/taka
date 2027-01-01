@@ -2642,7 +2642,7 @@ fn a_requirement_is_rewritten() {
         ("1.2", "1.2.3", "2.0.0-rc.1", "2.0.0-rc.1"),
     ];
     let renewed = renewed.map(|(text, old, new, after)| (text, old, new, Ok(Some(after))));
-    let refused = ["=1.2.3", "~1.2", ">=1, <2", "<2", "1.*"]
+    let refused = ["=1.2.3", "~1.2", ">=1, <2", "<2", "1.*", "^1.*"]
         .map(|text| (text, "1.2.3", "2.3.1", Err("on purpose")));
     let others = [
         ("one", "1.2.3", "2.3.1", Err("does not parse")),

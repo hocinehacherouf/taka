@@ -110,7 +110,8 @@ about 7 from the cache.
 
 `apply` uses no network and recomputes the lock file only, so trust a plan file as you would a
 pull request. It has no manifest to read, so it refuses a plan that touches what a package from git
-or another registry reaches. Read the packages that move, are added and are removed, which `apply`
+or another registry reaches, but not what a path package outside the workspace reaches: the lock
+file does not tell it from a member. Read the packages that move, are added and are removed, which `apply`
 prints. A
 hand-edited plan can pick another version in range, which `apply` cannot judge offline (cargo
 refuses a wrong checksum and drops a package that nothing needs), and one that wrongly removes a

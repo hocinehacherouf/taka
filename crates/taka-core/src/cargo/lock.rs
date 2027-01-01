@@ -3,6 +3,7 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write;
+use std::sync::Arc;
 
 use super::files::{CRATES_IO, FOREIGN, dangling, named, parsed, without_commit};
 use super::is_crate_name;
@@ -13,7 +14,8 @@ use crate::ecosystem::{EntryChange, LockChange};
 pub(super) struct Id {
     pub name: String,
     pub version: semver::Version,
-    pub source: Option<String>,
+    /// Shared: each dependency that names the package has a copy of its `Id`.
+    pub source: Option<Arc<str>>,
 }
 
 impl Id {
@@ -75,6 +77,10 @@ pub(super) struct Lock {
 }
 
 pub(super) fn version_of(text: &str) -> Result<semver::Version, String> {
+    // Copied for each dependency that names it: a crafted one can be of megabytes.
+    if text.len() > 256 {
+        return Err("a version is longer than 256 bytes".into());
+    }
     semver::Version::parse(text).map_err(|_| format!("`{text}` is not a version"))
 }
 
@@ -116,7 +122,7 @@ impl Lock {
             Ok(Id {
                 name: p.name.get_ref().clone(),
                 version: version_of(p.version.get_ref())?,
-                source: p.source.clone(),
+                source: p.source.as_deref().map(Arc::from),
             })
         });
         let ids: Vec<Id> = ids.collect::<Result<_, String>>()?;

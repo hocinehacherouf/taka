@@ -1533,7 +1533,7 @@ mod tests {
             let id = Id {
                 name: "a".into(),
                 version: semver::Version::parse("1.0.0-dev").unwrap(),
-                source: Some(format!("git+https://a.example/a/?branch={branch}#abc")),
+                source: Some(format!("git+https://a.example/a/?branch={branch}#abc").into()),
             };
             assert_eq!(known.fits(&needs, &id), fits, "{branch}");
         }

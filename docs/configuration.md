@@ -265,7 +265,7 @@ It also refuses:
   takes a transitive package to another range (a pre-release only of the same version), or
   `lock` on another kind of edit, or line edits and lock file updates in one file;
 - `requirements` that are not those taka recomputes from the manifests the plan lists (another
-  text, a line missing or added), a lock file update that no listed manifest declares, and
+  text, a line missing or added), a lock file update of an entry that the manifests the plan lists do not cover, and
   `requirements` on another kind of edit;
 - an entry of `lock.entries` that names no crate or no version written in full, is listed twice,
   moves to an older version or out of its range, has a checksum that is not 64 lowercase

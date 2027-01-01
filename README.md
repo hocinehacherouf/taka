@@ -2,7 +2,7 @@
 
 > **Work in progress: expect breaking changes until 1.0.**
 
-taka is a security-first dependency updater, written in Rust.
+taka is a security-first dependency updater, written in [Blood](https://github.com/anomalyco/blood).
 It reads Docker images, GitHub Actions, and Cargo, npm, pnpm, pip and uv projects.
 It judges the version in use, and each newer one, with ordered rules you can read and change.
 It weighs known and exploited vulnerabilities, age, pinning, moved tags and end of life.
@@ -240,8 +240,14 @@ also cannot know that a new version was yanked after the plan was made.
   (`registry = "..."`): their names are not sent.
 - Code of the project itself (workspace members, local paths inside it) is not judged.
 - pip: a requirements file that includes one taka does not read, such as `base.in` or a URL,
-  is `source-not-assessed` as a whole. Abbreviated options
-  (`--extra-index`) are not recognised.
+  is `source-not-assessed` as a whole.
+- A name that one declaration takes from git, a URL, a path or another index is not sent for the
+  other declarations of the project either, when no lock file says where they come from: they are
+  `source-not-assessed`. It may be a private name.
+- A registry on a private address (`10.0.0.5`, `localhost`) is not reached: a scanned repository
+  must not make taka call the inside of a network. Its images are reported as not checked. Through a
+  [proxy](docs/configuration.md#credentials), only `localhost` and an address written as such are
+  refused: the proxy finds the others.
 - Cargo: scanning a workspace member without its root misses its `workspace = true`
   dependencies.
 - PyPI malware that OSV lists without a `MAL-` id shows as a vulnerability, not as
@@ -260,9 +266,10 @@ The image runs as user 65532. If that user cannot read your directory, add
 
 Or download the archive for your system (`taka-<target>.tar.gz`, with its `.sha256`) from the
 [releases](https://github.com/hocinehacherouf/taka/releases) and put `taka` on your `PATH`.
-There are builds for macOS and static Linux, on x86-64 and arm64.
+There are builds for macOS 15 or later on arm64, and static ones for Linux on x86-64 and arm64. They need the root
+certificates of the system (the package `ca-certificates` on a minimal Linux).
 
-A Homebrew formula and the crates on crates.io are not published yet.
+A Homebrew formula is not published yet.
 
 The archives and the image carry a signed build provenance attestation. Verify it with the
 [GitHub CLI](https://cli.github.com):

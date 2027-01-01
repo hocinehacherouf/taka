@@ -1,0 +1,12 @@
+namespace taka
+
+test "an API URL that can be read as another host is refused" {
+    for good in ["https://api.github.com", "https://ghe.example:8443/api/v3"] { assert is_api_url(good) }
+    for bad in [
+        "http://api.github.com", "https://api.github.com@evil.example", "https://@evil.example",
+        "https://:443", "https:///evil.example", "https://api.github.com\\@evil.example",
+        "https://api.git\thub.com", "https://a b",
+    ] {
+        assert !is_api_url(bad)
+    }
+}

@@ -1,0 +1,332 @@
+/// Sources, facts and policy put together into a report.
+namespace taka
+
+const DAYS_PER_YEAR: f64 = 365.25
+const UNMATCHED: str = "version cannot be matched against advisories"
+const NO_KEV: str = "exploited-vulnerability list unavailable"
+const UNLISTED: str = "the registry does not list this version"
+
+/// The most packages asked about at once.
+const AT_ONCE: u64 = 8
+
+/// A judged dependency, and what the sources failed to answer about it.
+pub struct Assessed {
+    report: DependencyReport
+    gaps: Vec<str> = []
+    /// An advisory came without knowing whether it is exploited.
+    kev_missing: bool = false
+}
+
+/// Whether to download one named dependency: the state of its version, by the rules on what is in
+/// use, and whether to adopt it, by the rules on candidates.
+pub fn check(move dep: Dependency, config: Config, now: std.time.Timestamp) -> Report
+    needs { Access, Fetch, std.Log }
+{
+    let one = assess(dep, config, false, now)
+    let ecosystem = dep.ecosystem
+    if dep.version is .Some(tag) && dep.pin is .Some(pin) && one.report.dependency.fixed_rule() is .None {
+        // The pin is what gets downloaded: the date of the tag must be its own.
+        let now_at = ecosystem.pin_of(dep, tag)
+        noted(now_at, mut one.gaps)
+        if now_at != Signal.Value(pin.clone()) {
+            let why = if now_at is .Unknown(reason) { reason.clone() } else { "the tag does not point to this digest" }
+            one.report.release_date = .Unknown(why)
+            one.report.libyears = .None
+        }
+    }
+    // What was not assessed keeps its verdict.
+    if one.report.dependency.fixed_rule() is .None {
+        // There is no file to pin it in.
+        one.report.facts.insert(.Pinned, .NotApplicable)
+        one.report.finding = evaluate(config.rules, .Current, ecosystem, dep.name, one.report.facts)
+        // The facts about an update are left out: nothing is being updated.
+        let facts: Map<Key, Fact> = Map.new()
+        facts.insert(.Age, age(one.report.release_date, now))
+        for key in [Key.Vulnerabilities, .Malicious, .Exploited, .Withdrawn] {
+            facts.insert(key, one.report.facts.get_cloned(key) ?? Fact.NotApplicable)
+        }
+        one.report.adoption = .Some(evaluate(config.rules, .Candidate, ecosystem, dep.name, facts))
+    }
+    assemble("check", [one], [], now)
+}
+
+/// Every dependency of the repository at `root`, and the state of the version in use. With `updates`, what
+/// could replace it too: the report of `plan`.
+pub fn scan(root: str, config: Config, updates: bool, now: std.time.Timestamp) -> Report
+    needs { Access, Fetch, std.Log, std.sys.Fs, std.tasks.Tasks }
+{
+    let found = repository(root, config)
+    let errors = found.errors.clone()
+    let packages: Vec<LockedPackage> = []
+    for dep in found.dependencies {
+        if dep.locked_package() is .Some(one) { packages.push(one.clone()) }
+    }
+    packages.sort()
+    packages.dedup()
+    let known = advisories_of_locked(packages)
+    // Once for the many packages that share it.
+    let gaps: Vec<str> = []
+    for one in known {
+        if one.gap is .Some(why) { gaps.push(why.clone()) }
+    }
+    gaps.sort()
+    gaps.dedup()
+    for why in gaps { errors.push(ReportError { scope: "OSV", message: why.clone() }) }
+    let place: std.BTreeMap<LockedPackage, u64> = std.BTreeMap.new()
+    for i in 0..packages.len() { place.insert(packages[i].clone(), i) }
+
+    let all = found.dependencies.clone()
+    let assessed = std.tasks.for_n_bounded(all.len(), AT_ONCE) { i =>
+        if !all[i].judged_by_osv_alone() {
+            assess(all[i], config, updates, now)
+        } else if all[i].locked_package() is .Some(package) && place.get_cloned(package) is .Some(at) {
+            let one = assess_locked(all[i], config, known[at])
+            one.report.advisories_only = true
+            if updates && all[i].locked.is_some() && !known[at].advisories.is_empty() {
+                add_fix(mut one, all[i], config, now)
+            }
+            one
+        } else {
+            assess_locked(all[i], config, Known { gap: .Some(UNMATCHED) })
+        }
+    }
+    let report = assemble(if updates { "plan" } else { "scan" }, assessed, errors, now)
+    report.manifests = found.manifests.clone()
+    report
+}
+
+/// Whether OSV is all a dependency is judged from: a registry document for each transitive package
+/// would be too much to ask.
+priv fn Dependency.judged_by_osv_alone(d: Dependency) -> bool {
+    d.transitive && d.fixed_rule().is_none() && d.ecosystem.osv_name().is_some()
+}
+
+/// `.None` too when its version cannot be read: OSV finding nothing would prove nothing.
+priv fn Dependency.locked_package(d: Dependency) -> Option<LockedPackage> {
+    if !d.judged_by_osv_alone() { return .None }
+    let version = d.version.clone()?
+    if !d.ecosystem.reads(version) { return .None }
+    .Some(LockedPackage { ecosystem: d.ecosystem, name: d.name.clone(), version })
+}
+
+priv fn assemble(command: str, assessed: [Assessed], errors: [ReportError], now: std.time.Timestamp) -> Report
+    needs { Fetch }
+{
+    let all = errors.to_vec()
+    let said: std.BTreeSet<str> = std.BTreeSet.new()
+    for e in errors { let _ = said.insert("${e.scope}\0${e.message}") }
+    let dependencies: Vec<DependencyReport> = []
+    for one in assessed {
+        let scope = one.report.dependency.name.clone()
+        let gaps = one.gaps.clone()
+        gaps.sort()
+        gaps.dedup()
+        for message in gaps {
+            // The same dependency is often used in several places.
+            if said.insert("$scope\0$message") { all.push(ReportError { scope: scope.clone(), message: message.clone() }) }
+        }
+        dependencies.push(one.report.clone())
+    }
+    if (assessed.any { one => one.kev_missing }) { all.push(no_kev()) }
+    Report { command: command.clone(), generated_at: now, dependencies, errors: all }
+}
+
+/// The rule behind the verdict of a dependency that no source is asked about.
+pub fn Dependency.fixed_rule(d: Dependency) -> Option<str> {
+    if d.foreign.is_some() { return .Some("source-not-assessed") }
+    if d.unresolved { .Some("unresolved-reference") } else { .None }
+}
+
+/// What no source is asked about.
+priv fn not_assessed(dependency: Dependency, rule: str) -> DependencyReport {
+    DependencyReport {
+        dependency: dependency.clone(), exact_version: .None, release_date: .NotApplicable, facts: Map.new(),
+        finding: Verdict { action: .Review, rule: rule.clone(), origin: "taka" },
+        adoption: .None, advisories: [], newest: .None, libyears: .None,
+    }
+}
+
+/// The reason goes to `gaps` when a source failed to answer.
+priv fn noted<T>(signal: Signal<T>, mut gaps: Vec<str>) {
+    if signal is .Unknown(reason) && reason != NO_RELEASE_DATE { gaps.push(reason.clone()) }
+}
+
+/// The state of what is in use and, with `updates`, what could replace it.
+priv fn assess(dep: Dependency, config: Config, updates: bool, now: std.time.Timestamp) -> Assessed
+    needs { Access, Fetch, std.Log }
+{
+    if dep.fixed_rule() is .Some(rule) { return Assessed { report: not_assessed(dep, rule) } }
+    let ecosystem = dep.ecosystem
+    let gaps: Vec<str> = []
+    let unlisted: Option<str> = .None
+    let releases: Vec<Release> = ecosystem.releases(dep) catch {
+        e => {
+            unlisted = .Some(e.text())
+            []
+        }
+    }
+    // Before anything else is asked about a name that may be another package's.
+    if ecosystem.listed_as_another(dep, releases) is .Some(why) {
+        let other = dep.clone()
+        other.foreign = .Some(why.clone())
+        return Assessed { report: not_assessed(other, "source-not-assessed") }
+    }
+    if unlisted is .Some(why) { gaps.push(why.clone()) }
+    let exact = ecosystem.exact_version(dep, releases)
+    let current: Option<str> = if dep.version.is_some() { dep.version.clone() } else { exact.clone() }
+
+    let facts = ecosystem.current_facts(dep, releases, now)
+    for fact in facts.values_view() {
+        if fact is .Unknown(reason) { gaps.push(reason.clone()) }
+    }
+    let known = ecosystem.advisories(dep)
+    noted(known, mut gaps)
+    let kev_missing = if known is .Value(all) { all.any { a => a.exploited.is_none() } } else { false }
+    let in_use = affecting(known, exact, dep.pin, unlisted ?? UNMATCHED)
+    add_advisory_facts(mut facts, known, in_use)
+    facts.insert(.Withdrawn, withdrawn(ecosystem, current, releases, unlisted ?? UNLISTED))
+
+    let report = not_assessed(dep, "")
+    report.exact_version = exact
+    report.finding = evaluate(config.rules, .Current, ecosystem, dep.name, facts)
+    report.facts = facts
+    if in_use is .Value(all) { report.advisories = all.clone() }
+    let .Some(version) = current else {
+        report.release_date = .Unknown(unlisted ?? "version not known")
+        return Assessed { report, gaps, kev_missing }
+    }
+    report.release_date = date_of(dep, version, releases, unlisted, now)
+    noted(report.release_date, mut gaps)
+    let newer = ecosystem.candidates(version, releases)
+    if !newer.is_empty() {
+        let newest = releases[newer[0]].version.clone()
+        let date = date_of(dep, newest, releases, unlisted, now)
+        noted(date, mut gaps)
+        report.libyears = years_between(report.release_date, date)
+        report.newest = .Some(newest)
+    } else if unlisted.is_none() {
+        report.newest = .Some(version.clone())
+        report.libyears = years_between(report.release_date, report.release_date)
+    }
+    if updates && !dep.transitive {
+        let usable = [i for i in newer if releases[i].unusable.is_none()]
+        report.candidates_capped = usable.len() > CANDIDATE_CAP
+        let s = Subject { dep: dep.clone(), current: version, releases, known, affecting: in_use }
+        let choice = s.propose(usable, config, now, mut gaps)
+        // The newest left out for its Rust, if newer than what is proposed.
+        for i in newer {
+            if choice.proposal is .Some(p) && p.version == s.releases[i].version { break }
+            if s.releases[i].unusable.is_some() {
+                report.newer_rust = s.newer_rust(s.releases[i], choice.proposal, config, now, mut gaps)
+                break
+            }
+        }
+        report.proposal = choice.proposal.clone()
+        report.held_back = choice.held_back.clone()
+    }
+    Assessed { report, gaps, kev_missing }
+}
+
+/// A transitive package, by what OSV says of its version.
+priv fn assess_locked(dep: Dependency, config: Config, known: Known) -> Assessed {
+    let facts: Map<Key, Fact> = Map.new()
+    facts.insert(.Pinned, .Bool(dep.pin.is_some()))
+    for key in [Key.MovedTag, .Eol, .Archived] { facts.insert(key, .NotApplicable) }
+    for key in [Key.Age, .Withdrawn] { facts.insert(key, .NotAssessed) }
+    add_advisory_facts(mut facts, .Value([]), .Value(known.advisories.clone()))
+    if known.gap is .Some(why) {
+        // What was found stands; what was not proves nothing.
+        for key in [Key.Vulnerabilities, .Malicious, .Exploited] {
+            let sure = match facts.get_cloned(key) {
+                .Some(.Bool(yes)) => yes
+                .Some(.Count(n)) => n > 0
+                _ => false
+            }
+            if !sure { facts.insert(key, .Unknown(why.clone())) }
+        }
+    }
+    let finding = evaluate(config.rules, .Current, dep.ecosystem, dep.name, facts)
+    let report = not_assessed(dep, "")
+    // No report says what an update of a transitive entry would need.
+    report.dependency.locked = .None
+    report.exact_version = dep.version.clone()
+    report.release_date = .NotAssessed
+    report.finding = finding
+    report.facts = facts
+    report.advisories = known.advisories.clone()
+    Assessed { report, kev_missing: known.gap.is_none() && (known.advisories.any { a => a.exploited.is_none() }) }
+}
+
+/// `unlisted` is why there is no listing, if so.
+priv fn date_of(
+    dep: Dependency, version: str, releases: [Release], unlisted: Option<str>, now: std.time.Timestamp,
+) -> Signal<Dated>
+    needs { Access, Fetch }
+{
+    if !dep.ecosystem.lists_dates() { return dep.ecosystem.ask_date(dep, version, now) }
+    if unlisted is .Some(why) { return .Unknown(why.clone()) }
+    for r in releases {
+        if r.version == version { return r.date.clone() ?? Signal.Unknown(NO_RELEASE_DATE) }
+    }
+    // PyPI lists `2.32.0` for a `2.32` asked for.
+    if dep.ecosystem is .Pypi {
+        for r in releases {
+            if dep.ecosystem.compare(r.version, version) is .Some(.Equal) {
+                return r.date.clone() ?? Signal.Unknown(NO_RELEASE_DATE)
+            }
+        }
+    }
+    dep.ecosystem.ask_date(dep, version, now)
+}
+
+/// Whether the version in use was withdrawn. One that is not listed may have been removed: `gap` is
+/// then the reason.
+priv fn withdrawn(e: Ecosystem, version: Option<str>, releases: [Release], gap: str) -> Fact {
+    if e.osv_name().is_none() { return .NotApplicable }
+    let .Some(version) = version else { return .Unknown(gap.clone()) }
+    for r in releases {
+        if r.version == version { return .Bool(r.withdrawn) }
+    }
+    for r in releases {
+        if e.compare(r.version, version) is .Some(.Equal) { return .Bool(r.withdrawn) }
+    }
+    .Unknown(gap.clone())
+}
+
+/// Asked again for the reason, which an advisory does not carry.
+priv fn no_kev() -> ReportError needs { Fetch } {
+    let why = try {
+        let _ = known_exploited()?
+        NO_KEV.clone()
+    } catch {
+        e => e.text()
+    }
+    ReportError { scope: "CISA KEV", message: why }
+}
+
+priv fn years_between(from: Signal<Dated>, to: Signal<Dated>) -> Option<f64> {
+    if from is .Value(a) && to is .Value(b) {
+        let days = std.time.between(a.at, b.at).to_seconds_f64() / 86_400.0
+        return .Some(std.num.max(days / DAYS_PER_YEAR, 0.0))
+    }
+    .None
+}
+
+/// The exit code of `check`: 1 when it is incomplete, 3 when the answer is no.
+pub fn check_code(report: Report) -> u8 {
+    if !report.errors.is_empty() { return 1 }
+    if (report.dependencies.any { d => d.verdict().action > Action.Allow }) { 3 } else { 0 }
+}
+
+/// The exit code of `scan` and `plan`: 1 when something went wrong, other than an answer missing from the
+/// cache offline. With `detailed`, 3 when a version in use is to review or blocked, and 2 when there is an
+/// update, even one held back or that needs a newer Rust.
+pub fn scan_code(report: Report, detailed: bool) -> u8 {
+    if (report.errors.any { e => e.message != OFFLINE_MISS }) { return 1 }
+    if !detailed { return 0 }
+    if (report.dependencies.any { d => d.finding.action >= Action.Review }) { return 3 }
+    let has_update = report.dependencies.any { d =>
+        d.proposal.is_some() || d.held_back.is_some() || d.newer_rust.is_some()
+    }
+    if has_update { 2 } else { 0 }
+}

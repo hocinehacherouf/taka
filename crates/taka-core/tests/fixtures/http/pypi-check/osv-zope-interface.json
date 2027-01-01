@@ -1,0 +1,92 @@
+{
+ "vulns": [
+  {
+   "id": "GHSA-zope",
+   "summary": "GHSA-zope",
+   "aliases": [],
+   "affected": [
+    {
+     "package": {
+      "ecosystem": "PyPI",
+      "name": "Zope.Interface"
+     },
+     "ranges": [
+      {
+       "type": "ECOSYSTEM",
+       "events": [
+        {
+         "introduced": "0"
+        },
+        {
+         "fixed": "2.0"
+        }
+       ]
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "GHSA-list",
+   "summary": "GHSA-list",
+   "aliases": [],
+   "affected": [
+    {
+     "package": {
+      "ecosystem": "PyPI",
+      "name": "zope_interface"
+     },
+     "versions": [
+      "2.2.0"
+     ]
+    }
+   ]
+  },
+  {
+   "id": "GHSA-other",
+   "summary": "GHSA-other",
+   "aliases": [],
+   "affected": [
+    {
+     "package": {
+      "ecosystem": "PyPI",
+      "name": "zope"
+     },
+     "ranges": [
+      {
+       "type": "ECOSYSTEM",
+       "events": [
+        {
+         "introduced": "0"
+        }
+       ]
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "GHSA-crate",
+   "summary": "GHSA-crate",
+   "aliases": [],
+   "affected": [
+    {
+     "package": {
+      "ecosystem": "crates.io",
+      "name": "zope-interface"
+     },
+     "ranges": [
+      {
+       "type": "ECOSYSTEM",
+       "events": [
+        {
+         "introduced": "0"
+        }
+       ]
+      }
+     ]
+    }
+   ]
+  }
+ ]
+}

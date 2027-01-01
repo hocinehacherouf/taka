@@ -1,0 +1,497 @@
+/// The edits of a plan that update a lock file.
+namespace taka
+
+/// What the index said of one version.
+struct CrateSaid {
+    yanked: bool
+    cksum: str
+    rust_version: Option<str>
+    package: Result<CratePackage, Refused>
+}
+
+/// What the lock file updates of a plan share. What was asked is kept for the run, failures included: each
+/// update is checked against all of its lock file.
+pub struct LockRun {
+    root: str
+    config: Config
+    now: std.time.Timestamp
+    accept: Vec<str>
+    ecosystems: Vec<Ecosystem>
+    /// For each lock file, the manifests it answers for.
+    manifests: std.BTreeMap<str, Vec<str>>
+    /// The direct dependencies of the report, by their place in a lock file.
+    direct: std.BTreeMap<str, Vec<DependencyReport>> = std.BTreeMap.new()
+    /// Every lock file of the report.
+    locks: std.BTreeSet<str> = std.BTreeSet.new()
+    sources: std.BTreeMap<str, Result<Source, Refused>> = std.BTreeMap.new()
+    /// Each lock file and manifest that the accepted updates change, as they leave it.
+    texts: std.BTreeMap<str, str> = std.BTreeMap.new()
+    /// The lock file updates accepted so far, in order.
+    edits: Vec<Edit> = []
+    /// The versions that they bring in, by name and version.
+    entering: std.BTreeMap<str, DependencyReport> = std.BTreeMap.new()
+    /// The sources that failed.
+    errors: Vec<ReportError> = []
+    judged: std.BTreeMap<str, Result<DependencyReport, ReportError>> = std.BTreeMap.new()
+    /// By name and version. `.None` for one that the index does not list.
+    said: std.BTreeMap<str, Result<Option<CrateSaid>, str>> = std.BTreeMap.new()
+    /// The versions of a crate that cargo could lock, newest first. Only of the crates a search looks at:
+    /// those of a whole lock file are hundreds of MB.
+    listed: std.BTreeMap<str, Result<Vec<(CrateId, CrateLine)>, str>> = std.BTreeMap.new()
+}
+
+pub fn lock_run(root: str, report: Report, config: Config, accept: [str]) -> LockRun {
+    let run = LockRun {
+        root: root.clone(), config: config.clone(), now: report.generated_at, accept: accept.to_vec(),
+        ecosystems: enabled_in(config), manifests: report.manifests.clone(),
+    }
+    for one in report.dependencies {
+        let dep = one.dependency.clone()
+        if dep.ecosystem is .Cargo && dep.place() is .Some(at) && file_name(at.path) == "Cargo.lock" {
+            let _ = run.locks.insert(at.path.clone())
+            if !dep.transitive { push_under(mut run.direct, direct_key(at.path, dep.name, dep.version ?? ""), one.clone()) }
+        }
+    }
+    run
+}
+
+priv fn direct_key(path: str, name: str, version: str) -> str { "$path\0$name\0$version" }
+
+/// Where an update of it is written.
+pub fn Dependency.place(d: Dependency) -> Option<Location> {
+    if d.locked is .Some(entry) { .Some(entry.at.clone()) } else { d.location.clone() }
+}
+
+/// The file at `path` as it was first read.
+pub fn LockRun.source(mut run: LockRun, path: str) -> Source needs { std.sys.Fs } fails { Refused } {
+    if !run.sources.contains(path) {
+        let read: Result<Source, Refused> = try read_source(run.root, path, run.ecosystems)
+        run.sources.insert(path.clone(), read)
+    }
+    match run.sources.get_cloned(path) {
+        .Some(.Ok(source)) => source
+        .Some(.Err(e)) => fail e
+        .None => fail Refused { why: "not read" }
+    }
+}
+
+// What the sources say.
+
+/// What `taka check` says of a version, or the first source that failed: then there is no verdict.
+///
+/// shortcut: one after the other, as the search needs them: up to a minute for 150 crates on a first run.
+/// Ask in parallel if that hurts.
+priv fn LockRun.judge(mut run: LockRun, name: str, version: str) -> DependencyReport
+    needs { Access, Fetch, std.Log }
+    fails { ReportError }
+{
+    let key = "$name\0$version"
+    if !run.judged.contains(key) {
+        let judged: Result<DependencyReport, ReportError> = .Err(
+            ReportError { scope: name.clone(), message: "$version cannot be checked" })
+        if Ecosystem.Cargo.parse_arg("$name@$version") is .Some(dep) {
+            let report = check(dep.clone(), run.config, run.now)
+            if !report.errors.is_empty() {
+                judged = .Err(report.errors[0].clone())
+            } else if !report.dependencies.is_empty() {
+                judged = .Ok(report.dependencies[0].clone())
+            }
+        }
+        run.judged.insert(key.clone(), judged)
+    }
+    match run.judged.get_cloned(key) {
+        .Some(.Ok(report)) => report
+        .Some(.Err(e)) => fail e
+        .None => fail ReportError { scope: name.clone(), message: "$version cannot be checked" }
+    }
+}
+
+/// The verdict on a version that would enter the lock file at `path`, in place of `from` if it moves one.
+/// What the project declares moves only as its own update may too, or to the version accepted for it.
+pub fn LockRun.judge_entering(mut run: LockRun, path: str, name: str, from: Option<str>, version: str) -> Verdict
+    needs { Access, Fetch, std.Log }
+    fails { ReportError }
+{
+    let verdict = run.judge(name, version)?.verdict()
+    let .Some(locked) = from else { return verdict }
+    if verdict.action != Action.Allow { return verdict }
+    let was = run.version_read(path, name, locked)
+    for one in run.direct.get_cloned(direct_key(path, name, was)) ?? [] {
+        if one.chosen(run.accept) is .Some((to, accepted)) && accepted && to.version == version { continue }
+        let own = judge_update(one.dependency, version, run.config, run.now)?
+        if own.action != Action.Allow { return own }
+    }
+    verdict
+}
+
+/// The version that `name`, now at `from`, had in the lock file at `path` as it was read.
+priv fn LockRun.version_read(run: LockRun, path: str, name: str, from: str) -> str {
+    let at = from.clone()
+    for back in 1..run.edits.len() + 1 {
+        let edit = run.edits[run.edits.len() - back].clone()
+        if edit.path != path { continue }
+        if edit.name == name && edit.version == at {
+            at = edit.from.clone()
+            continue
+        }
+        if edit.lock is .Some(change) {
+            let moved = change.entries.find { one => one.name == name && one.version == at }
+            if moved is .Some(one) && one.from is .Some(was) { at = was.clone() }
+        }
+    }
+    at
+}
+
+/// Asks once for each crate of `wanted` whose version is not known yet.
+priv fn LockRun.ask_crates(mut run: LockRun, wanted: [CrateId]) needs { Fetch, std.tasks.Tasks } {
+    let missing: std.BTreeMap<str, Vec<str>> = std.BTreeMap.new()
+    for id in wanted {
+        if run.said.contains(id.label()) { continue }
+        let versions = missing.remove(id.name) ?? []
+        versions.push(id.version.to_str())
+        missing.insert(id.name.clone(), versions)
+    }
+    let all = missing.entries_cloned()
+    let answers = std.tasks.for_n_bounded(all.len(), AT_ONCE) { i => crates_said(all[i].0, all[i].1) }
+    for some in answers {
+        for (label, said) in some { run.said.insert(label.clone(), said.clone()) }
+    }
+}
+
+priv fn crates_said(name: str, versions: [str]) -> Vec<(str, Result<Option<CrateSaid>, str>)> needs { Fetch } {
+    let found: Vec<(str, Result<Option<CrateSaid>, str>)> = []
+    let lines: Result<Vec<CrateLine>, str> = crate_lines(name, versions)
+    for version in versions {
+        let said: Result<Option<CrateSaid>, str> = .Ok(.None)
+        match lines {
+            .Err(why) => said = .Err(why.clone())
+            .Ok(all) => for line in all {
+                if line.vers != version { continue }
+                let package: Result<CratePackage, Refused> = try crate_of_line(line)
+                said = .Ok(.Some(CrateSaid {
+                    yanked: line.yanked, cksum: line.cksum.clone(), rust_version: line.rust_version.clone(), package,
+                }))
+                break
+            }
+        }
+        found.push(("$name $version", said))
+    }
+    found
+}
+
+/// The lines of the index for the crate `name`: those of `versions`, or all when there is none.
+priv fn crate_lines(name: str, versions: [str]) -> Result<Vec<CrateLine>, str> needs { Fetch } {
+    let lines: Vec<CrateLine> = []
+    let read: Result<(), SourceError> = try {
+        for text in crate_index(name)? {
+            // One that cannot be read may be a version that matters. Only the first fields of each: reading all
+            // is slow for a crate of a thousand versions.
+            let (short, _) = index_line(text)?
+            if !versions.is_empty() && !(versions.any { v => v == short.vers }) { continue }
+            lines.push(std.json.decode<CrateLine>(text) catch { std.json.Bad { at, .. } => fail unreadable_line(at) })
+        }
+    }
+    if read is .Err(e) { .Err(e.text()) } else { .Ok(lines) }
+}
+
+priv fn LockRun.list_crate(mut run: LockRun, name: str) needs { Fetch } {
+    if run.listed.contains(name) { return }
+    let listed: Result<Vec<(CrateId, CrateLine)>, str> = match crate_lines(name, []) {
+        .Err(why) => .Err(why.clone())
+        .Ok(lines) => {
+            let all: Vec<(CrateId, CrateLine)> = []
+            for line in lines {
+                if line.yanked || (line.v ?? 1) > 2 { continue }
+                let version: Option<semver.Version> = try semver.Version.parse(line.vers)
+                if version is .Some(v) {
+                    all.push((CrateId { name: name.clone(), version: v.clone(), source: .Some(CRATES_IO[0]) }, line.clone()))
+                }
+            }
+            all.sort_by { a, b => b.0.cmp(a.0) }
+            .Ok(all)
+        }
+    }
+    run.listed.insert(name.clone(), listed)
+}
+
+/// The versions of a crate that cargo could lock, newest first.
+pub fn LockRun.crate_versions(mut run: LockRun, name: str) -> Vec<CrateId> needs { Fetch } fails { ReportError } {
+    run.list_crate(name)
+    match run.listed.get_view(name) {
+        .Some(.Ok(all)) => [id.clone() for (id, _) in all]
+        .Some(.Err(why)) => fail ReportError { scope: name.clone(), message: why.clone() }
+        .None => []
+    }
+}
+
+priv fn LockRun.crate_line(mut run: LockRun, id: CrateId) -> CrateLine needs { Fetch } fails { Refused } {
+    run.list_crate(id.name)
+    match run.listed.get_view(id.name) {
+        .Some(.Ok(all)) => {
+            for (one, line) in all {
+                if one.version == id.version { return line.clone() }
+            }
+        }
+        .Some(.Err(why)) => fail Refused { why: why.clone() }
+        .None => {}
+    }
+    fail Refused { why: "it is not in the index" }
+}
+
+pub fn LockRun.crate_package_of(mut run: LockRun, id: CrateId) -> CratePackage needs { Fetch } fails { Refused } {
+    crate_of_line(run.crate_line(id)?)?
+}
+
+/// Why the project's Rust is too old for `id`, if so.
+pub fn LockRun.crate_too_new(mut run: LockRun, id: CrateId, rust: Option<semver.Version>) -> Option<str> needs { Fetch } {
+    try { crate_too_new(run.crate_line(id)?.rust_version, rust)? } catch { Refused { why } => .Some("cannot be read: $why") }
+}
+
+// The updates.
+
+/// A chosen proposal for a dependency that a lock file holds.
+pub struct LockUpdate {
+    pub dep: Dependency
+    pub entry: LockEntry
+    pub proposal: Proposal
+    pub pin: Option<str>
+    pub accepted: bool
+}
+
+/// What taka knows of `lock` with these `members`. What is neither a member nor from crates.io is left out:
+/// the graph takes it as fixed.
+priv fn members_of(members: CargoMembers, lock: CrateGraph) -> KnownCrates fails { Refused } {
+    let packages: std.BTreeMap<CrateId, CratePackage> = std.BTreeMap.new()
+    for (id, package) in members.packages {
+        if !lock.packages.contains(id) { fail Refused { why: "${id.label()} is a member, and is not locked" } }
+        packages.insert(id.clone(), package.clone())
+    }
+    match members.patches {
+        .Ok(patches) => KnownCrates { packages, patches: patches.clone() }
+        .Err(e) => fail Refused { why: e.why.clone() }
+    }
+}
+
+/// What the lock file `text` has to change for the update, from what the index says and `manifests`, those
+/// of the whole lock file: each a path, its text, and its text as the update leaves it.
+priv fn LockRun.change_of(mut run: LockRun, update: LockUpdate, text: str, manifests: [(str, str, str)]) -> LockChange
+    needs { Access, Fetch, std.Log, std.tasks.Tasks }
+    fails { Refused, ReportError }
+{
+    let dep = update.dep.clone()
+    let path = update.entry.at.path.clone()
+    let version = update.proposal.version.clone()
+    let (lock, old, was, known, rust) = try {
+        if update.entry.declared is .Err(why) { fail Refused { why: why.clone() } }
+        // Before anything is sent: the name of a package from elsewhere stays here.
+        if dep.foreign.is_some() { fail Refused { why: NOT_CRATES_IO } }
+        let lock = crate_graph(text)?
+        let old = lock.entry(dep.name, dep.version ?? "")?
+        // The lock file is that of the manifests as they are, the new one of those the update leaves.
+        let was = cargo_members(cargo_dir(path), [(p.clone(), t.clone()) for (p, t, _) in manifests])?
+        let members = cargo_members(cargo_dir(path), [(p.clone(), t.clone()) for (p, _, t) in manifests])?
+        (lock, old, members_of(was, lock)?, members_of(members, lock)?, members.rust.clone())
+    } catch {
+        Refused { why } => fail Refused { why: with_command(dep, version, why) }
+    }
+    let new = CrateId {
+        name: old.name.clone(), source: old.source.clone(),
+        version: crate_version(version) catch { Refused { why } => fail Refused { why: with_command(dep, version, why) } },
+    }
+    // No other name is sent.
+    let registry = [id.clone() for id in lock.packages.keys_cloned() if id.listed()]
+    registry.push(new.clone())
+    run.ask_crates(registry)
+    // A source that failed is said before anything else: what it did not say could change the answer.
+    let answers: Vec<(CrateId, CrateSaid)> = []
+    for id in registry {
+        let said = match run.said.get_cloned(id.label()) {
+            .Some(.Ok(.Some(said))) => said
+            // No command: cargo could lock what could not be judged.
+            .Some(.Err(why)) => fail ReportError { scope: id.name.clone(), message: why }
+            _ => fail Refused { why: with_command(dep, version, "${id.label()} is not in the index") }
+        }
+        answers.push((id.clone(), said))
+    }
+    let checksum = ""
+    for (id, said) in answers {
+        let package = match said.package {
+            .Ok(package) => package.clone()
+            .Err(e) => fail Refused { why: with_command(dep, version, "${id.label()}: ${e.why}") }
+        }
+        was.packages.insert(id.clone(), package.clone())
+        known.packages.insert(id.clone(), package)
+        if id != new { continue }
+        checksum = said.cksum.clone()
+        if said.yanked { fail Refused { why: with_command(dep, version, "${new.label()} is yanked") } }
+        let too_new = crate_too_new(said.rust_version, rust) catch {
+            Refused { why } => fail Refused { why: with_command(dep, version, why) }
+        }
+        // No command: cargo would lock it too.
+        if too_new is .Some(why) { fail Refused { why: "${dep.name} $version $why" } }
+    }
+    // No command: most would fail, and the others would lock versions nobody judged.
+    solve_lock(path, lock, was, known, old, new, checksum, rust, mut run)?
+}
+
+/// Why `dep`, an entry of the lock file at `path`, is not in `left`, what the earlier updates leave of it.
+priv fn LockRun.overtaken(run: LockRun, dep: Dependency, path: str, left: [Dependency]) -> str {
+    let at = dep.version.clone() ?? ""
+    for edit in run.edits {
+        if edit.path != path { continue }
+        let .Some(change) = edit.lock else { continue }
+        for one in change.entries {
+            if one.name == dep.name && one.from == .Some(at.clone()) { at = one.version.clone() }
+        }
+    }
+    if at != (dep.version ?? "") && (left.any { one => one.name == dep.name && one.version == .Some(at.clone()) }) {
+        return "an earlier update of this lock file moves it to $at"
+    }
+    "an earlier update of this lock file removes it"
+}
+
+/// The edit for `update`, judged on what the earlier ones leave, and the files it was judged on.
+///
+/// shortcut: each update parses the whole lock file a few times, here and in `apply`. Parse it once per file
+/// if a real project has a thousand updates in one.
+pub fn LockRun.edit(mut run: LockRun, update: LockUpdate) -> (Edit, Vec<str>)
+    needs { Access, Fetch, std.Log, std.sys.Fs, std.tasks.Tasks }
+    fails { Refused }
+{
+    let dep = update.dep.clone()
+    let path = update.entry.at.path.clone()
+    let version = update.proposal.version.clone()
+    let read = run.source(path)?.text.clone()
+    // Before the first parse of the whole file.
+    crate_lock_fits(dep, version, read)?
+    let files: Vec<str> = [path.clone()]
+    // All of them decide the answer: a feature changed in any one changes it.
+    let manifests: Vec<(str, str)> = []
+    for name in run.manifests.get_cloned(path) ?? [] {
+        let source = run.source(name)?
+        manifests.push((name.clone(), run.texts.get_cloned(name) ?? source.text.clone()))
+        files.push(name.clone())
+    }
+    let text = run.texts.get_cloned(path) ?? read.clone()
+    let left = crates_alone(path, text)?
+    // By name and version: an earlier update may have removed lines above it.
+    let found = left.find { one => one.name == dep.name && one.version == dep.version }
+    let .Some(alone) = found else { fail Refused { why: run.overtaken(dep, path, left) } }
+    // A line of the manifests that no package uses.
+    if alone.transitive && !dep.transitive {
+        fail Refused { why: "a manifest names it, but only other packages need it: it is not updated" }
+    }
+    let requirements = requirements_of(dep, version, manifests)?
+    if !requirements.is_empty() {
+        // Another project that takes a package of this one by its path locks what it requires.
+        for other in run.locks.to_vec_cloned() {
+            if other == path { continue }
+            let source = run.source(other)?
+            if also_locked(manifests, source.text) is .Some(name) {
+                fail Refused { why: "`$name` is also locked in $other, which would no longer match its manifest" }
+            }
+        }
+    }
+    let texts: Vec<(str, str, str)> = []
+    for (name, was) in manifests {
+        let lines = [(one.line, one.before.clone(), one.after.clone()) for one in requirements if one.path == name]
+        texts.push((name.clone(), was.clone(), with_lines(was, lines)?))
+    }
+    let change = run.change_of(update, text, texts) catch {
+        Refused { why } => fail Refused { why }
+        ReportError { scope, message } => {
+            run.errors.push(ReportError { scope: scope.clone(), message: message.clone() })
+            fail Refused { why: "$scope: $message" }
+        }
+    }
+    // The rules may allow such an update, a major too, only for what it fixes. By name: what the rules allow
+    // is never `accepted`.
+    if change.kept == .Some(true) && !run.accept.contains(dep.name)
+        && update.proposal.facts.get_cloned(.FixesExploited) == .Some(Fact.Bool(true))
+    {
+        let stays = "${dep.name} ${alone.in_use()}, which is exploited, would stay in the lock file"
+        fail Refused { why: "$stays; pass --accept ${dep.name} to include it" }
+    }
+    let entering: Vec<(str, DependencyReport)> = []
+    for one in change.entries {
+        // Those with a checksum move or are added.
+        if one.checksum.is_none() { continue }
+        let judged: Option<DependencyReport> = try run.judge(one.name, one.version)
+        let allowed = judged is .Some(report) && report.verdict().action == Action.Allow
+        if !allowed { fail Refused { why: "${one.name} ${one.version} is not allowed to enter" } }
+        if judged is .Some(report) { entering.push(("${one.name}\0${one.version}", report.clone())) }
+    }
+    let new = crate_relocked(alone, text, version, update.pin, change)?
+    // The line in the file as it was read.
+    let lines = text_lines(read)
+    let line = update.entry.at.line
+    if line == 0 || line > lines.len() { fail Refused { why: "the file no longer has this line" } }
+    let edit = Edit {
+        ecosystem: dep.ecosystem, name: dep.name.clone(), path: path.clone(), line, raw: alone.raw.clone(),
+        from: alone.in_use(), version, pin: update.pin.clone(), before: lines[line - 1].clone(),
+        after: lines[line - 1].clone(), lock: .Some(change), requirements, verdict: update.proposal.verdict.action,
+        accepted: update.accepted,
+    }
+    edit.reads_back(text, new)?
+    run.texts.insert(path, new)
+    for (name, was, now) in texts {
+        if was != now { run.texts.insert(name.clone(), now.clone()) }
+    }
+    for (key, report) in entering { run.entering.insert(key.clone(), report.clone()) }
+    run.edits.push(edit.clone())
+    (edit, files)
+}
+
+/// The manifest lines that keep `dep`, an entry of their lock file, from `version`.
+pub fn requirements_of(dep: Dependency, version: str, manifests: [(str, str)]) -> Vec<RequirementChange> fails { Refused } {
+    let old = crate_version(dep.version ?? "")?
+    let new = crate_version(version)?
+    let all: Vec<RequirementChange> = []
+    for (path, text) in manifests { all.append_cloned(requirement_changes(path, text, dep.name, old, new)?) }
+    all
+}
+
+/// Refused unless the lock file `new` holds the packages of `old`, less those the edit removes, with those
+/// it moves at their version and pin and those it adds, and the one it updates if that stays.
+pub fn Edit.reads_back(edit: Edit, old: str, new: str) fails { Refused } {
+    let change = edit.lock.clone() ?? LockChange {}
+    let want: Vec<Dependency> = []
+    for dep in crates_alone(edit.path, old)? {
+        let version = dep.version.clone() ?? ""
+        if change.removed.contains("${dep.name} $version") { continue }
+        let one = dep.clone()
+        if dep.name == edit.name && version == edit.from {
+            // The version that stays is still wanted, now that only packages from crates.io name it.
+            if change.kept == .Some(true) {
+                let stays = dep.clone()
+                stays.transitive = true
+                want.push(stays)
+            }
+            one.raw = edit.version.clone()
+            one.version = .Some(edit.version.clone())
+            one.pin = edit.pin.clone()
+        } else {
+            let moved = change.entries.find { e => e.name == dep.name && e.from == .Some(version.clone()) && e.checksum.is_some() }
+            if moved is .Some(e) {
+                one.raw = e.version.clone()
+                one.version = .Some(e.version.clone())
+                one.pin = e.checksum.clone()
+            }
+        }
+        want.push(one)
+    }
+    for e in change.entries {
+        if e.from.is_some() { continue }
+        want.push(Dependency {
+            ecosystem: edit.ecosystem, name: e.name.clone(), version: .Some(e.version.clone()), pin: e.checksum.clone(),
+            pin_source: .Some(.Lockfile), raw: e.version.clone(), foreign: .None, transitive: true,
+        })
+    }
+    let got = crates_alone(edit.path, new)?
+    // Lines move, and so may the updated entry among those of its name.
+    for i in 0..want.len() { want[i].location = .None }
+    for i in 0..got.len() { got[i].location = .None }
+    want.sort_by { a, b => (a.name.clone(), a.raw.clone()).cmp((b.name.clone(), b.raw.clone())) }
+    got.sort_by { a, b => (a.name.clone(), a.raw.clone()).cmp((b.name.clone(), b.raw.clone())) }
+    if want != got { fail Refused { why: NOT_READ_BACK } }
+}

@@ -1,0 +1,377 @@
+/// The command line.
+namespace taka
+
+/// Security-first dependency updater.
+@derive(cli.Command)
+pub enum Cli {
+    /// List the dependencies and judge the versions in use.
+    Scan(ScanArgs)
+    /// `scan`, and propose updates. No dependency file is changed.
+    Plan(PlanArgs)
+    /// Write the edits of a plan, once all of them are checked. No network.
+    Apply(ApplyArgs)
+    /// Say whether to download one dependency, from registry metadata only.
+    Check(CheckArgs)
+    /// Work with the configuration.
+    Config(ConfigCommand)
+}
+
+@derive(cli.Command)
+pub struct ScanArgs {
+    @cli.Command(value_name: "FORMAT", help: "Format of the report: terminal or json", default: "terminal")
+    format: str
+    @cli.Command(value_name: "FILE", help: "Configuration file to read instead of `.taka.yaml`")
+    config: Option<str>
+    @cli.Command(value_name: "FILE", help: "Also write the log, at debug level, to this file")
+    log_file: Option<str>
+    @cli.Command(short: "v", long: "", count: true, help: "Log more: -v for info, -vv for debug")
+    verbose: u64
+    @cli.Command(help: "Answer from the cache only")
+    offline: bool
+    @cli.Command(help: "Exit with 3 on a block or review finding")
+    exit_code: bool
+    @cli.Command(positional: true, default: ".")
+    path: str
+}
+
+@derive(cli.Command)
+pub struct PlanArgs {
+    @cli.Command(value_name: "FORMAT", help: "Format of the report: terminal or json", default: "terminal")
+    format: str
+    @cli.Command(value_name: "FILE", help: "Configuration file to read instead of `.taka.yaml`")
+    config: Option<str>
+    @cli.Command(value_name: "FILE", help: "Also write the log, at debug level, to this file")
+    log_file: Option<str>
+    @cli.Command(short: "v", long: "", count: true, help: "Log more: -v for info, -vv for debug")
+    verbose: u64
+    @cli.Command(help: "Answer from the cache only")
+    offline: bool
+    @cli.Command(help: "Exit with 3 on a block or review finding, 2 on an update, even one held back or that needs a newer Rust")
+    exit_code: bool
+    @cli.Command(value_name: "FILE", help: "Also write the JSON report, the plan of `apply`, to this file")
+    out: Option<str>
+    @cli.Command(value_name: "NAME", help: "Also plan the `review` update held back for this dependency. Repeatable")
+    accept: Vec<str>
+    @cli.Command(positional: true, default: ".")
+    path: str
+}
+
+@derive(cli.Command)
+pub struct ApplyArgs {
+    @cli.Command(value_name: "FORMAT", help: "Format of the report: terminal or json", default: "terminal")
+    format: str
+    @cli.Command(value_name: "FILE", help: "Configuration file to read instead of `.taka.yaml`")
+    config: Option<str>
+    @cli.Command(value_name: "FILE", help: "Also write the log, at debug level, to this file")
+    log_file: Option<str>
+    @cli.Command(short: "v", long: "", count: true, help: "Log more: -v for info, -vv for debug")
+    verbose: u64
+    @cli.Command(positional: true, help: "A file written by `plan --out`")
+    plan: str
+    @cli.Command(positional: true, default: ".")
+    path: str
+}
+
+@derive(cli.Command)
+pub struct CheckArgs {
+    @cli.Command(value_name: "FORMAT", help: "Format of the report: terminal or json", default: "terminal")
+    format: str
+    @cli.Command(value_name: "FILE", help: "Configuration file to read instead of `.taka.yaml`")
+    config: Option<str>
+    @cli.Command(value_name: "FILE", help: "Also write the log, at debug level, to this file")
+    log_file: Option<str>
+    @cli.Command(short: "v", long: "", count: true, help: "Log more: -v for info, -vv for debug")
+    verbose: u64
+    @cli.Command(help: "Answer from the cache only")
+    offline: bool
+    @cli.Command(positional: true, help: "docker, github-actions, cargo, npm or pypi")
+    ecosystem: str
+    @cli.Command(positional: true, help: "Such as `serde@1.0.200`")
+    reference: str
+}
+
+@derive(cli.Command)
+pub enum ConfigCommand {
+    /// Print the merged configuration, with where each rule comes from.
+    Show(ConfigArgs)
+    /// Check the configuration.
+    Validate(ConfigArgs)
+    /// Print the JSON Schema of a configuration file.
+    Schema
+}
+
+@derive(cli.Command)
+pub struct ConfigArgs {
+    @cli.Command(value_name: "FILE", help: "Configuration file to read instead of `.taka.yaml`")
+    config: Option<str>
+    @cli.Command(value_name: "FILE", help: "Also write the log, at debug level, to this file")
+    log_file: Option<str>
+    @cli.Command(short: "v", long: "", count: true, help: "Log more: -v for info, -vv for debug")
+    verbose: u64
+    @cli.Command(positional: true, default: ".")
+    path: str
+}
+
+pub fn main() -> u8 {
+    // Each system service by name, never `std.sys.Host` nor `http.Client.Host`: they bring the one that
+    // spawns processes, and without it the compiler refuses any code below that would.
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Clock.Live, std.sys.Net.Live,
+        std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, std.tasks.PoolTasks,
+    } {
+        let skipped = std.sys.Env.var_non_empty("NO_PROXY") ?? std.sys.Env.var_non_empty("no_proxy") ?? ""
+        provide {
+            Tunnels(proxy_setting(), move skipped), tls.awslc.Sys, tls.awslc.Live, http.Client.Live,
+            http.Client.Decompress(MAX_NPM_DOCUMENT), Fetch.Live,
+        } {
+            run()
+        }
+    }
+}
+
+/// The whole program, whatever answers for the network and the clock.
+pub fn run() -> u8 needs { Fetch, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    try {
+        let command = cli.parse_versioned<Cli>("taka", "taka $VERSION", options_last(std.os.args()))?
+        let (verbose, file) = command.logging()
+        if file is .Some(path) {
+            // Said at once, not by a log that stays empty.
+            append(path, "") catch { e => fail Refused { why: "log file: ${e.kind.message()}" } }
+        }
+        provide { std.Log.Null, Journal(verbose, file) } { command.run()? }
+    } catch {
+        cli.Usage { message, usage, code, kind } => {
+            // Not 2 for a wrong command line: here it means "updates available".
+            if cli.report(cli.Usage { message, usage, code, kind }) == 0 { 0 } else { 1 }
+        }
+        ConfigError { file, line, message } => {
+            std.sys.Stdio.eprintln(clean("error: ${ConfigError { file, line, message }.text()}"))
+            1
+        }
+        Refused { why } => {
+            std.sys.Stdio.eprintln(clean("error: $why"))
+            1
+        }
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("error: output: ${kind.message()}")
+            1
+        }
+    }
+}
+
+priv fn Cli.logging(c: Cli) -> (u64, Option<str>) {
+    match c {
+        .Scan(a) => (a.verbose, a.log_file.clone())
+        .Plan(a) => (a.verbose, a.log_file.clone())
+        .Apply(a) => (a.verbose, a.log_file.clone())
+        .Check(a) => (a.verbose, a.log_file.clone())
+        .Config(.Show(a)) => (a.verbose, a.log_file.clone())
+        .Config(.Validate(a)) => (a.verbose, a.log_file.clone())
+        .Config(.Schema) => (0, .None)
+    }
+}
+
+priv fn Cli.run(c: Cli) -> u8
+    needs { Fetch, std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+    fails { ConfigError, Refused, std.sys.IoError }
+{
+    match c {
+        .Scan(args) => return args.run()?
+        .Plan(args) => return args.run()?
+        .Apply(args) => return args.run()?
+        .Check(args) => return args.run()?
+        .Config(.Show(args)) => print(configured(args.path, args.config)?.show())?
+        .Config(.Validate(args)) => {
+            let _ = configured(args.path, args.config) catch {
+                // Bare, so that the line starts with `<file>:<line>:`.
+                e => {
+                    std.sys.Stdio.eprintln(clean(e.text()))
+                    return 1
+                }
+            }
+            print("ok\n")?
+        }
+        .Config(.Schema) => print(CONFIG_SCHEMA)?
+    }
+    0
+}
+
+priv fn configured(root: str, explicit: Option<str>) -> Config needs { std.Log, std.sys.Fs } fails { ConfigError } {
+    let config = load_config(root, explicit)?
+    std.Log.info("configuration from ${std.text.join(config.sources, ", ")}")
+    config
+}
+
+/// `args` with the options before the command moved after it: `taka --format json check ...`.
+priv fn options_last(args: [str]) -> Vec<str> {
+    let first: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() && args[i].starts_with("-") && args[i] != "-" && args[i] != "--" {
+        first.push(args[i].clone())
+        if (args[i] == "--format" || args[i] == "--config" || args[i] == "--log-file") && i + 1 < args.len() {
+            i += 1
+            first.push(args[i].clone())
+        }
+        i += 1
+    }
+    // No command follows: `--help` and `--version`.
+    if i == args.len() { return first }
+    let all: Vec<str> = []
+    while i < args.len() && args[i] != "--" {
+        all.push(args[i].clone())
+        i += 1
+    }
+    all.append_cloned(first)
+    for rest in args[i..] { all.push(rest.clone()) }
+    all
+}
+
+priv fn ScanArgs.run(a: ScanArgs) -> u8
+    needs { Fetch, std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+    fails { ConfigError, Refused, std.sys.IoError }
+{
+    let as_json = is_json(a.format)?
+    let config = configured(a.path, a.config)?
+    provide {
+        Access.User(config.github_api_url.clone(), access_variables()),
+        Fetch.Cached(cache_dir()?, a.offline),
+    } {
+        let report = scan(a.path, config, false, std.sys.Clock.wall())
+        show(report, as_json)?
+        scan_code(report, a.exit_code)
+    }
+}
+
+priv fn PlanArgs.run(a: PlanArgs) -> u8
+    needs { Fetch, std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+    fails { ConfigError, Refused, std.sys.IoError }
+{
+    let as_json = is_json(a.format)?
+    let config = configured(a.path, a.config)?
+    provide {
+        Access.User(config.github_api_url.clone(), access_variables()),
+        Fetch.Cached(cache_dir()?, a.offline),
+    } {
+        let report = scan(a.path, config, true, std.sys.Clock.wall())
+        plan_of(a.path, mut report, config, a.accept)?
+        show(report, as_json)?
+        if a.out is .Some(file) {
+            save_plan(file, report)?
+            let here = if a.path == "." { "" } else { " ${a.path}" }
+            if !as_json { print("${clean("Written to $file. Apply with: taka apply $file$here")}\n")? }
+        }
+        scan_code(report, a.exit_code)
+    }
+}
+
+/// The scanned repository may hold a link to a file of the user under that name.
+priv fn save_plan(file: str, report: Report) needs { std.sys.Fs } fails { Refused } {
+    let meta: Option<std.sys.Stat> = try std.sys.Fs.lstat(file)
+    if meta is .Some(meta) && meta.kind is .Symlink {
+        fail Refused { why: "$file: the plan is not written through a symbolic link" }
+    }
+    std.sys.Fs.write(file, std.bytes.of_str(report.json())) catch { e => fail Refused { why: "$file: ${e.kind.message()}" } }
+}
+
+priv fn ApplyArgs.run(a: ApplyArgs) -> u8
+    needs { std.Log, std.sys.Clock, std.sys.Fs, std.sys.Stdio }
+    fails { ConfigError, Refused, std.sys.IoError }
+{
+    let as_json = is_json(a.format)?
+    let report = apply(a.path, a.plan, configured(a.path, a.config)?, std.sys.Clock.wall())
+    print(if as_json { report.json() } else { report.terminal() })?
+    if report.errors.is_empty() { 0 } else { 1 }
+}
+
+priv fn CheckArgs.run(a: CheckArgs) -> u8
+    needs { Fetch, std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio }
+    fails { ConfigError, Refused, std.sys.IoError }
+{
+    let as_json = is_json(a.format)?
+    // The project's own policy applies.
+    let config = configured(".", a.config)?
+    let .Some(ecosystem) = Ecosystem.named(a.ecosystem) else {
+        fail Refused { why: "`${a.ecosystem}`: expected docker, github-actions, cargo, npm or pypi" }
+    }
+    let .Some(dep) = ecosystem.parse_arg(a.reference) else {
+        fail Refused { why: "`${a.reference}`: expected ${ecosystem.form()}" }
+    }
+    dep.foreign = ecosystem.routed(".", dep.name)
+    provide {
+        Access.User(config.github_api_url.clone(), access_variables()),
+        Fetch.Cached(cache_dir()?, a.offline),
+    } {
+        let report = check(move dep, config, std.sys.Clock.wall())
+        show(report, as_json)?
+        check_code(report)
+    }
+}
+
+priv fn is_json(format: str) -> bool fails { Refused } {
+    if format != "terminal" && format != "json" { fail Refused { why: "--format: expected terminal or json" } }
+    format == "json"
+}
+
+priv fn cache_dir() -> str needs { std.sys.Env } fails { Refused } {
+    // Not `std.sys.cache_dir`, which is `~/.cache` on macOS too and takes a relative XDG_CACHE_HOME.
+    let mac = std.os.target() is .MacOs
+    if !mac && std.sys.Env.var("XDG_CACHE_HOME") is .Some(cache) && cache.starts_with("/") {
+        return std.path.join(cache, "taka")
+    }
+    let .Some(home) = std.sys.Env.var_non_empty("HOME") else {
+        fail Refused { why: "no cache directory: HOME is not set" }
+    }
+    std.path.join(home, if mac { "Library/Caches/taka" } else { ".cache/taka" })
+}
+
+priv fn show(report: Report, as_json: bool) needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    if as_json { return print(report.json())? }
+    print(report.terminal(in_colour()))?
+}
+
+/// As the conventions of NO_COLOR and CLICOLOR have it.
+priv fn in_colour() -> bool needs { std.sys.Env, std.sys.Stdio } {
+    if std.sys.Env.var_non_empty("NO_COLOR").is_some() { return false }
+    if std.sys.Env.var_non_empty("CLICOLOR_FORCE").is_some() { return true }
+    let asked = std.sys.Env.var_non_empty("CLICOLOR")
+    if asked == .Some("0") { return false }
+    let able = (std.sys.Env.var_non_empty("TERM") ?? "dumb") != "dumb" || asked.is_some() || std.sys.Env.var_non_empty("CI").is_some()
+    able && std.sys.Stdio.is_tty(1)
+}
+
+/// Warnings on the error output, more with `-v` and `-vv`, and everything in `file`. Only taka's own lines:
+/// it is not there yet when the network layers start, whose lines could hold header values.
+layer Journal(verbose: u64, move file: Option<str>): std.Log needs { std.Log, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    fn enabled(level: std.log.Level, _target: str) -> bool { file.is_some() || is_shown(level, verbose) }
+    fn emit(level: std.log.Level, _target: str, _ctx: Option<std.log.SpanContext>, msg: str, _fields: [std.log.Field]) {
+        let name = match level {
+            .Error => "error"
+            .Warn => "warning"
+            .Info => "info"
+            .Debug | .Trace => "debug"
+        }
+        // A message can quote the scanned repository or a server.
+        let line = "$name: ${clean(msg)}"
+        if is_shown(level, verbose) { std.sys.Stdio.eprintln(line) }
+        // A full disk is no reason to stop.
+        if file is .Some(path) { let _: Option<()> = try append(path, "${std.time.format_rfc3339(std.sys.Clock.wall())} $line\n") }
+    }
+    ..
+}
+
+priv fn is_shown(level: std.log.Level, verbose: u64) -> bool {
+    let least = if verbose == 0 { std.log.Level.Warn } else if verbose == 1 { std.log.Level.Info } else { std.log.Level.Debug }
+    level.severity() >= least.severity()
+}
+
+priv fn append(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Append)?
+    let written: Result<(), std.sys.IoError> = try std.sys.Fs.write_all(fd, std.bytes.of_str(text))
+    std.sys.Fs.close(move fd)?
+    written?
+}
+
+/// A reader that stopped early, as `head` does, is not an error.
+priv fn print(text: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let _ = std.sys.Stdio.write_out_or_broken_pipe(text)?
+}

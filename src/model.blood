@@ -1,0 +1,237 @@
+/// The data every part of taka exchanges.
+namespace taka
+
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+@std.Json(rename_all: "kebab-case")
+pub enum Ecosystem {
+    Docker
+    GithubActions
+    Cargo
+    Npm
+    Pypi
+}
+
+pub const ECOSYSTEMS: [Ecosystem; 5] = [.Docker, .GithubActions, .Cargo, .Npm, .Pypi]
+
+/// As written in the configuration and the report.
+pub fn Ecosystem.name(e: Ecosystem) -> str {
+    match e {
+        .Docker => "docker"
+        .GithubActions => "github-actions"
+        .Cargo => "cargo"
+        .Npm => "npm"
+        .Pypi => "pypi"
+    }
+}
+
+pub fn Ecosystem.named(name: str) -> Option<Ecosystem> {
+    for e in ECOSYSTEMS {
+        if e.name() == name { return .Some(e) }
+    }
+    .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum UpdateType {
+    Major
+    Minor
+    Patch
+    Digest
+    Pin
+}
+
+pub const UPDATE_TYPES: [UpdateType; 5] = [.Major, .Minor, .Patch, .Digest, .Pin]
+
+pub fn UpdateType.name(t: UpdateType) -> str {
+    match t {
+        .Major => "major"
+        .Minor => "minor"
+        .Patch => "patch"
+        .Digest => "digest"
+        .Pin => "pin"
+    }
+}
+
+pub fn UpdateType.named(name: str) -> Option<UpdateType> {
+    for t in UPDATE_TYPES {
+        if t.name() == name { return .Some(t) }
+    }
+    .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum DateOrigin {
+    Registry
+    Publisher
+}
+
+pub fn DateOrigin.name(o: DateOrigin) -> str {
+    match o {
+        .Registry => "registry"
+        .Publisher => "publisher"
+    }
+}
+
+/// What a rule can test. No other key exists.
+@derive(Copy, Eq, Hash, Show)
+pub enum Key {
+    Age
+    Vulnerabilities
+    IntroducesVulnerability
+    FixesExploited
+    Malicious
+    UpdateType
+    Pinned
+    MovedTag
+    Exploited
+    Eol
+    Archived
+    Withdrawn
+}
+
+pub const KEYS: [Key; 12] = [
+    .Age, .Vulnerabilities, .IntroducesVulnerability, .FixesExploited, .Malicious, .UpdateType,
+    .Pinned, .MovedTag, .Exploited, .Eol, .Archived, .Withdrawn,
+]
+
+pub fn Key.name(k: Key) -> str {
+    match k {
+        .Age => "age"
+        .Vulnerabilities => "vulnerabilities"
+        .IntroducesVulnerability => "introduces_vulnerability"
+        .FixesExploited => "fixes.exploited"
+        .Malicious => "malicious"
+        .UpdateType => "update_type"
+        .Pinned => "pinned"
+        .MovedTag => "moved_tag"
+        .Exploited => "exploited"
+        .Eol => "eol"
+        .Archived => "archived"
+        .Withdrawn => "withdrawn"
+    }
+}
+
+pub fn Key.named(name: str) -> Option<Key> {
+    for k in KEYS {
+        if k.name() == name { return .Some(k) }
+    }
+    .None
+}
+
+/// An answer reduced to what a rule can test. `Unknown` and `NotAssessed` never mean clean.
+@derive(Eq, Show)
+pub enum Fact {
+    Bool { value: bool }
+    Age { days: u64, origin: DateOrigin }
+    Count { n: u64 }
+    Kind { kind: UpdateType }
+    Unknown { reason: str }
+    NotApplicable
+    NotAssessed
+}
+
+/// An answer from a source. `Unknown` and `NotAssessed` never mean clean.
+@derive(Eq, Show)
+pub enum Signal<T> {
+    Value { value: T }
+    NotApplicable
+    Unknown { reason: str }
+    NotAssessed
+}
+
+/// Why a version is not known.
+pub const NO_LOCKFILE: str = "no lockfile: the version in use is not known"
+/// Why a date is unknown when every source answered and none has one.
+pub const NO_RELEASE_DATE: str = "no release date available"
+
+@derive(Copy, Eq, Show)
+pub struct Dated {
+    pub at: std.time.Timestamp
+    pub origin: DateOrigin
+}
+
+/// A date in the future is no proof of age: zero days.
+pub fn age(date: Signal<Dated>, now: std.time.Timestamp) -> Fact {
+    match date {
+        .Value(dated) => {
+            let seconds = std.num.max(std.time.between(dated.at, now).ns, 0) / 1_000_000_000
+            .Age { days: (seconds / 86_400).to_u64(), origin: dated.origin }
+        }
+        .NotApplicable => .NotApplicable
+        .Unknown(reason) => .Unknown(reason.clone())
+        .NotAssessed => .NotAssessed
+    }
+}
+
+/// One version a registry lists.
+pub struct Release {
+    pub version: str
+    pub pin: Option<str>
+    /// `.None` when the listing has no dates: `Ecosystem.date` then asks for one.
+    pub date: Option<Signal<Dated>>
+    /// Yanked or deprecated: never proposed.
+    pub withdrawn: bool
+    /// Why the project cannot take it: its Rust is too old. It is then no candidate.
+    pub unusable: Option<str> = .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum PinSource {
+    Inline
+    Lockfile
+}
+
+pub fn PinSource.name(s: PinSource) -> str {
+    match s {
+        .Inline => "inline"
+        .Lockfile => "lockfile"
+    }
+}
+
+/// A line of a file, its path relative to the scanned root.
+@derive(Eq, Show)
+pub struct Location {
+    pub path: str
+    pub line: u64
+}
+
+/// One manifest requirement a lock file entry answers to.
+@derive(Eq, Show)
+pub struct Declared {
+    pub path: str
+    pub requirement: str
+}
+
+/// The lock file entry behind a dependency that was given a manifest line.
+@derive(Eq, Show)
+pub struct LockEntry {
+    /// Where the lock file names it.
+    pub at: Location
+    /// Every declaration bound to the entry, or why they cannot all be known.
+    pub declared: Result<Vec<Declared>, str>
+    /// The lowest Rust that the packages of the project declare.
+    pub rust: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct Dependency {
+    pub ecosystem: Ecosystem
+    pub name: str
+    pub version: Option<str>
+    /// Digest or commit.
+    pub pin: Option<str>
+    pub pin_source: Option<PinSource>
+    /// As written by the user or in the file.
+    pub raw: str
+    /// Set when the package does not come from the ecosystem's own registry: why. It is then
+    /// reviewed as it is, and no source is told its name.
+    pub foreign: Option<str>
+    /// `.None` for one named on the command line.
+    pub location: Option<Location> = .None
+    pub transitive: bool = false
+    /// It does not say what is used, such as an image in a variable: no source can be asked.
+    pub unresolved: bool = false
+    /// Why, when that can be said.
+    pub unresolved_reason: Option<str> = .None
+    pub locked: Option<LockEntry> = .None
+}

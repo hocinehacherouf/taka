@@ -1,14 +1,8 @@
-# Optional contributor setup: `mise install` gets the right Rust.
-# rustup keeps working without mise.
-
-[settings]
-# Rust comes from rust-toolchain.toml (also read by CI), so the version lives in one place.
-idiomatic_version_file_enable_tools = ["rust"]
+# Optional contributor setup. Blood itself comes from scripts/install-blood.sh.
 
 [tasks.check]
-description = "Run what the CI runs"
+description = "Run what the CI runs, without what needs the network"
 run = [
-  "cargo fmt --check",
-  "cargo clippy --workspace --all-targets --locked -- -D warnings",
-  "cargo test --workspace --locked",
+  "blood check",
+  "blood test",
 ]

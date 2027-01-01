@@ -1,0 +1,526 @@
+/// Vulnerability data: OSV, CISA KEV and FIRST EPSS.
+namespace taka
+
+const OSV_URL: str = "https://api.osv.dev/v1/query"
+const OSV_BATCH_URL: str = "https://api.osv.dev/v1/querybatch"
+/// The most queries OSV takes at once.
+const OSV_BATCH: u64 = 1000
+const OSV_RECORD_URL: str = "https://api.osv.dev/v1/vulns"
+const KEV_URL: str = "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json"
+const EPSS_URL: str = "https://api.first.org/data/v1/epss"
+const OSV_TTL: u64 = 21_600
+const DAY: u64 = 86_400
+const MAX_PAGES: u64 = 20
+const EPSS_BATCH: u64 = 100
+
+/// One affected interval. No `introduced` means from the start.
+@derive(Eq, Show)
+struct Affected {
+    introduced: Option<str> = .None
+    fixed: Option<str> = .None
+    last: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct Advisory {
+    /// How `ranges` and `versions` compare with a version.
+    ecosystem: Ecosystem
+    pub id: str
+    pub aliases: Vec<str>
+    pub summary: str
+    ranges: Vec<Affected>
+    versions: Vec<str>
+    /// Commits known to be affected.
+    commits: Vec<str>
+    /// An entry for our package names nothing a version can be compared with.
+    incomplete: bool
+    /// `.None` when the CISA KEV catalogue could not be read.
+    pub exploited: Option<bool>
+    pub epss: Option<f64>
+}
+
+// The answers, with only what is used of them. What is missing may be left out by the source; what
+// has another type than here makes the whole answer unreadable, never clean.
+
+@derive(std.Json)
+struct OsvAnswer {
+    vulns: Vec<OsvRecord> = []
+    next_page_token: str = ""
+}
+
+@derive(std.Json)
+struct OsvBatch { results: Vec<OsvIds> }
+
+@derive(std.Json)
+struct OsvIds {
+    vulns: Vec<OsvId> = []
+    next_page_token: str = ""
+}
+
+@derive(std.Json)
+struct OsvId { id: str = "" }
+
+@derive(std.Json)
+struct OsvRecord {
+    id: str = ""
+    summary: str = ""
+    aliases: Vec<str> = []
+    withdrawn: str = ""
+    affected: Vec<OsvAffected> = []
+}
+
+@derive(std.Json)
+struct OsvAffected {
+    r#package: Option<OsvPackage>
+    versions: Vec<str> = []
+    ranges: Vec<OsvRange> = []
+}
+
+@derive(std.Json)
+struct OsvPackage { ecosystem: str, name: str }
+
+@derive(std.Json)
+struct OsvRange {
+    @std.Json(rename: "type")
+    kind: str
+    events: Vec<OsvEvent> = []
+}
+
+@derive(std.Json)
+struct OsvEvent {
+    introduced: Option<str>
+    fixed: Option<str>
+    last_affected: Option<str>
+}
+
+@derive(std.Json)
+struct Kev { vulnerabilities: Vec<KevEntry> }
+
+@derive(std.Json)
+struct KevEntry { cveID: str }
+
+@derive(std.Json)
+struct Epss { data: Vec<EpssRow> }
+
+@derive(std.Json)
+struct EpssRow { cve: str, epss: str }
+
+/// A bound that is not a version does not narrow the range.
+priv fn Affected.contains(r: Affected, e: Ecosystem, version: str) -> bool {
+    if e is .GithubActions {
+        let .Some(tag) = Tag.parse(version) else { return false }
+        return r.contains_tag(tag)
+    }
+    // OSV writes `0` for "from the start", which is before any pre-release of 0.
+    if r.introduced is .Some(from) && from != "0" && e.compare(version, from) is .Some(.Less) {
+        return false
+    }
+    if r.fixed is .Some(fixed) {
+        if e.compare(version, fixed) is .Some(order) && !(order is .Less) { return false }
+    }
+    if r.last is .Some(last) && e.compare(version, last) is .Some(.Greater) { return false }
+    true
+}
+
+/// Part by part, the shorter padded with zeros: `45.0` is `45.0.0`.
+priv fn padded_cmp(a: [u64], b: [u64]) -> Ordering {
+    for i in 0..std.num.max(a.len(), b.len()) {
+        let x = if i < a.len() { a[i] } else { 0 }
+        let y = if i < b.len() { b[i] } else { 0 }
+        if x != y { return x.cmp(y) }
+    }
+    .Equal
+}
+
+priv fn Affected.contains_tag(r: Affected, version: Tag) -> bool {
+    if r.introduced is .Some(text) && Tag.parse(text) is .Some(from) {
+        if padded_cmp(version.parts, from.parts) is .Less { return false }
+    }
+    if r.fixed is .Some(text) && Tag.parse(text) is .Some(fixed) {
+        let order = padded_cmp(version.parts, fixed.parts)
+        // `2.0.0-rc1` comes before a fix in `2.0.0`.
+        let before = !version.suffix.is_empty() && version.suffix != fixed.suffix
+        if order is .Greater || (order is .Equal && !before) { return false }
+    }
+    if r.last is .Some(text) && Tag.parse(text) is .Some(last) {
+        if padded_cmp(version.parts, last.parts) is .Greater { return false }
+    }
+    true
+}
+
+priv fn without_v(tag: str) -> str {
+    if tag.starts_with("v") { tag[1..].clone() } else { tag.clone() }
+}
+
+/// Whether it affects what is at `version`, when that is known, or at `commit`.
+pub fn Advisory.affects(a: Advisory, version: Option<str>, commit: Option<str>) -> bool {
+    if commit is .Some(at) && (a.commits.any { c => std.text.eq_ignore_ascii_case(c, at) }) { return true }
+    let .Some(version) = version else { return false }
+    let e = a.ecosystem
+    let bare = e.without_build(version)
+    let listed = if e is .GithubActions {
+        a.versions.any { v => without_v(v) == without_v(bare) }
+    } else {
+        a.versions.any { v => e.compare(v, bare) is .Some(.Equal) }
+    }
+    listed || a.ranges.any { r => r.contains(e, bare) }
+}
+
+/// Whether it may affect versions it does not say: finding them unaffected proves nothing.
+pub fn Advisory.names_no_version(a: Advisory) -> bool {
+    a.incomplete || (a.ranges.is_empty() && a.versions.is_empty())
+}
+
+pub fn Advisory.is_malicious(a: Advisory) -> bool {
+    a.id.starts_with("MAL-")
+}
+
+/// The versions that fix it, sorted as text and each once.
+pub fn Advisory.fixed_in(a: Advisory) -> Vec<str> {
+    let found: Vec<str> = []
+    for r in a.ranges {
+        if r.fixed is .Some(v) { found.push(v.clone()) }
+    }
+    found.sort()
+    found.dedup()
+    found
+}
+
+/// What `record` says of our package. It can name one of another ecosystem that has its name.
+priv fn OsvRecord.advisory(record: OsvRecord, ecosystem: Ecosystem, name: str) -> Advisory {
+    let found = Advisory {
+        ecosystem, id: record.id.clone(), aliases: record.aliases.clone(), summary: record.summary.clone(),
+        ranges: [], versions: [], commits: [], incomplete: false, exploited: .None, epss: .None,
+    }
+    for affected in record.affected {
+        let .Some(of) = affected.r#package else { continue }
+        // A repository is looked for by its name alone.
+        if ecosystem.osv_name() is .Some(osv) && of.ecosystem != osv { continue }
+        if !ecosystem.same_name(of.name, name) { continue }
+        found.versions.append_cloned(affected.versions)
+        let ranges = found.ranges.len()
+        for range in affected.ranges {
+            if range.kind == "GIT" {
+                add_commits(mut found.commits, range.events)
+            } else {
+                add_ranges(mut found.ranges, range.events)
+            }
+        }
+        // A listed tag is compared as text.
+        let comparable = (affected.versions.any { v => ecosystem is .GithubActions || ecosystem.reads(v) })
+        if !comparable && found.ranges.len() == ranges { found.incomplete = true }
+    }
+    found
+}
+
+/// The affected commits of a GIT range. Those that fix or limit it are not.
+priv fn add_commits(mut commits: Vec<str>, events: [OsvEvent]) {
+    for event in events {
+        if event.introduced is .Some(at) && at != "0" { commits.push(at.clone()) }
+        if event.last_affected is .Some(at) && at != "0" { commits.push(at.clone()) }
+    }
+}
+
+/// Pairs each `introduced` with the end that follows it.
+priv fn add_ranges(mut ranges: Vec<Affected>, events: [OsvEvent]) {
+    let open: Option<Affected> = .None
+    for event in events {
+        if event.introduced is .Some(from) {
+            if open is .Some(before) { ranges.push(before.clone()) }
+            open = .Some(Affected { introduced: .Some(from.clone()) })
+        } else if event.fixed.is_some() || event.last_affected.is_some() {
+            let introduced: Option<str> = match open {
+                .Some(before) => before.introduced.clone()
+                .None => .None
+            }
+            ranges.push(Affected { introduced, fixed: event.fixed.clone(), last: event.last_affected.clone() })
+            open = .None
+        }
+    }
+    if open is .Some(before) { ranges.push(before.clone()) }
+}
+
+priv fn osv_package(ecosystem: str, name: str) -> std.json.Value {
+    let about = std.json.object()
+    about.push("ecosystem", .Str(ecosystem.clone()))
+    about.push("name", .Str(name.clone()))
+    about.finish()
+}
+
+/// Adds to `found` what every record of the query `{key: about}` says of our package, all pages.
+/// Withdrawn records say nothing.
+priv fn osv_query(mut found: Vec<Advisory>, key: str, about: std.json.Value, ecosystem: Ecosystem, name: str)
+    needs { Fetch }
+    fails { SourceError }
+{
+    let token = ""
+    for _ in 0..MAX_PAGES {
+        let query = std.json.object()
+        query.push(key, about.clone())
+        if !token.is_empty() { query.push("page_token", .Str(token.clone())) }
+        let raw = ask(Request {
+            method: .Post, url: OSV_URL, headers: [("Content-Type", "application/json")],
+            body: query.finish().encode(), ttl: OSV_TTL,
+        })?
+        if raw.len() > MAX_JSON { fail .Unexpected("api.osv.dev: response larger than 8 MiB") }
+        let answer = std.json.decode_bytes<OsvAnswer>(raw) catch {
+            std.json.Bad { .. } => fail .Unexpected("OSV: malformed answer")
+        }
+        for record in answer.vulns {
+            if record.id.is_empty() { fail .Unexpected("OSV: record without an id") }
+            if record.withdrawn.is_empty() { found.push(record.advisory(ecosystem, name)) }
+        }
+        token = answer.next_page_token.clone()
+        if token.is_empty() { return }
+    }
+    // A cut list could hide an advisory: no answer rather than a clean one.
+    fail .Unexpected("OSV: more than $MAX_PAGES pages")
+}
+
+/// Every advisory of a package, whatever the version, with its exploitation.
+pub fn advisories_of(ecosystem: Ecosystem, name: str) -> Vec<Advisory>
+    needs { Fetch, std.Log }
+    fails { SourceError }
+{
+    let .Some(osv) = ecosystem.osv_name() else { fail .Unexpected("OSV: no such ecosystem") }
+    let found: Vec<Advisory> = []
+    osv_query(mut found, "package", osv_package(osv, name), ecosystem, name)?
+    mark_exploitation(mut found)
+    found
+}
+
+/// One version of a package, as a lock file names it.
+@derive(Eq, Hash, Ord, Show)
+pub struct LockedPackage {
+    pub ecosystem: Ecosystem
+    pub name: str
+    pub version: str
+}
+
+/// What OSV says of it.
+pub struct Known {
+    /// Those that affect it. One whose record could not be read has only its id.
+    pub advisories: Vec<Advisory> = []
+    /// Why there may be more to know.
+    pub gap: Option<str> = .None
+}
+
+/// The advisories of each of `packages`, in their order, in few requests.
+pub fn advisories_of_locked(packages: [LockedPackage]) -> Vec<Known>
+    needs { Fetch, std.Log, std.tasks.Tasks }
+{
+    let found: Vec<Known> = [Known {} for _ in packages]
+    let ids = ids_of_locked(packages, mut found)
+    let distinct: Vec<str> = []
+    for of in ids { distinct.append_cloned(of) }
+    distinct.sort()
+    distinct.dedup()
+    let records = std.tasks.par_map_dynamic(distinct, 1, |id: str| {
+        let record: Result<OsvRecord, SourceError> = try osv_record(id)
+        record
+    })
+    let place: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    for i in 0..distinct.len() { place.insert(distinct[i].clone(), i) }
+    // All of them together, so that what is exploited is asked once.
+    let read: Vec<Advisory> = []
+    let owners: Vec<u64> = []
+    for i in 0..packages.len() {
+        for id in ids[i] {
+            let .Some(at) = place.get_cloned(id) else { continue }
+            match records[at] {
+                .Ok(record) => if record.withdrawn.is_empty() {
+                    read.push(record.advisory(packages[i].ecosystem, packages[i].name))
+                    owners.push(i)
+                }
+                .Err(e) => {
+                    found[i].gap = .Some(e.text())
+                    found[i].advisories.push(OsvRecord { id: id.clone() }.advisory(packages[i].ecosystem, packages[i].name))
+                }
+            }
+        }
+    }
+    mark_exploitation(mut read)
+    for i in 0..read.len() { found[owners[i]].advisories.push(read[i].clone()) }
+    for known in mut found { known.advisories.sort_by { a, b => a.id.cmp(b.id) } }
+    found
+}
+
+/// The advisory ids of each package. Why those of one could not all be read goes to its `gap`.
+priv fn ids_of_locked(packages: [LockedPackage], mut found: Vec<Known>) -> Vec<Vec<str>> needs { Fetch } {
+    let ids: Vec<Vec<str>> = [[] for _ in packages]
+    // With the token of the page to ask for.
+    let pending: Vec<(u64, str)> = [(i, "") for i in 0..packages.len()]
+    for _ in 0..MAX_PAGES {
+        let next: Vec<(u64, str)> = []
+        let from: u64 = 0
+        while from < pending.len() {
+            let batch = pending[from..std.num.min(from + OSV_BATCH, pending.len())].to_vec()
+            from += OSV_BATCH
+            let results = batch_page(packages, batch) catch {
+                e => {
+                    for (i, _) in batch { found[i].gap = .Some(e.text()) }
+                    continue
+                }
+            }
+            for n in 0..batch.len() {
+                let i = batch[n].0
+                for one in results[n].vulns {
+                    if one.id.is_empty() {
+                        found[i].gap = .Some("OSV: record without an id")
+                    } else {
+                        ids[i].push(one.id.clone())
+                    }
+                }
+                if !results[n].next_page_token.is_empty() { next.push((i, results[n].next_page_token.clone())) }
+            }
+        }
+        pending = move next
+    }
+    for (i, _) in pending { found[i].gap = .Some("OSV: more than $MAX_PAGES pages") }
+    for of in mut ids {
+        of.sort()
+        of.dedup()
+    }
+    ids
+}
+
+/// One answer per query, in their order.
+priv fn batch_page(packages: [LockedPackage], batch: [(u64, str)]) -> Vec<OsvIds>
+    needs { Fetch }
+    fails { SourceError }
+{
+    let queries: Vec<std.json.Value> = []
+    for (i, token) in batch {
+        let one = packages[i].clone()
+        let query = std.json.object()
+        query.push("package", osv_package(one.ecosystem.osv_name() ?? "", one.name))
+        // OSV misses what a record lists by version when a local build follows.
+        query.push("version", .Str(one.ecosystem.without_build(one.version)))
+        if !token.is_empty() { query.push("page_token", .Str(token.clone())) }
+        queries.push(query.finish())
+    }
+    let all = std.json.object()
+    all.push("queries", .List(queries.items))
+    let raw = ask(Request {
+        method: .Post, url: OSV_BATCH_URL, headers: [("Content-Type", "application/json")],
+        body: all.finish().encode(), ttl: OSV_TTL,
+    })?
+    // An answer that cannot be told whose it is would hide an advisory.
+    let unusable = SourceError.Unexpected("OSV: not one answer per query")
+    let answer = std.json.decode_bytes<OsvBatch>(raw) catch { std.json.Bad { .. } => fail unusable }
+    if answer.results.len() != batch.len() { fail unusable }
+    answer.results.clone()
+}
+
+priv fn osv_record(id: str) -> OsvRecord needs { Fetch } fails { SourceError } {
+    // The id comes from a source and goes into a URL.
+    if !made_of(id, "-_:") { fail .Unexpected("OSV: unusable record id") }
+    let record = ask_json<OsvRecord>(Request { url: "$OSV_RECORD_URL/$id", ttl: OSV_TTL })?
+    if record.id != id { fail .Unexpected("OSV: another record instead of $id") }
+    record
+}
+
+/// Every advisory of an action repository under each of its `names`, and those of `commit`, sorted by
+/// id. Records of one id are merged: each spelling may have its own affected entries.
+pub fn repository_advisories(names: [str], commit: Option<str>) -> Vec<Advisory>
+    needs { Fetch, std.Log }
+    fails { SourceError }
+{
+    let records: Vec<Advisory> = []
+    for name in names {
+        osv_query(mut records, "package", osv_package("GitHub Actions", name), .GithubActions, name)?
+        let .Some(at) = commit else { continue }
+        let matched: Vec<Advisory> = []
+        osv_query(mut matched, "commit", .Str(at.clone()), .GithubActions, name)?
+        for one in mut matched {
+            // OSV matched this commit, whether or not the record lists it.
+            one.commits.push(at.clone())
+            records.push(one.clone())
+        }
+    }
+    let found: Vec<Advisory> = []
+    for one in records { merge_advisory(mut found, one) }
+    found.sort_by { a, b => a.id.cmp(b.id) }
+    mark_exploitation(mut found)
+    found
+}
+
+priv fn merge_advisory(mut found: Vec<Advisory>, one: Advisory) {
+    for i in 0..found.len() {
+        if found[i].id != one.id { continue }
+        for r in one.ranges { found[i].ranges.push(r.clone()) }
+        found[i].versions.append_cloned(one.versions)
+        found[i].commits.append_cloned(one.commits)
+        if one.incomplete { found[i].incomplete = true }
+        return
+    }
+    found.push(one.clone())
+}
+
+/// Its id, which can be a CVE, and its aliases.
+priv fn Advisory.names(a: Advisory) -> Vec<str> {
+    let all: Vec<str> = [a.id.clone()]
+    all.append_cloned(a.aliases)
+    all
+}
+
+/// Says which advisories are exploited, and how likely it is. Best effort: without KEV or EPSS the
+/// advisories still stand.
+priv fn mark_exploitation(mut found: Vec<Advisory>) needs { Fetch, std.Log } {
+    if found.is_empty() { return }
+    let cves: Vec<str> = []
+    for a in found {
+        for alias in a.names() {
+            // The ids come from a source and go into a URL.
+            if alias.starts_with("CVE-") && made_of(alias, "-") { cves.push(alias.clone()) }
+        }
+    }
+    cves.sort()
+    cves.dedup()
+    let exploited: Option<std.BTreeSet<str>> = try { .Some(known_exploited()?) } catch {
+        e => {
+            std.Log.warn("known exploited vulnerabilities not checked: ${e.text()}")
+            .None
+        }
+    }
+    let scores = epss_scores(cves) catch {
+        e => {
+            std.Log.warn("exploitation probabilities not read: ${e.text()}")
+            std.BTreeMap.new()
+        }
+    }
+    for i in 0..found.len() {
+        let aliases = found[i].names()
+        if exploited is .Some(all) { found[i].exploited = .Some(aliases.any { a => all.contains(a) }) }
+        for alias in aliases {
+            if scores.get_cloned(alias) is .Some(score) {
+                found[i].epss = .Some(std.num.max(score, found[i].epss ?? 0.0))
+            }
+        }
+    }
+}
+
+/// The CVEs known to be exploited in the wild.
+pub fn known_exploited() -> std.BTreeSet<str> needs { Fetch } fails { SourceError } {
+    let catalogue = ask_json<Kev>(Request { url: KEV_URL, ttl: DAY })?
+    let all: std.BTreeSet<str> = std.BTreeSet.new()
+    for entry in catalogue.vulnerabilities { let _ = all.insert(entry.cveID.clone()) }
+    all
+}
+
+/// The probability of exploitation of each CVE that has a score.
+priv fn epss_scores(cves: [str]) -> std.BTreeMap<str, f64> needs { Fetch } fails { SourceError } {
+    let scores: std.BTreeMap<str, f64> = std.BTreeMap.new()
+    let from: u64 = 0
+    while from < cves.len() {
+        let to = std.num.min(from + EPSS_BATCH, cves.len())
+        let ids = std.text.join(cves[from..to].to_vec(), ",")
+        let answer = ask_json<Epss>(Request { url: "$EPSS_URL?cve=$ids", ttl: DAY })?
+        for row in answer.data {
+            let score: Option<f64> = try std.num.parse_f64(row.epss)
+            if score is .Some(s) && s.is_finite() { scores.insert(row.cve.clone(), s) }
+        }
+        from = to
+    }
+    scores
+}

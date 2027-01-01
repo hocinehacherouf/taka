@@ -1,0 +1,289 @@
+/// The images that Dockerfiles and Compose files name.
+namespace taka
+
+priv fn is_compose(name: str) -> bool {
+    (name.ends_with(".yaml") || name.ends_with(".yml"))
+        && (name.starts_with("compose.") || name.starts_with("docker-compose"))
+}
+
+pub fn is_docker_file(path: str) -> bool {
+    let name = file_name(path)
+    is_compose(name) || name == "Dockerfile" || name.starts_with("Dockerfile.") || name.ends_with(".Dockerfile")
+}
+
+pub fn images_in(files: [RepoFile]) -> Found {
+    let found = Found {}
+    for file in files {
+        let images: Result<Vec<Dependency>, str> = match file.text {
+            .Err(why) => .Err(why.clone())
+            .Ok(text) => if is_compose(file_name(file.path)) {
+                let read: Result<Vec<Dependency>, YamlError> = try compose_images(file.path, text)
+                match read {
+                    .Ok(all) => .Ok(all.clone())
+                    .Err(e) => .Err(e.message.clone())
+                }
+            } else {
+                .Ok(dockerfile_images(file.path, text))
+            }
+        }
+        match images {
+            .Ok(all) => for one in all { found.dependencies.push(one.clone()) }
+            .Err(why) => found.errors.push(ReportError { scope: file.path.clone(), message: why.clone() })
+        }
+    }
+    found
+}
+
+// Dockerfiles.
+
+struct Instruction {
+    /// Of its first line.
+    line: u64
+    /// Its lines joined, without comments and heredocs.
+    text: str
+}
+
+/// The byte that continues a line: `\`, unless a parser directive says otherwise. Directives are the lines
+/// that open the file; any other line ends them.
+priv fn escape_byte(lines: [str]) -> u8 {
+    for line in lines {
+        let text = trim_spaces(line)
+        let pair = text.split("=")
+        if !text.starts_with("#") || pair.len() < 2 { break }
+        let key = std.text.ascii_lower_str(trim_spaces(pair[0][1..]))
+        let value = trim_spaces(text[pair[0].len() + 1..])
+        if value.is_empty() || !(["syntax", "check", "escape"].any { one => one == key }) { break }
+        if key == "escape" { return if value == "`" { '`' } else { '\\' } }
+    }
+    '\\'
+}
+
+/// The quote still open after `word`, given the one open before it. 0 for none.
+priv fn open_quote(before: u8, word: str) -> u8 {
+    let open = before
+    let i: u64 = 0
+    while i < word.len() {
+        let b = word.byte(i)
+        if b == '\\' && open != '\'' {
+            i += 1
+        } else if open == 0 && (b == '"' || b == '\'') {
+            open = b
+        } else if open != 0 && b == open {
+            open = 0
+        }
+        i += 1
+    }
+    open
+}
+
+/// The terminator that `EOF` or `-"EOF"`, written after `<<`, announces. A stray quote, as in
+/// `echo "use <<EOF"`, means the marker is only text.
+priv fn heredoc_end(written: str) -> Option<str> {
+    let end = if written.starts_with("-") { written[1..].clone() } else { written.clone() }
+    for quote in ["\"", "'"] {
+        if end.len() >= 2 && end.starts_with(quote) && end.ends_with(quote) {
+            end = end[1..end.len() - 1].clone()
+            break
+        }
+    }
+    if end.is_empty() || end.contains("\"") || end.contains("'") || end.contains("<") { .None } else { .Some(end) }
+}
+
+/// Where each text comes next, so that looking for the end of a heredoc stays cheap.
+struct NextLines {
+    first: std.BTreeMap<str, u64>
+    after: Vec<u64>
+}
+
+priv fn NextLines.new(lines: [str]) -> NextLines {
+    let first: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    let after: Vec<u64> = [lines.len() for _ in lines]
+    let i = lines.len()
+    while i > 0 {
+        i -= 1
+        let text = trim_spaces(lines[i])
+        after[i] = first.get_cloned(text) ?? lines.len()
+        first.insert(text, i)
+    }
+    NextLines { first, after }
+}
+
+/// The first line from `from` on that is `text`. `from` only grows, so what is before it is forgotten.
+priv fn NextLines.find(mut n: NextLines, text: str, from: u64) -> Option<u64> {
+    let at = n.first.get_cloned(text)?
+    while at < from { at = n.after[at] }
+    n.first.insert(text.clone(), at)
+    if at < n.after.len() { .Some(at) } else { .None }
+}
+
+priv fn instructions(lines: [str]) -> Vec<Instruction> {
+    let ends = NextLines.new(lines)
+    let escape = escape_byte(lines)
+    let all: Vec<Instruction> = []
+    let text = ""
+    let first: u64 = 0
+    let i: u64 = 0
+    while i < lines.len() {
+        // Other blanks after the escape character are text: nothing is continued.
+        let kept = lines[i].len()
+        while kept > 0 && (lines[i].byte(kept - 1) == ' ' || lines[i].byte(kept - 1) == '\t') { kept -= 1 }
+        let line = lines[i][..kept].clone()
+        i += 1
+        let bare = trim_spaces(line)
+        if bare.is_empty() || bare.starts_with("#") { continue }
+        if text.is_empty() { first = i }
+        let n = line.len()
+        // Doubled, it stands for itself.
+        if line.byte(n - 1) == escape && (n < 2 || line.byte(n - 2) != escape) {
+            text.push(line[..n - 1])
+            continue
+        }
+        text.push(line)
+        let words = words_of(text)
+        if !words.is_empty() && (["run", "copy", "add"].any { k => std.text.eq_ignore_ascii_case(k, words[0]) }) {
+            let quote: u8 = 0
+            // Whether the word before is `<<` alone.
+            let marker = false
+            for word in words[1..] {
+                let quoted = quote != 0
+                quote = open_quote(quote, word)
+                // A file descriptor may come first: `3<<EOF`.
+                let from: u64 = 0
+                while from < word.len() && std.text.is_ascii_digit(word.byte(from)) { from += 1 }
+                let after = word[from..].clone()
+                let end: Option<str> = if after.starts_with("<<") {
+                    .Some(after[2..].clone())
+                } else if marker {
+                    .Some(word.clone())
+                } else {
+                    .None
+                }
+                marker = !quoted && (after == "<<" || after == "<<-")
+                // Without its terminator this is not a heredoc, and nothing is skipped.
+                if !quoted && end is .Some(written) && heredoc_end(written) is .Some(end) && ends.find(end, i) is .Some(at) {
+                    i = at + 1
+                }
+            }
+        }
+        all.push(Instruction { line: first, text: text.clone() })
+        text = ""
+    }
+    if !text.is_empty() { all.push(Instruction { line: first, text }) }
+    all
+}
+
+/// The image a `--mount` takes files from.
+priv fn mount_from(mount: str) -> Option<str> {
+    for part in mount.split(",") {
+        let pair = std.text.trim_matches(part, "\"'").clone()
+        let key = pair.split("=")[0].clone()
+        if key.len() < pair.len() && std.text.eq_ignore_ascii_case(key, "from") {
+            let value = pair[key.len() + 1..].clone()
+            return .Some(std.text.trim_matches(value, "\"'").clone())
+        }
+    }
+    .None
+}
+
+priv fn is_number(name: str) -> bool {
+    for i in 0..name.len() {
+        if !std.text.is_ascii_digit(name.byte(i)) { return false }
+    }
+    true
+}
+
+/// An entry for a person to look at: `raw` is an image, or not, for the reason `why`.
+priv fn unread_image(raw: str, why: str, at: Location) -> Dependency {
+    let one = image_dependency("$raw ($why)", .Some(at.clone()))
+    one.raw = raw.clone()
+    one
+}
+
+/// The images of `FROM`, `COPY --from=` and `RUN --mount=from=`, without `scratch` and earlier stages. A
+/// line that starts with `FROM` and was not read as an instruction is unresolved: Docker may split the
+/// file otherwise. So is a stage named after the first heredoc, whose text could be what names it.
+priv fn dockerfile_images(path: str, content: str) -> Vec<Dependency> {
+    let lines = text_lines(without_bom(content))
+    // Whether each stage is certain to be one.
+    let stages: std.BTreeMap<str, bool> = std.BTreeMap.new()
+    let heredoc = false
+    let found: Vec<Dependency> = []
+    let read: Set<u64> = Set.new()
+    for one in instructions(lines) {
+        let _ = read.insert(one.line)
+        let words = words_of(one.text)
+        // A continued line of blanks.
+        if words.is_empty() { continue }
+        let names: Vec<str> = []
+        let stage: Option<str> = .None
+        // What follows the options.
+        let at: u64 = 1
+        while at < words.len() && words[at].starts_with("--") {
+            let flag = words[at].clone()
+            if std.text.eq_ignore_ascii_case(words[0], "copy") && flag.starts_with("--from=") {
+                names.push(flag[7..].clone())
+            }
+            if std.text.eq_ignore_ascii_case(words[0], "run") && flag.starts_with("--mount=") {
+                let mount = flag[8..].clone()
+                if mount_from(mount) is .Some(from) { names.push(from.clone()) }
+            }
+            at += 1
+        }
+        // A stage by its number.
+        names.retain { name => !is_number(name) }
+        if std.text.eq_ignore_ascii_case(words[0], "from") && at < words.len() {
+            names.push(words[at].clone())
+            if at + 2 < words.len() && std.text.eq_ignore_ascii_case(words[at + 1], "as") {
+                stage = .Some(std.text.ascii_lower_str(words[at + 2]))
+            }
+        }
+        for name in names {
+            if name == "scratch" { continue }
+            let place = Location { path: path.clone(), line: one.line }
+            match stages.get_cloned(std.text.ascii_lower_str(name)) {
+                .Some(true) => {}
+                .Some(false) => found.push(unread_image(name, "a stage named after a heredoc, or an image", place))
+                .None => found.push(image_dependency(name, .Some(place)))
+            }
+        }
+        if stage is .Some(name) && stages.get_cloned(name).is_none() { stages.insert(name.clone(), !heredoc) }
+        if one.text.contains("<<") { heredoc = true }
+    }
+    for i in 0..lines.len() {
+        let words = words_of(lines[i])
+        if words.is_empty() || !std.text.eq_ignore_ascii_case(words[0], "from") || read.contains(i + 1) { continue }
+        let why = "inside a heredoc or a continued line: not read as an image"
+        found.push(unread_image(trim_spaces(lines[i]), why, Location { path: path.clone(), line: i + 1 }))
+    }
+    found.sort_by { a, b => by_location(a.location, b.location) }
+    found
+}
+
+// Compose files.
+
+/// Every `services.<name>.image`.
+priv fn compose_images(path: str, content: str) -> Vec<Dependency> fails { YamlError } {
+    let y = Yaml.parse_all(content.clone())?
+    let found: Vec<Dependency> = []
+    for root in y.roots() {
+        for (key, services) in y.fields(root)? {
+            if y.as_str(key) != .Some("services") || y.is_null(services) { continue }
+            for (_, service) in y.fields(services)? {
+                if y.is_null(service) { continue }
+                for (field, image) in y.fields(service)? {
+                    if y.as_str(field) != .Some("image") || y.is_null(image) { continue }
+                    // Where the text is written, which for an alias is the anchor.
+                    let line = y.line(image) ?? y.line(field) ?? 0
+                    let .Some(text) = y.as_str(image) else {
+                        fail YamlError { line, message: "line $line: expected a text" }
+                    }
+                    found.push(image_dependency(text, .Some(Location { path: path.clone(), line })))
+                }
+            }
+        }
+    }
+    found.sort_by { a, b => by_location(a.location, b.location) }
+    // Services that share an anchor are one place in the file.
+    found.dedup()
+    found
+}

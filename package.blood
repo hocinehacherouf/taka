@@ -1,0 +1,21 @@
+Package {
+    name: "taka"
+    version: "0.1.0"
+    src: "src"
+    entry: "taka.main"
+    toolchain: "0.0.30"
+    caps: [.Env, .Fs, .Stdio, .Clock, .Net, .Random, .Scheduler, .Process]
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "semver", source: .Blood }
+        Dep { name: "tls.awslc", source: .Blood, caps: [.Fs, .Random], allow_ffi: true }
+        Dep { name: "toml", source: .Blood }
+        Dep { name: "walk", source: .Blood, caps: [.Env, .Fs], allow_ffi: true }
+        Dep { name: "yaml", source: .Blood }
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }
+        Grant { via: ["http", "tls"], source: .Blood, caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
+    ]
+}

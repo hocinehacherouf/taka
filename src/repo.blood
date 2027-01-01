@@ -1,0 +1,134 @@
+/// Walks a repository and hands its files to the ecosystems.
+namespace taka
+
+/// For the lock file of a package manager.
+pub const MAX_LOCKFILE_BYTES: u64 = 33_554_432
+
+/// A file of the scanned repository.
+pub struct RepoFile {
+    /// Relative to the scanned root, with `/`.
+    pub path: str
+    /// The text, or why it was not read: what it declares is then unknown.
+    pub text: Result<str, str>
+}
+
+/// What the files of a repository declare. An error has a file as its scope.
+pub struct Found {
+    pub dependencies: Vec<Dependency> = []
+    pub errors: Vec<ReportError> = []
+    /// For each lock file that an update can be written to, the manifests it answers for, by path.
+    pub manifests: std.BTreeMap<str, Vec<str>> = std.BTreeMap.new()
+}
+
+/// Adds `dep`, which no lock file speaks for. A name of `elsewhere`, those that a declaration takes from git,
+/// a URL or a path, may be private: another declaration that gives the name alone is not enough to send it.
+pub fn Found.declared(mut found: Found, move dep: Dependency, elsewhere: std.BTreeSet<str>) {
+    if dep.foreign.is_none() && elsewhere.contains(dep.name) {
+        dep.foreign = .Some("taken from elsewhere by another declaration")
+    }
+    found.dependencies.push(dep)
+}
+
+pub fn file_name(path: str) -> str {
+    let parts = path.split("/")
+    parts[parts.len() - 1].clone()
+}
+
+/// The dependencies of the enabled ecosystems. Only `ignore.paths` and `.git` exclude a file: an ignore
+/// file could hide one that git tracks. Symbolic links are never followed.
+pub fn repository(root: str, config: Config) -> Found needs { std.sys.Fs } {
+    let found = Found {}
+    let ignored = ignored_globs(config, mut found.errors)
+    let enabled = enabled_in(config)
+    let files: Vec<RepoFile> = []
+    for path in files_under(root, mut found.errors) {
+        let readers = [e for e in enabled if e.reads_file(path)]
+        if readers.is_empty() || is_ignored(ignored, path) { continue }
+        let max: u64 = 0
+        for e in readers { max = std.num.max(max, e.max_bytes(path)) }
+        let text: Result<str, str> = try { Result<str, str>.Ok(read_text(std.path.join(root, path), max)?) } catch {
+            Refused { why } => .Err(why)
+            std.sys.IoError { kind, .. } => .Err(kind.message())
+        }
+        files.push(RepoFile { path: path.clone(), text })
+    }
+    for e in enabled {
+        let own = [RepoFile { path: f.path.clone(), text: f.text.clone() } for f in files if e.reads_file(f.path)]
+        let one = e.dependencies_in(own)
+        // A workflow can name an image, whether or not images are judged.
+        for dep in one.dependencies {
+            if enabled.contains(dep.ecosystem) { found.dependencies.push(dep.clone()) }
+        }
+        for error in one.errors { found.errors.push(error.clone()) }
+        one.manifests.for_each { lock, paths => found.manifests.insert(lock.clone(), paths.clone()) }
+    }
+    found.dependencies.sort_by { a, b =>
+        let order = by_location(a.location, b.location)
+        if order is .Equal { a.name.cmp(b.name) } else { order }
+    }
+    found.errors.sort_by { a, b => by_path(a.scope, b.scope) }
+    found
+}
+
+/// The patterns of `ignore.paths`, those that cannot be read left out.
+pub fn ignored_globs(config: Config, mut errors: Vec<ReportError>) -> Vec<str> {
+    let ignored: Vec<str> = []
+    for pattern in config.ignore_paths {
+        match glob_fault(pattern) {
+            .Some(why) => errors.push(ReportError {
+                scope: pattern.clone(), message: "invalid pattern in `ignore.paths`: error parsing glob '$pattern': $why",
+            })
+            .None => ignored.push(pattern.clone())
+        }
+    }
+    ignored
+}
+
+/// `*` stays within one directory, so a pattern never hides more than it says.
+pub fn is_ignored(globs: [str], path: str) -> bool {
+    globs.any { glob => walk.glob_at_bytes_with(glob, path, walk.GlobOptions.default()) }
+}
+
+/// Every file, by path.
+priv fn files_under(root: str, mut errors: Vec<ReportError>) -> Vec<str> needs { std.sys.Fs } {
+    let files: Vec<str> = []
+    let pending: Vec<str> = [""]
+    while !pending.is_empty() {
+        let dir = pending[pending.len() - 1].clone()
+        pending.truncate(pending.len() - 1)
+        let listing = std.sys.Fs.list_lossless(if dir.is_empty() { root.clone() } else { std.path.join(root, dir) }) catch {
+            e => {
+                errors.push(ReportError { scope: dir.clone(), message: e.kind.message() })
+                continue
+            }
+        }
+        if !listing.invalid.is_empty() {
+            let message = "has a file or directory whose name is not UTF-8: it is not read"
+            errors.push(ReportError { scope: if dir.is_empty() { "." } else { dir.clone() }, message })
+        }
+        for entry in listing.entries {
+            if entry.name == ".git" { continue }
+            let path = if dir.is_empty() { entry.name.clone() } else { "$dir/${entry.name}" }
+            if entry.kind is .Dir { pending.push(path) } else { files.push(path) }
+        }
+    }
+    files.sort_by { a, b => by_path(a, b) }
+    files
+}
+
+/// Directory by directory: `a/b` comes before `a-b`.
+pub fn by_path(a: str, b: str) -> Ordering {
+    a.split("/").cmp(b.split("/"))
+}
+
+pub fn by_location(a: Option<Location>, b: Option<Location>) -> Ordering {
+    match (a, b) {
+        (.Some(a), .Some(b)) => {
+            let order = by_path(a.path, b.path)
+            if order is .Equal { a.line.cmp(b.line) } else { order }
+        }
+        (.None, .Some(_)) => .Less
+        (.Some(_), .None) => .Greater
+        (.None, .None) => .Equal
+    }
+}

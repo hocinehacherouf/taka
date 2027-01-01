@@ -1,0 +1,155 @@
+/// Python packages: the names pip and uv use, and the files PyPI lists for a project.
+namespace taka
+
+const PYPI_SIMPLE: str = "https://pypi.org/simple"
+const PYPI_TTL: u64 = 3600
+
+/// A project name as PEP 503 normalises it, to compare two spellings.
+pub fn python_key(name: str) -> str {
+    let words = name.replace("_", "-").replace(".", "-").split("-")
+    words.retain { word => !word.is_empty() }
+    std.text.ascii_lower_str(std.text.join(words, "-"))
+}
+
+pub fn is_python_name(name: str) -> bool {
+    made_of(name, "-_.") && std.bytes.find_byte_opt("-_.", name.byte(0)).is_none()
+}
+
+/// `requests==2.32.0` or `requests@2.32.0`.
+pub fn python_of(arg: str) -> Option<Dependency> {
+    let at: Option<u64> = try arg.find("==")
+    let (name, version) = match at {
+        .Some(i) => (arg[..i].clone(), arg[i + 2..].clone())
+        .None => {
+            let at: Option<u64> = try arg.find("@")
+            let .Some(i) = at else { return .None }
+            (arg[..i].clone(), arg[i + 1..].clone())
+        }
+    }
+    if !is_python_name(name) || !Ecosystem.Pypi.reads(version) { return .None }
+    .Some(Dependency {
+        ecosystem: .Pypi, name: python_key(name), version: .Some(version.clone()), pin: .None,
+        pin_source: .None, raw: arg.clone(), foreign: .None,
+    })
+}
+
+// The Simple API, with only what is used of it.
+
+@derive(std.Json)
+struct PypiProject { files: Vec<PypiFile> }
+
+@derive(std.Json)
+struct PypiFile {
+    filename: str
+    hashes: std.BTreeMap<str, str> = std.BTreeMap.new()
+    /// `false`, `true` or the reason.
+    yanked: Option<std.json.Value> = .None
+    @std.Json(rename: "upload-time")
+    upload_time: Option<str>
+}
+
+/// One file of a version.
+struct PypiUpload {
+    key: Pep440
+    version: str
+    yanked: bool
+    at: Option<std.time.Timestamp>
+    sha256: Option<str>
+    wheel: bool
+}
+
+/// The version in the name of a file of the project `name`: `name-version.tar.gz` for a source
+/// distribution, `name-version-....whl` for a wheel.
+priv fn pypi_version_in(filename: str, name: str) -> Option<str> {
+    if filename.ends_with(".whl") {
+        let wheel = filename[..filename.len() - 4].clone()
+        let parts = wheel.split("-")
+        if parts.len() < 2 || python_key(parts[0]) != name { return .None }
+        return .Some(parts[1].clone())
+    }
+    for end in [".tar.gz", ".zip", ".tar.bz2"] {
+        if !filename.ends_with(end) { continue }
+        let stem = filename[..filename.len() - end.len()].clone()
+        // Either part can hold a dash.
+        for at in 0..stem.len() {
+            if stem.byte(at) != '-' || python_key(stem[..at].clone()) != name { continue }
+            let version = stem[at + 1..].clone()
+            if Pep440.parse(version).is_some() { return .Some(version) }
+        }
+        break
+    }
+    .None
+}
+
+priv fn pypi_files(name: str) -> Vec<PypiFile> needs { Fetch } fails { SourceError } {
+    // The name comes from the user and goes into a URL.
+    if !made_of(name, "-") { fail .Unexpected("pypi.org: unusable name") }
+    let req = Request {
+        url: "$PYPI_SIMPLE/$name/", headers: [("Accept", "application/vnd.pypi.simple.v1+json")], ttl: PYPI_TTL,
+    }
+    let sent = Fetch.send(req) catch { e => fail transport_error("pypi.org", e) }
+    let response = ok_status("pypi.org", move sent)?
+    // Not `ask_json`: the list of a large project is over its 8 MiB. `Fetch` caps it at 32 MiB.
+    let project = decode_json<PypiProject>("pypi.org", response.body)?
+    // A list in several pages is not read: one page could hide the newest version.
+    if header(response.headers, "link") is .Some(link) && (link.split(",").any { one => is_next(one) }) {
+        fail .Unexpected("pypi.org: more than 1 pages of tags")
+    }
+    project.files.clone()
+}
+
+/// Every version of the project `name`, which is normalised.
+pub fn python_releases(name: str) -> Vec<Release> needs { Fetch } fails { SourceError } {
+    let uploads: Vec<PypiUpload> = []
+    for file in pypi_files(name)? {
+        // A date that cannot be read makes the whole answer unreadable, whatever file has it.
+        let at: Option<std.time.Timestamp> = match file.upload_time {
+            .Some(text) => .Some(std.time.parse_rfc3339(text) catch {
+                std.Malformed { .. } => fail .Unexpected("pypi.org: invalid JSON: a date cannot be read")
+            })
+            .None => .None
+        }
+        let .Some(version) = pypi_version_in(file.filename, name) else { continue }
+        let .Some(key) = Pep440.parse(version) else { continue }
+        let yanked = match file.yanked {
+            .None | .Some(.Null) | .Some(.Bool(false)) => false
+            _ => true
+        }
+        uploads.push(PypiUpload {
+            key, version, yanked, at, sha256: file.hashes.get_cloned("sha256"), wheel: file.filename.ends_with(".whl"),
+        })
+    }
+    // The sort is stable: a version keeps the spelling of its first file.
+    uploads.sort_by { a, b => a.key.cmp(b.key) }
+    let found: Vec<Release> = []
+    let from: u64 = 0
+    while from < uploads.len() {
+        let to = from
+        let withdrawn = true
+        let first: Option<std.time.Timestamp> = .None
+        // The first source distribution with a hash, else the first file with one.
+        let sdist: Option<str> = .None
+        let any: Option<str> = .None
+        while to < uploads.len() && uploads[to].key.cmp(uploads[from].key) is .Equal {
+            if !uploads[to].yanked { withdrawn = false }
+            if uploads[to].at is .Some(at) {
+                let earlier = if first is .Some(before) { at.ns < before.ns } else { true }
+                if earlier { first = .Some(at) }
+            }
+            if uploads[to].sha256 is .Some(hash) {
+                if any.is_none() { any = .Some("sha256:$hash") }
+                if sdist.is_none() && !uploads[to].wheel { sdist = .Some("sha256:$hash") }
+            }
+            to += 1
+        }
+        let date: Signal<Dated> = match first {
+            .Some(at) => .Value(Dated { at, origin: .Registry })
+            .None => .Unknown(NO_RELEASE_DATE)
+        }
+        found.push(Release {
+            version: uploads[from].version.clone(), pin: if sdist.is_some() { sdist } else { any }, date: .Some(date), withdrawn,
+        })
+        from = to
+    }
+    found
+}

@@ -10,17 +10,37 @@ permissions:
 
 jobs:
   check:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install the Rust toolchain (rust-toolchain.toml)
-        run: rustup show
-      - run: cargo fmt --check
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - run: cargo test --workspace --locked
+      - name: Install Blood (the version package.blood names) and its linker
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang lld
+          scripts/install-blood.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - run: blood pkg fetch
+      - run: blood check
+      - name: Check that nothing can start a process
+        # These bring the service that spawns; only the build for the comparisons, never shipped, has it.
+        run: |
+          if grep -nE 'Process\b|sys\.Host\b|Client\.Host\b' src/*.blood | grep -vE '^src/recorded\.blood:|^[^:]+:[0-9]+: *//'; then
+            exit 1
+          fi
+      - run: blood test
+      - run: blood build --frozen src/main.blood -o taka
+      - name: Check the version and the schema
+        run: |
+          version="$(sed -n 's/^ *version: "\(.*\)"$/\1/p' package.blood)"
+          [ "$(./taka --version)" = "taka $version" ]
+          ./taka config schema | cmp - docs/config.schema.json
+      # Real cargo judges the lock file edits. Both need the network.
+      - run: scripts/referee-cargo.sh ./taka
+      - run: scripts/check-proxy.py ./taka
 
+  # For the Rust version, which `compare` builds. The rules of `main` ask for this check by name.
   deny:
     runs-on: ubuntu-latest
     steps:
@@ -31,14 +51,25 @@ jobs:
         with:
           command: check advisories licenses sources
 
-  # Real cargo judges the lock file edits of the built taka (scripts/referee-cargo.sh).
-  referee:
-    runs-on: ubuntu-latest
+  # The same reports as the first version, in Rust, on recorded answers. It goes with `crates/`.
+  compare:
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install the Rust toolchain (rust-toolchain.toml)
-        run: rustup show
+      - name: Install Blood (the version package.blood names) and its linker
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang lld
+          scripts/install-blood.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
       - run: cargo build --locked -p taka
-      - run: scripts/referee-cargo.sh target/debug/taka
+      - run: |
+          blood pkg fetch
+          blood build --frozen src/main.blood -o taka
+          blood build --frozen src/recorded.blood -o recorded
+      - run: scripts/compare-scan.sh ./recorded target/debug/taka
+      - run: scripts/compare-check.sh ./recorded target/debug/taka
+      - run: scripts/compare-config.sh ./taka target/debug/taka
+      - run: python3 scripts/compare-plan.py ./recorded target/debug/taka

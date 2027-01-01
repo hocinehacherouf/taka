@@ -1,0 +1,866 @@
+/// The dependencies that requirements files, `pyproject.toml` and `uv.lock` declare, and how the lock
+/// file and the settings speak for the others.
+namespace taka
+
+const PY_LOCK: str = "uv.lock"
+const PY_REGISTRY: str = "https://pypi.org/simple"
+const NOT_LOCKED: str = "not in uv.lock"
+const LOCK_NOT_READ: str = "lockfile not read"
+/// The most entries of one name a declaration is matched with, as in the Rust version.
+const MAX_OF_NAME: u64 = 100
+
+pub fn is_pypi_file(path: str) -> bool {
+    py_read_by_scan(path) || file_name(path) == PY_LOCK
+}
+
+/// A `path`, `workspace` or other source of `[tool.uv.sources]`.
+struct PySource {
+    workspace: bool
+    local: Option<str> = .None
+}
+
+/// What a `pyproject.toml` declares, before its workspace is known.
+struct PyProject {
+    own: Option<str> = .None
+    /// The requirement strings, and their lines.
+    declared: Vec<(str, u64)> = []
+    /// `[tool.uv.sources]`, by key.
+    sources: Vec<(str, Vec<PySource>)> = []
+    names_index: bool = false
+    workspace: bool = false
+    /// The names that `[tool.uv]` takes from elsewhere.
+    elsewhere: Vec<str> = []
+}
+
+/// One file of the ecosystem, as read.
+struct PyEntry {
+    path: str
+    /// Empty when the file could not be read.
+    text: str
+    /// Why nothing is known of what it declares.
+    error: Option<str> = .None
+    dependencies: Vec<Dependency> = []
+    project: Option<PyProject> = .None
+    lock: Option<PyLock> = .None
+    /// See `Found.declared`.
+    elsewhere: Vec<str> = []
+}
+
+/// What a lock file says of the project.
+struct PyLock {
+    /// The directories it speaks for.
+    covered: std.BTreeSet<str>
+    /// The names of the project's own packages.
+    own: std.BTreeSet<str>
+}
+
+pub fn python_in(files: [RepoFile]) -> Found {
+    let entries = [py_extract(f) for f in files]
+    // The directories whose settings may name an index, and whether a `pyproject.toml` says so.
+    let held: Vec<(str, bool)> = []
+    for e in entries {
+        let file = file_name(e.path)
+        let holds = if file == PY_MANIFEST {
+            match e.project {
+                .Some(p) => p.names_index
+                .None => true
+            }
+        } else if file == "uv.toml" {
+            // One that cannot be read or understood is an error.
+            if py_uv_toml(e.text) is .Ok(said) { said.0 } else { true }
+        } else if file == "pip.conf" || file == "pip.ini" {
+            e.error.is_some() || py_names_index(file, e.text)
+        } else {
+            false
+        }
+        if holds { held.push((py_dir(e.path), file == PY_MANIFEST)) }
+    }
+    py_inherit(mut entries, held)
+    py_pair(mut entries)
+    let found = Found {}
+    let elsewhere: std.BTreeSet<str> = std.BTreeSet.new()
+    for e in entries {
+        for name in e.elsewhere { let _ = elsewhere.insert(name.clone()) }
+    }
+    for i in 0..entries.len() {
+        let path = entries[i].path.clone()
+        if entries[i].error is .Some(why) {
+            found.errors.push(ReportError { scope: path.clone(), message: why.clone() })
+            continue
+        }
+        // The settings of a directory hold for all below it, but for what a lock file says. Those of a
+        // `pyproject.toml` are for requirements files.
+        let listed = path.ends_with(".txt")
+        let under = file_name(path) != PY_LOCK && (held.any { h => (listed || !h.1) && py_under(path, h.0) })
+        for dep in entries[i].dependencies {
+            let one = dep.clone()
+            if under { one.foreign = .Some(NOT_PYPI) }
+            if entries[i].lock.is_some() { found.dependencies.push(one) } else { found.declared(one, elsewhere) }
+        }
+    }
+    found
+}
+
+priv fn py_extract(f: RepoFile) -> PyEntry {
+    let text = match f.text {
+        .Ok(text) => text.clone()
+        .Err(why) => return PyEntry { path: f.path.clone(), text: "", error: .Some(why.clone()) }
+    }
+    let e = PyEntry { path: f.path.clone(), text }
+    let file = file_name(f.path)
+    if file == PY_LOCK {
+        match py_lock_of(f.path, e.text) {
+            .Ok((lock, dependencies)) => {
+                e.lock = .Some(lock.clone())
+                e.dependencies = dependencies.clone()
+            }
+            .Err(why) => e.error = .Some(why.clone())
+        }
+    } else if file == PY_MANIFEST {
+        match py_project_of(e.text) {
+            .Ok(project) => {
+                let (found, other) = py_declarations(f.path, project, .None)
+                e.dependencies = found.clone()
+                e.elsewhere = project.elsewhere.clone()
+                e.elsewhere.append_move(py_foreign_names(e.dependencies))
+                if other { py_all_foreign(mut e.dependencies) }
+                e.project = .Some(project.clone())
+            }
+            .Err(why) => e.error = .Some(why.clone())
+        }
+    } else if file == "uv.toml" {
+        match py_uv_toml(e.text) {
+            .Ok((_, names)) => e.elsewhere = names.clone()
+            .Err(why) => e.error = .Some(why.clone())
+        }
+    } else if f.path.ends_with(".txt") {
+        // A constraints file is read for its options alone: what it pins is not installed by it.
+        if !file.starts_with("constraints") || file_name(py_dir(f.path)) == "requirements" {
+            let (found, other) = py_txt(f.path, e.text)
+            e.dependencies = found.clone()
+            e.elsewhere = py_foreign_names(e.dependencies)
+            if other { py_all_foreign(mut e.dependencies) }
+        }
+    }
+    e
+}
+
+priv fn py_foreign_names(dependencies: [Dependency]) -> Vec<str> {
+    [d.name.clone() for d in dependencies if d.foreign.is_some()]
+}
+
+priv fn py_all_foreign(mut dependencies: Vec<Dependency>) {
+    for dep in mut dependencies { dep.foreign = .Some(NOT_PYPI) }
+}
+
+// Requirements.
+
+/// A dependency of which nothing but the name is known yet.
+priv fn py_dependency(name: str, raw: str, path: str, line: u64) -> Dependency {
+    Dependency {
+        ecosystem: .Pypi, name: python_key(name), version: .None, pin: .None, pin_source: .None,
+        raw: raw.clone(), foreign: .None, location: .Some(Location { path: path.clone(), line }),
+    }
+}
+
+priv fn py_unresolve(mut dep: Dependency, reason: str) {
+    dep.version = .None
+    dep.unresolved = true
+    dep.unresolved_reason = .Some(reason.clone())
+}
+
+/// A requirement that names its package, without a lock file to say more. A URL can hold a password, so
+/// the text of such a requirement is not kept.
+priv fn py_required(text: str, path: str, line: u64) -> Dependency {
+    let .Some(found) = py_requirement(text) else {
+        let words = words_of(text)
+        let first = if words.is_empty() { text.clone() } else { words[0].clone() }
+        // The SCP form of a repository has no `://`.
+        if text.contains("://") || py_is_vcs(first) {
+            let name = py_url_name(first)
+            let dep = py_dependency(name, name, path, line)
+            dep.foreign = .Some(NOT_PYPI)
+            return dep
+        }
+        let dep = py_dependency(first, text, path, line)
+        py_unresolve(mut dep, "not a requirement taka can read")
+        return dep
+    }
+    let (name, url, specifier) = found
+    let raw = if url || text.contains("://") { name.clone() } else { text.clone() }
+    let dep = py_dependency(name, raw, path, line)
+    if url {
+        dep.foreign = .Some(NOT_PYPI)
+        return dep
+    }
+    // The version after `==` or `===`, when that is the whole specifier.
+    let exact = if specifier.starts_with("===") {
+        trim_spaces(specifier[3..])
+    } else if specifier.starts_with("==") {
+        trim_spaces(specifier[2..])
+    } else {
+        ""
+    }
+    if Pep440.parse(exact).is_some() { dep.version = .Some(exact) } else { py_unresolve(mut dep, NO_LOCKFILE) }
+    dep
+}
+
+/// The value of the first `--hash`, written `--hash=x` or `--hash x`.
+priv fn py_hash(code: str) -> Option<str> {
+    let words = code.replace("\t", " ").replace("=", " ").split(" ")
+    words.retain { w => !w.is_empty() }
+    for i in 0..words.len() {
+        if words[i] == "--hash" { return if i + 1 < words.len() { .Some(words[i + 1].clone()) } else { .None } }
+    }
+    .None
+}
+
+/// The dependencies of a requirements file, with what `pip-compile` says they are installed for, and whether
+/// the file names another index for all of them.
+priv fn py_txt(path: str, content: str) -> (Vec<Dependency>, bool) {
+    let found: Vec<Dependency> = []
+    let other = false
+    // While the lines of a `# via` comment are read: whether one names a file or the project.
+    let via: Option<bool> = .None
+    // The dependency a `# via` comment would speak of.
+    let current: Option<u64> = .None
+    for (number, text) in py_logical_lines(content) {
+        let before = py_code(text)
+        let comment = if before.len() < text.len() { text[before.len() + 1..].clone() } else { "" }
+        let code = trim_spaces(before)
+        let entries = ""
+        let said = trim_spaces(comment)
+        if said == "via" || (said.starts_with("via") && std.text.is_whitespace(std.text.decode_char(said, 3).c)) {
+            via = .Some(false)
+            entries = said[3..].clone()
+        } else if code.is_empty() && comment.starts_with("  ") && via.is_some() {
+            entries = comment.clone()
+        } else {
+            via = .None
+        }
+        if !code.is_empty() {
+            if py_option_names_index(py_words(code)) { other = true }
+            current = .None
+            if py_line_requirement(code) is .Some(read) {
+                let (rest, requirement, by_url) = read
+                let dep = py_required(requirement, path, number)
+                if !by_url && py_hash(rest) is .Some(hash) {
+                    dep.pin = .Some(hash.clone())
+                    dep.pin_source = .Some(.Inline)
+                }
+                current = .Some(found.len())
+                found.push(dep)
+            }
+        }
+        if via is .Some(direct) && current is .Some(at) {
+            let named = direct
+            for entry in entries.split(",") {
+                let one = trim_spaces(entry)
+                if one.is_empty() { continue }
+                // Only a package is named by its name alone.
+                if !is_python_name(one.split("[")[0]) { named = true }
+                found[at].transitive = !named
+            }
+            via = .Some(named)
+        }
+    }
+    (found, other)
+}
+
+// TOML.
+
+/// The line of what is at `path`, keys and places joined by a zero byte.
+priv fn py_line(doc: TomlDoc, path: str) -> Option<u64> {
+    let node: u64 = 0
+    for part in path.split("\0") {
+        let .Some(next) = doc.step_to(node, part) else { return .None }
+        node = next
+    }
+    .Some(doc.line(node))
+}
+
+priv fn py_line_at(ends: [u64], offset: u64) -> u64 { 1 + std.slice.partition_point(ends, { end => end < offset }) }
+
+/// The line of the `name` of each `[[package]]`, by its place. Not a `toml_doc`: a large lock file has too
+/// many other values.
+priv fn py_name_lines(text: str) -> Map<u64, u64> {
+    let found: Map<u64, u64> = Map.new()
+    let read: Result<toml.CstDoc, toml.Error> = try toml.parse_cst_bytes_with(text, .V1_1)
+    let .Ok(doc) = read else { return found }
+    let ends: Vec<u64> = []
+    for i in 0..text.len() {
+        if text.byte(i) == '\n' { ends.push(i) }
+    }
+    for section in doc.sections {
+        for item in section.items {
+            let .Entry(entry) = item else { continue }
+            if entry.keys.len() != 1 { continue }
+            if section.addr.len() == 1 && section.addr[0].key == "package" && section.addr[0].aot_index is .Some(at) {
+                if entry.keys[0].name == "name" { found.insert(at, py_line_at(ends, entry.value_span.start)) }
+            } else if section.addr.is_empty() && entry.keys[0].name == "package" && entry.value is .Array(list) {
+                for i in 0..list.items.len() {
+                    let .InlineTable(table) = list.items[i].value else { continue }
+                    for one in table.entries {
+                        if one.keys.len() == 1 && one.keys[0].name == "name" { found.insert(i, py_line_at(ends, one.value_span.start)) }
+                    }
+                }
+            }
+        }
+    }
+    found
+}
+
+priv fn py_toml(text: str) -> Result<toml.Value, str> {
+    let read: Result<toml.Value, toml.Error> = try toml.parse(text)
+    match read {
+        .Ok(doc) => .Ok(doc.clone())
+        // A file that ends too soon is wrong on its last line, not after it.
+        .Err(e) => {
+            let line = if e.offset >= text.len() { std.num.max(text_lines(text).len(), 1) } else { e.line }
+            .Err("line $line: ${e.msg}")
+        }
+    }
+}
+
+/// What to say of a value that is not of the expected shape.
+priv fn py_misshapen(text: str, at: str) -> str {
+    let doc: Option<TomlDoc> = try toml_doc(text)
+    let line = if doc is .Some(d) { py_line(d, at) ?? 1 } else { 1 }
+    "line $line: invalid type or missing field at `${at.replace("\0", ".")}`"
+}
+
+/// Whether a `uv.toml`, which holds what `[tool.uv]` does, names another index, and the names it takes from
+/// elsewhere.
+priv fn py_uv_toml(content: str) -> Result<(bool, Vec<str>), str> {
+    let text = without_bom(content)
+    let doc = match py_toml(text) {
+        .Ok(doc) => doc.clone()
+        .Err(why) => return .Err(why.clone())
+    }
+    let read: Result<(bool, Vec<str>), PyShape> = try {
+        (py_uv(.Some(doc.clone()), "")?.0, py_uv_elsewhere(.Some(doc), "")?)
+    }
+    match read {
+        .Ok(said) => .Ok(said.clone())
+        .Err(shape) => .Err(py_misshapen(text, shape.at))
+    }
+}
+
+priv fn py_sorted(table: Option<toml.Value>, at: str) -> Vec<toml.Entry> fails { PyShape } {
+    let entries = py_entries(table, at)?
+    entries.sort_by { a, b => a.key.cmp(b.key) }
+    entries
+}
+
+/// The lists of requirements of a project, each with its path: `dependencies`, then the optional ones
+/// and the groups, by name.
+priv fn py_lists(doc: Option<toml.Value>) -> Vec<(str, Vec<toml.Value>)> fails { PyShape } {
+    let project = py_field(doc, "project")
+    let found: Vec<(str, Vec<toml.Value>)> = []
+    let at = "project\0dependencies"
+    found.push((at, py_items(py_field(project, "dependencies"), at)?))
+    for (table, prefix) in [
+        (py_field(project, "optional-dependencies"), "project\0optional-dependencies"),
+        (py_field(doc, "dependency-groups"), "dependency-groups"),
+    ] {
+        for entry in py_sorted(table, prefix)? {
+            let at = "$prefix\0${entry.key}"
+            found.push((at, py_items(.Some(entry.value.clone()), at)?))
+        }
+    }
+    found
+}
+
+/// What `uv` takes from elsewhere: its `sources`, but those of the project itself, and the URLs in its lists.
+priv fn py_uv_elsewhere(uv: Option<toml.Value>, at: str) -> Vec<str> fails { PyShape } {
+    let found: Vec<str> = []
+    for (name, all) in py_sources(uv, at)? {
+        if (all.any { one => !one.workspace && one.local.is_none() }) { found.push(python_key(name)) }
+    }
+    for text in py_uv_requirements(uv)? {
+        let dep = py_required(trim_spaces(text), "", 0)
+        if dep.foreign.is_some() { found.push(dep.name.clone()) }
+    }
+    found
+}
+
+priv fn py_sources(uv: Option<toml.Value>, at: str) -> Vec<(str, Vec<PySource>)> fails { PyShape } {
+    let sources: Vec<(str, Vec<PySource>)> = []
+    for entry in py_sorted(py_field(uv, "sources"), "$at\0sources")? {
+        let all: Vec<toml.Value> = match entry.value {
+            .Array(items) => items.clone()
+            one => [one.clone()]
+        }
+        let read = [PySource { workspace: one.get("workspace").is_some(), local: one.get_str("path") } for one in all]
+        sources.push((entry.key.clone(), read))
+    }
+    sources
+}
+
+priv fn py_project_of(content: str) -> Result<PyProject, str> {
+    let text = without_bom(content)
+    let doc = match py_toml(text) {
+        .Ok(doc) => doc.clone()
+        .Err(why) => return .Err(why.clone())
+    }
+    let read: Result<PyProject, PyShape> = try py_project(.Some(doc), text)
+    match read {
+        .Ok(project) => .Ok(project.clone())
+        .Err(shape) => .Err(py_misshapen(text, shape.at))
+    }
+}
+
+priv fn py_project(doc: Option<toml.Value>, text: str) -> PyProject fails { PyShape } {
+    let project = py_field(doc, "project")
+    let _ = py_entries(project, "project")?
+    let own: Option<str> = match py_field(project, "name") {
+        .None => .None
+        .Some(.Str(name)) => .Some(name.clone())
+        _ => fail PyShape { at: "project\0name" }
+    }
+    let lists = py_lists(doc)?
+    let tool = py_field(doc, "tool")
+    let _ = py_entries(tool, "tool")?
+    let uv = py_field(tool, "uv")
+    let (names_index, _) = py_uv(uv, "tool\0uv")?
+    let at = "tool\0uv\0dev-dependencies"
+    lists.push((at, py_items(py_field(uv, "dev-dependencies"), at)?))
+    let doc_lines: Option<TomlDoc> = if (lists.any { l => !l.1.is_empty() }) { try toml_doc(text) } else { .None }
+    let declared: Vec<(str, u64)> = []
+    for (at, items) in lists {
+        for i in 0..items.len() {
+            // A table, such as `include-group`, names no package.
+            if items[i] is .Str(one) { declared.push((one.clone(), if doc_lines is .Some(d) { py_line(d, "$at\0$i") ?? 0 } else { 0 })) }
+        }
+    }
+    PyProject {
+        own, declared, sources: py_sources(uv, "tool\0uv")?, names_index, workspace: py_field(uv, "workspace").is_some(),
+        elsewhere: py_uv_elsewhere(uv, "tool\0uv")?,
+    }
+}
+
+/// The declarations of the manifest at `path`, foreign by their own source, and whether another index is
+/// named for what no lock file says more of. The `root` of a workspace, in the directory given with it,
+/// has index options and sources that hold for its members too.
+priv fn py_declarations(path: str, project: PyProject, root: Option<(str, PyProject)>) -> (Vec<Dependency>, bool) {
+    let other = project.names_index
+    // By normalised name, with the directory a `path` source starts from. The member's own come last, so
+    // that they win.
+    let sources: std.BTreeMap<str, (str, Vec<PySource>)> = std.BTreeMap.new()
+    if root is .Some(above) {
+        if above.1.names_index { other = true }
+        for (name, one) in above.1.sources { sources.insert(python_key(name), (above.0.clone(), one.clone())) }
+    }
+    for (name, one) in project.sources { sources.insert(python_key(name), (py_dir(path), one.clone())) }
+    let own_name: Option<str> = match project.own {
+        .Some(name) => .Some(python_key(name))
+        .None => .None
+    }
+    let found: Vec<Dependency> = []
+    for (text, line) in project.declared {
+        let dep = py_required(trim_spaces(text), path, line)
+        let own = own_name == .Some(dep.name.clone())
+        let foreign = false
+        if sources.get_view(dep.name) is .Some(source) {
+            for one in source.1 {
+                let inside = if one.local is .Some(local) { py_inside(source.0, local).is_some() } else { false }
+                if one.workspace || inside { own = true } else { foreign = true }
+            }
+        }
+        if foreign { dep.foreign = .Some(NOT_PYPI) }
+        if foreign || !own { found.push(dep) }
+    }
+    (found, other)
+}
+
+// `uv.lock`.
+
+priv fn py_text_of(table: toml.Value, key: str, at: str) -> Option<str> fails { PyShape } {
+    match table.get(key) {
+        .None => .None
+        .Some(.Str(text)) => .Some(text.clone())
+        _ => fail PyShape { at: "$at\0$key" }
+    }
+}
+
+priv fn py_required_text(table: toml.Value, key: str, at: str) -> str fails { PyShape } {
+    // The line of the table, as the key is not there.
+    let .Some(text) = py_text_of(table, key, at)? else { fail PyShape { at: at.clone() } }
+    text
+}
+
+/// The packages a list of a lock file asks for, each with its version when several are locked.
+priv fn py_edges(list: Option<toml.Value>, at: str, mut asked: Vec<(str, Option<str>)>) fails { PyShape } {
+    for edge in py_items(list, at)? {
+        if !(edge is .Table(_)) { fail PyShape { at: at.clone() } }
+        asked.push((py_required_text(edge, "name", at)?, py_text_of(edge, "version", at)?))
+    }
+}
+
+priv fn py_edge_groups(table: Option<toml.Value>, at: str, mut asked: Vec<(str, Option<str>)>) fails { PyShape } {
+    for entry in py_entries(table, at)? { py_edges(.Some(entry.value.clone()), "$at\0${entry.key}", mut asked)? }
+}
+
+priv fn py_artifact_hash(artifact: toml.Value, at: str) -> Option<str> fails { PyShape } {
+    if !(artifact is .Table(_)) { fail PyShape { at: at.clone() } }
+    py_text_of(artifact, "hash", at)?
+}
+
+/// A locked package, before it is known whether the project asks for it.
+struct PyPackage {
+    dependency: Dependency
+    /// The directory of a package of the project itself.
+    own: Option<str>
+    version: Option<str>
+}
+
+priv fn py_lock_of(path: str, content: str) -> Result<(PyLock, Vec<Dependency>), str> {
+    let text = without_bom(content)
+    let doc = match py_toml(text) {
+        .Ok(doc) => doc.clone()
+        .Err(why) => return .Err(why.clone())
+    }
+    match doc.get("version") {
+        .Some(.Int(1)) => {}
+        .Some(.Int(other)) => return .Err("version $other is not read")
+        _ => return .Err(py_misshapen(text, "version"))
+    }
+    let read: Result<(PyLock, Vec<Dependency>), PyShape> = try py_lock(path, doc, text)
+    match read {
+        .Ok(lock) => .Ok(lock.clone())
+        .Err(shape) => .Err(py_misshapen(text, shape.at))
+    }
+}
+
+/// One dependency per locked package that is not the project's own.
+priv fn py_lock(path: str, doc: toml.Value, text: str) -> (PyLock, Vec<Dependency>) fails { PyShape } {
+    let directory = py_dir(path)
+    // Borrowed: a copy of a large list would be too much.
+    let none: Vec<toml.Value> = []
+    let packages: view Vec<toml.Value> = none
+    if doc is .Table(entries) {
+        for e in entries {
+            if e.key != "package" { continue }
+            let .Array(items) = e.value else { fail PyShape { at: "package" } }
+            packages = items
+        }
+    }
+    let lines = if packages.is_empty() { Map.new() } else { py_name_lines(text) }
+    // What the project's own packages ask for.
+    let asked: Vec<(str, Option<str>)> = []
+    let all: Vec<PyPackage> = []
+    let lock = PyLock { covered: std.BTreeSet.new(), own: std.BTreeSet.new() }
+    let _ = lock.covered.insert(directory.clone())
+    for i in 0..packages.len() {
+        let at = "package\0$i"
+        if !(packages[i] is .Table(_)) { fail PyShape { at } }
+        let name = py_required_text(packages[i], "name", at)?
+        let version = py_text_of(packages[i], "version", at)?
+        let .Some(source) = packages[i].get("source") else { fail PyShape { at } }
+        let _ = py_entries(.Some(source.clone()), "$at\0source")?
+        let registry = py_text_of(source, "registry", "$at\0source")?
+        // The directory of a package of the project itself: one with a local source inside the root.
+        let own: Option<str> = .None
+        for key in ["editable", "virtual", "directory", "path"] {
+            if py_text_of(source, key, "$at\0source")? is .Some(local) && own.is_none() {
+                own = py_inside(directory, local)
+            }
+        }
+        let edges: Vec<(str, Option<str>)> = []
+        py_edges(packages[i].get("dependencies"), "$at\0dependencies", mut edges)?
+        py_edge_groups(packages[i].get("optional-dependencies"), "$at\0optional-dependencies", mut edges)?
+        py_edge_groups(packages[i].get("dev-dependencies"), "$at\0dev-dependencies", mut edges)?
+        let sdist: Option<str> = match packages[i].get("sdist") {
+            .Some(one) => py_artifact_hash(one, "$at\0sdist")?
+            .None => .None
+        }
+        let wheel: Option<str> = .None
+        for one in py_items(packages[i].get("wheels"), "$at\0wheels")? {
+            let hash = py_artifact_hash(one, "$at\0wheels")?
+            if wheel.is_none() { wheel = hash }
+        }
+        let raw = "$name==${version ?? "?"}"
+        let dep = py_dependency(name, raw, path, lines.get_cloned(i) ?? 0)
+        dep.version = version.clone()
+        dep.pin = if sdist.is_some() { sdist } else { wheel }
+        if dep.pin.is_some() { dep.pin_source = .Some(.Lockfile) }
+        if !(registry is .Some(r) && py_strip(r, "", "/") == PY_REGISTRY) { dep.foreign = .Some(NOT_PYPI) }
+        if own is .Some(member) {
+            let _ = lock.covered.insert(member.clone())
+            let _ = lock.own.insert(python_key(name))
+            asked.append_move(move edges)
+        }
+        all.push(PyPackage { dependency: dep, own, version })
+    }
+    let manifest = doc.get("manifest")
+    let _ = py_entries(manifest, "manifest")?
+    py_edges(py_field(manifest, "requirements"), "manifest\0requirements", mut asked)?
+    py_edge_groups(py_field(manifest, "dependency-groups"), "manifest\0dependency-groups", mut asked)?
+    // The names asked for in any version, and each name with the version asked for.
+    let any: std.BTreeSet<str> = std.BTreeSet.new()
+    let exact: std.BTreeSet<str> = std.BTreeSet.new()
+    for (name, version) in asked {
+        match version {
+            .Some(v) => { let _ = exact.insert("${python_key(name)}\0$v") }
+            .None => { let _ = any.insert(python_key(name)) }
+        }
+    }
+    let found: Vec<Dependency> = []
+    for one in all {
+        if one.own.is_some() { continue }
+        let dep = one.dependency.clone()
+        let direct = any.contains(dep.name)
+            || (if one.version is .Some(v) { exact.contains("${dep.name}\0$v") } else { false })
+        dep.transitive = !direct
+        found.push(dep)
+    }
+    (lock, found)
+}
+
+// What the files say for each other.
+
+/// pip takes the index options of a file for everything it installs, the files it includes too: all of
+/// them are then read from that index. A file that was not read may name one. `held` are the directories
+/// whose settings name one for what a file installs.
+priv fn py_inherit(mut entries: Vec<PyEntry>, held: [(str, bool)]) {
+    let places: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    for i in 0..entries.len() { places.insert(entries[i].path.clone(), i) }
+    let installs: Vec<Vec<u64>> = []
+    let installed_by: Vec<Vec<u64>> = [[] for _ in entries]
+    // The files that name an index, or may.
+    let bad: Vec<u64> = []
+    for i in 0..entries.len() {
+        let next: Vec<u64> = []
+        if entries[i].path.ends_with(".txt") {
+            let (other, included) = py_options(entries[i].text)
+            let may = other || entries[i].error.is_some()
+            for path in included {
+                let at: Option<u64> = match py_inside(py_dir(entries[i].path), path) {
+                    .Some(path) => places.get_cloned(path)
+                    .None => .None
+                }
+                match at {
+                    .Some(at) => {
+                        next.push(at)
+                        installed_by[at].push(i)
+                    }
+                    .None => may = true
+                }
+            }
+            if may { bad.push(i) }
+        }
+        installs.push(next)
+    }
+    // Every file that installs one of those, then all that each such file, or one the settings hold for,
+    // installs. Each file is looked at once: there can be many.
+    let starts = py_reach(installed_by, bad)
+    for i in 0..entries.len() {
+        let path = entries[i].path.clone()
+        if path.ends_with(".txt") && (held.any { h => py_under(path, h.0) }) { starts.push(i) }
+    }
+    for i in py_reach(installs, starts) { py_all_foreign(mut entries[i].dependencies) }
+}
+
+/// `from` and all that `edges` lead to from there.
+priv fn py_reach(edges: [Vec<u64>], from: [u64]) -> Vec<u64> {
+    let seen: Set<u64> = Set.new()
+    let found: Vec<u64> = []
+    for one in from {
+        if seen.insert(one) { found.push(one) }
+    }
+    let at: u64 = 0
+    while at < found.len() {
+        for next in edges[found[at]] {
+            if seen.insert(next) { found.push(next) }
+        }
+        at += 1
+    }
+    found
+}
+
+/// A lock file that was read, as the manifests are matched with it.
+struct PyPaired {
+    /// Its file among the entries.
+    at: u64
+    covered: std.BTreeSet<str>
+    own: std.BTreeSet<str>
+    /// The places of its entries by name: the direct ones, then the transitive ones. Which are direct is
+    /// what the lock file says, before any entry moves.
+    direct: std.BTreeMap<str, Vec<u64>>
+    transitive: std.BTreeMap<str, Vec<u64>>
+}
+
+/// Each lock file speaks for the manifests of its project: the one beside it and those of its workspace
+/// members. A direct dependency moves to its manifest line. A workspace member takes the index options
+/// and sources of the nearest workspace root above it, listed as a member or not: too many reviews
+/// rather than a name told to PyPI.
+priv fn py_pair(mut entries: Vec<PyEntry>) {
+    // The workspace roots, by directory. A manifest that cannot be read may be one, and name an index.
+    let roots: std.BTreeMap<str, PyProject> = std.BTreeMap.new()
+    let locks: Vec<PyPaired> = []
+    // The lock file of each directory, and the first that speaks for it.
+    let beside: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    let covering: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    // The directories of those that could not be read.
+    let refused: std.BTreeSet<str> = std.BTreeSet.new()
+    for i in 0..entries.len() {
+        let file = file_name(entries[i].path)
+        let directory = py_dir(entries[i].path)
+        if file == PY_MANIFEST {
+            match entries[i].project {
+                .Some(p) => if p.workspace {
+                    // Its members take its settings, not its declarations.
+                    let root = p.clone()
+                    root.declared = []
+                    roots.insert(directory.clone(), root)
+                }
+                .None => roots.insert(directory.clone(), PyProject { names_index: true, workspace: true })
+            }
+        } else if file == PY_LOCK {
+            if entries[i].error.is_some() {
+                let _ = refused.insert(directory.clone())
+                continue
+            }
+            let .Some(lock) = entries[i].lock else { continue }
+            let direct: std.BTreeMap<str, Vec<u64>> = std.BTreeMap.new()
+            let transitive: std.BTreeMap<str, Vec<u64>> = std.BTreeMap.new()
+            for at in 0..entries[i].dependencies.len() {
+                let dep = entries[i].dependencies[at].clone()
+                if dep.transitive { py_place(mut transitive, dep.name, at) } else { py_place(mut direct, dep.name, at) }
+            }
+            beside.insert(directory.clone(), locks.len())
+            for dir in lock.covered.to_vec_cloned() {
+                if !covering.contains(dir) { covering.insert(dir.clone(), locks.len()) }
+            }
+            locks.push(PyPaired { at: i, covered: lock.covered.clone(), own: lock.own.clone(), direct, transitive })
+        }
+    }
+    for i in 0..entries.len() {
+        // What could not be read stays an error.
+        if file_name(entries[i].path) != PY_MANIFEST || entries[i].error.is_some() { continue }
+        let .Some(project) = entries[i].project else { continue }
+        let path = entries[i].path.clone()
+        let directory = py_dir(path)
+        let root: Option<(str, PyProject)> = .None
+        let above = directory.clone()
+        while !above.is_empty() {
+            above = py_dir(above)
+            if roots.get_cloned(above) is .Some(p) {
+                root = .Some((above.clone(), p.clone()))
+                break
+            }
+        }
+        let (left, other) = py_declarations(path, project, root)
+        // Its own lock file first, then that of its workspace.
+        let lock: Option<u64> = if beside.get_cloned(directory) is .Some(at) { .Some(at) } else { covering.get_cloned(directory) }
+        if lock is .Some(at) {
+            left = py_match(mut entries, locks[at], move left)
+        } else {
+            let above = directory.clone()
+            let unread = refused.contains(above)
+            while !unread && !above.is_empty() {
+                above = py_dir(above)
+                unread = refused.contains(above)
+            }
+            if unread {
+                for dep in mut left { py_unresolve(mut dep, LOCK_NOT_READ) }
+            }
+        }
+        if other { py_all_foreign(mut left) }
+        entries[i].dependencies = left
+    }
+}
+
+priv fn py_place(mut places: std.BTreeMap<str, Vec<u64>>, name: str, at: u64) {
+    let all = places.get_cloned(name) ?? []
+    if all.len() < MAX_OF_NAME {
+        all.push(at)
+        places.insert(name.clone(), all)
+    }
+}
+
+/// What is left of the declarations `left` of a manifest once `lock` spoke for those it lists.
+priv fn py_match(mut entries: Vec<PyEntry>, lock: PyPaired, move left: Vec<Dependency>) -> Vec<Dependency> {
+    let lock_path = entries[lock.at].path.clone()
+    let kept: Vec<Dependency> = []
+    for dep in left {
+        if dep.foreign.is_none() && lock.own.contains(dep.name) { continue }
+        let found: Vec<u64> = match lock.direct.get_cloned(dep.name) {
+            .Some(direct) => direct.clone()
+            // Locked for another package only: the declaration must admit it.
+            .None => {
+                let fits: Vec<u64> = []
+                for at in lock.transitive.get_cloned(dep.name) ?? [] {
+                    if entries[lock.at].dependencies[at].version is .Some(v) && py_admits(dep.raw, v) {
+                        fits.push(at)
+                    }
+                }
+                fits
+            }
+        }
+        // A public package of the same name does not speak for a foreign one.
+        let foreign = found.any { at => entries[lock.at].dependencies[at].foreign.is_some() }
+        if found.is_empty() || (dep.foreign.is_some() && !foreign) {
+            let one = dep.clone()
+            if one.unresolved_reason == .Some(NO_LOCKFILE) { one.unresolved_reason = .Some(NOT_LOCKED) }
+            kept.push(one)
+            continue
+        }
+        for at in found {
+            entries[lock.at].dependencies[at].transitive = false
+            let unmoved = if entries[lock.at].dependencies[at].location is .Some(l) { l.path == lock_path } else { false }
+            if unmoved {
+                entries[lock.at].dependencies[at].location = dep.location.clone()
+                entries[lock.at].dependencies[at].raw = dep.raw.clone()
+            }
+        }
+    }
+    kept
+}
+
+/// Whether the specifier of the requirement `text` admits `version`. What cannot be evaluated, such as a
+/// wildcard or `===`, admits none.
+priv fn py_admits(text: str, version: str) -> bool {
+    let spec = text.split(";")[0].clone()
+    let at: u64 = 0
+    while at < spec.len() && std.bytes.find_byte_opt("<>=!~", spec.byte(at)).is_none() { at += 1 }
+    if at == spec.len() { return true }
+    py_strip(spec[at..], "", ") \t").split(",").all { clause =>
+        let one = trim_spaces(clause)
+        let end: u64 = 0
+        while end < one.len() && std.bytes.find_byte_opt("<>=!~", one.byte(end)).is_some() { end += 1 }
+        let wanted = trim_spaces(one[end..])
+        match Ecosystem.Pypi.compare(version, wanted) {
+            .None => false
+            .Some(order) => match one[..end] {
+                "==" => order is .Equal
+                "!=" => !(order is .Equal)
+                ">=" => !(order is .Less)
+                "<=" => !(order is .Greater)
+                ">" => order is .Greater
+                "<" => order is .Less
+                "~=" => !(order is .Less) && py_same_series(version, wanted)
+                _ => false
+            }
+        }
+    }
+}
+
+/// The second half of `~=`: all of `wanted` but its last number starts `version`.
+///
+/// shortcut: plain numbers only, as in the Rust version; a pre or post release here leaves the range
+/// unresolved.
+priv fn py_same_series(version: str, wanted: str) -> bool {
+    let series = wanted.split(".")
+    if series.len() < 2 { return false }
+    let numbers = version.split(".")
+    for i in 0..series.len() {
+        let .Some(n) = py_number(series[i]) else { return false }
+        if i == series.len() - 1 { break }
+        let has: Option<u64> = if i < numbers.len() { py_number(numbers[i]) } else { .Some(0u64) }
+        if has != .Some(n) { return false }
+    }
+    true
+}
+
+priv fn py_number(text: str) -> Option<u64> { try std.num.parse_u64(text) }

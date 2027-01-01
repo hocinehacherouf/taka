@@ -1,0 +1,27 @@
+{
+ "vulns": [
+  {
+   "id": "MAL-2026-1",
+   "summary": "MAL-2026-1",
+   "aliases": [],
+   "affected": [
+    {
+     "package": {
+      "ecosystem": "PyPI",
+      "name": "evil"
+     },
+     "ranges": [
+      {
+       "type": "ECOSYSTEM",
+       "events": [
+        {
+         "introduced": "0"
+        }
+       ]
+      }
+     ]
+    }
+   ]
+  }
+ ]
+}

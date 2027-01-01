@@ -1,0 +1,25 @@
+namespace taka
+
+priv fn js_file(path: str, text: str) -> RepoFile { RepoFile { path: path.clone(), text: .Ok(text.clone()) } }
+
+// What the Rust version does not catch, so that no comparison does.
+test "a name the settings or the spec take from elsewhere is not sent" {
+    let cases: [(str, str, str); 3] = [
+        (".npmrc", "scope=@acme\n@acme:registry=https://npm.acme.example/", "{\"dependencies\": {\"a\": \"1.0.0\"}}"),
+        ("pnpm-workspace.yaml", "catalog:\n  a: git+ssh://h/r.git\n", "{\"dependencies\": {\"a\": \"catalog:\"}}"),
+        (".npmrc", "", "{\"dependencies\": {\"a\": \"a-1.0.0.tgz\"}}"),
+    ]
+    for (name, settings, manifest) in cases {
+        let found = npm_in([js_file(name, settings), js_file("package.json", manifest)])
+        assert found.dependencies.len() == 1 && found.dependencies[0].foreign.is_some()
+    }
+}
+
+test "aliases cannot make a lock file be walked without end" {
+    let text = "lockfileVersion: '9.0'\nbig: &b\n"
+    for i in 0..1000u64 { text.push("  k$i: x\n") }
+    text.push("packages:\n")
+    for i in 0..5000u64 { text.push("  p$i@1.0.0: *b\n") }
+    let found = npm_in([js_file("pnpm-lock.yaml", text)])
+    assert found.dependencies.is_empty() && found.errors.len() == 1
+}

@@ -1,0 +1,878 @@
+/// `Cargo.toml`, `Cargo.lock` and `.cargo/config.toml`, and how they speak for each other.
+namespace taka
+
+const CRATES_IO: [str; 2] = [
+    "registry+https://github.com/rust-lang/crates.io-index",
+    "sparse+https://index.crates.io/",
+]
+const NOT_IN_CARGO_LOCK: str = "not in Cargo.lock"
+const DEPENDENCY_KINDS: [str; 3] = ["dependencies", "dev-dependencies", "build-dependencies"]
+/// shortcut: at most 100 declarations of a name, 256 bytes of requirement and 100 entries of a name
+/// matched with a declaration, so that a crafted file cannot cost their product. Raise them if a real
+/// workspace has more.
+const CARGO_MANY: u64 = 100
+
+pub fn is_cargo_file(path: str) -> bool {
+    let name = file_name(path)
+    name == "Cargo.toml" || name == "Cargo.lock" || is_cargo_config(path)
+}
+
+priv fn is_cargo_config(path: str) -> bool {
+    let name = file_name(path)
+    (name == "config.toml" || name == "config") && file_name(cargo_dir(path)) == ".cargo"
+}
+
+/// Empty for the root.
+pub fn cargo_dir(path: str) -> str {
+    let parts = path.split("/")
+    parts.truncate(parts.len() - 1)
+    std.text.join(parts, "/")
+}
+
+pub fn cargo_under(path: str, dir: str) -> bool {
+    dir.is_empty() || path == dir || path.starts_with("$dir/")
+}
+
+/// `dir` and the directories above it, up to the root.
+pub fn cargo_ancestors(dir: str) -> Vec<str> {
+    let found: Vec<str> = [dir.clone()]
+    while !found[found.len() - 1].is_empty() { found.push(cargo_dir(found[found.len() - 1])) }
+    found
+}
+
+/// `relative` from `dir`, when it stays under the root.
+pub fn cargo_inside(dir: str, relative: str) -> Option<str> {
+    if relative.starts_with("/") { return .None }
+    let at: Vec<str> = []
+    for part in "$dir/$relative".split("/") {
+        match part {
+            "" | "." => {}
+            ".." => {
+                if at.is_empty() { return .None }
+                at.truncate(at.len() - 1)
+            }
+            "~" => return .None
+            _ => at.push(part.clone())
+        }
+    }
+    .Some(std.text.join(at, "/"))
+}
+
+pub fn cargo_table(table: Option<toml.Value>) -> Vec<toml.Entry> {
+    if table is .Some(.Table(entries)) {
+        let all = entries.clone()
+        all.sort_by { a, b => a.key.cmp(b.key) }
+        all
+    } else {
+        []
+    }
+}
+
+pub fn cargo_str(value: Option<toml.Value>) -> Option<str> {
+    if value is .Some(.Str(text)) { .Some(text.clone()) } else { .None }
+}
+
+// Cargo.lock.
+
+struct CargoLocked {
+    name: str
+    version: str
+    source: Option<str>
+    checksum: Option<str>
+    dependencies: Vec<str>
+    /// Of the name.
+    line: u64
+}
+
+struct CargoLock {
+    packages: Vec<CargoLocked>
+    /// It lists a patch it does not use.
+    unused: bool
+}
+
+priv fn cargo_wrong_type(doc: TomlDoc, node: u64, expected: str) -> Refused {
+    Refused { why: "line ${doc.line(node)}: expected $expected" }
+}
+
+priv fn cargo_optional_text(doc: TomlDoc, table: toml.Value, node: u64, key: str) -> Option<str> fails { Refused } {
+    match table.get(key) {
+        .None => .None
+        .Some(.Str(text)) => .Some(text.clone())
+        .Some(_) => fail cargo_wrong_type(doc, doc.under(node, key), "text")
+    }
+}
+
+priv fn cargo_required_text(doc: TomlDoc, table: toml.Value, node: u64, key: str) -> str fails { Refused } {
+    let .Some(text) = cargo_optional_text(doc, table, node, key)? else {
+        fail Refused { why: "line ${doc.line(node)}: missing field `$key`" }
+    }
+    text
+}
+
+pub fn cargo_lock(text: str) -> CargoLock fails { Refused } {
+    let doc = toml_doc(text)?
+    let version: Option<i64> = match doc.root.get("version") {
+        .None => .None
+        .Some(.Int(v)) => .Some(v)
+        .Some(_) => fail cargo_wrong_type(doc, doc.under(0, "version"), "a number")
+    }
+    let unused = match doc.root.get("patch") {
+        .None => false
+        .Some(patch) => {
+            if !(patch is .Table(_)) { fail cargo_wrong_type(doc, doc.under(0, "patch"), "a map") }
+            patch.get("unused").is_some()
+        }
+    }
+    let packages: Vec<CargoLocked> = []
+    if doc.root.get("package") is .Some(all) {
+        let .Array(items) = all else { fail cargo_wrong_type(doc, doc.under(0, "package"), "a list") }
+        let list = doc.under(0, "package")
+        for i in 0..items.len() {
+            let node = doc.item(list, i)
+            let one = items[i].clone()
+            if !(one is .Table(_)) { fail cargo_wrong_type(doc, node, "a map") }
+            let dependencies: Vec<str> = []
+            if one.get("dependencies") is .Some(named) {
+                let .Array(texts) = named else { fail cargo_wrong_type(doc, doc.under(node, "dependencies"), "a list") }
+                for value in texts {
+                    let .Str(one) = value else { fail cargo_wrong_type(doc, doc.under(node, "dependencies"), "text") }
+                    dependencies.push(one.clone())
+                }
+            }
+            packages.push(CargoLocked {
+                name: cargo_required_text(doc, one, node, "name")?,
+                version: cargo_required_text(doc, one, node, "version")?,
+                source: cargo_optional_text(doc, one, node, "source")?,
+                checksum: cargo_optional_text(doc, one, node, "checksum")?,
+                dependencies,
+                line: doc.line(doc.under(node, "name")),
+            })
+        }
+    }
+    match version {
+        .Some(3) | .Some(4) => CargoLock { packages, unused }
+        .Some(other) => fail Refused { why: "lockfile version $other is not read" }
+        .None => fail Refused { why: "a lockfile without `version` (1 or 2) is not read" }
+    }
+}
+
+/// A source without the commit that a `dependencies` entry leaves out.
+pub fn cargo_without_commit(source: str) -> str { source.split("#")[0].clone() }
+
+/// What a `dependencies` string names: `name`, `name version` or `name version (source)`, as short as
+/// is unambiguous.
+@derive(Eq, Ord)
+struct CargoNamed {
+    name: str
+    version: Option<str>
+    source: Option<str>
+}
+
+pub fn cargo_named(text: str) -> CargoNamed {
+    let parts = text.split(" ")
+    let version: Option<str> = if parts.len() > 1 { .Some(parts[1].clone()) } else { .None }
+    let source: Option<str> = .None
+    // One of each: a git branch may hold parentheses of its own.
+    if parts.len() > 2 {
+        let inner = parts[2].clone()
+        if inner.len() >= 2 && inner.starts_with("(") && inner.ends_with(")") { inner = inner[1..inner.len() - 1].clone() }
+        source = .Some(cargo_without_commit(inner))
+    }
+    CargoNamed { name: parts[0].clone(), version, source }
+}
+
+/// Every way to name the package, from the shortest.
+pub fn CargoLocked.spellings(p: CargoLocked) -> Vec<CargoNamed> {
+    let all: Vec<CargoNamed> = [
+        CargoNamed { name: p.name.clone(), version: .None, source: .None },
+        CargoNamed { name: p.name.clone(), version: .Some(p.version.clone()), source: .None },
+    ]
+    if p.source is .Some(source) {
+        all.push(CargoNamed {
+            name: p.name.clone(), version: .Some(p.version.clone()), source: .Some(cargo_without_commit(source)),
+        })
+    }
+    all
+}
+
+/// A `dependencies` string that does not name exactly one package: cargo writes none such.
+pub fn cargo_dangling(packages: [CargoLocked]) -> Option<str> {
+    // For each spelling, how many packages it fits, and how many of those have no source.
+    let fits: std.BTreeMap<CargoNamed, (u64, u64)> = std.BTreeMap.new()
+    for package in packages {
+        let source = package.source.clone()
+        for spelling in package.spellings() {
+            let (all, sourceless) = fits.get_cloned(spelling) ?? (0, 0)
+            fits.insert(spelling.clone(), (all + 1, sourceless + if source.is_none() { 1 } else { 0 }))
+        }
+    }
+    for package in packages {
+        for text in package.dependencies {
+            let spelling = cargo_named(text)
+            let (all, sourceless) = fits.get_cloned(spelling) ?? (0, 0)
+            // A path is written without its source, even beside a crate of its name and version.
+            let path = spelling.version.is_some() && spelling.source.is_none() && sourceless == 1
+            if all != 1 && !path { return .Some(text.clone()) }
+        }
+    }
+    .None
+}
+
+priv fn cargo_crate_dependency(name: str, path: str, line: u64, raw: str) -> Dependency {
+    Dependency {
+        ecosystem: .Cargo, name: name.clone(), version: .None, pin: .None, pin_source: .None, raw: raw.clone(),
+        foreign: .None, location: .Some(Location { path: path.clone(), line }),
+    }
+}
+
+/// Every package with a source, and those `outside` names: without a source they are locked from a path,
+/// here one that leaves the scanned root. The others without a source are the project's own, and what
+/// they name is direct.
+priv fn cargo_locked_crates(path: str, lock: CargoLock, outside: std.BTreeSet<str>) -> Vec<Dependency> {
+    let direct: std.BTreeSet<CargoNamed> = std.BTreeSet.new()
+    for p in lock.packages {
+        if p.source.is_none() && !outside.contains(p.name) {
+            for text in p.dependencies { let _ = direct.insert(cargo_named(text)) }
+        }
+    }
+    let found: Vec<Dependency> = []
+    for p in lock.packages {
+        if p.source.is_none() && !outside.contains(p.name) { continue }
+        // Empty for a path.
+        let source = p.source.clone() ?? ""
+        let dep = cargo_crate_dependency(p.name, path, p.line, p.version)
+        dep.version = .Some(p.version.clone())
+        dep.pin = p.checksum.clone()
+        if p.checksum.is_some() { dep.pin_source = .Some(.Lockfile) }
+        dep.transitive = !direct.contains(CargoNamed { name: p.name.clone(), version: .None, source: .None })
+            && !direct.contains(CargoNamed { name: p.name.clone(), version: .Some(p.version.clone()), source: .None })
+            && !direct.contains(CargoNamed {
+                name: p.name.clone(), version: .Some(p.version.clone()), source: .Some(cargo_without_commit(source)),
+            })
+        if !(CRATES_IO.any { one => one == source }) { dep.foreign = .Some(NOT_CRATES_IO.clone()) }
+        found.push(dep)
+    }
+    found
+}
+
+// Manifests and configurations.
+
+priv fn cargo_not_from_crates_io(spec: toml.Value) -> bool {
+    // `crates-io` is the name cargo gives crates.io itself.
+    (spec.get("registry").is_some() && spec.get_str("registry") != .Some("crates-io"))
+        || spec.get("git").is_some() || spec.get("registry-index").is_some()
+}
+
+priv fn cargo_leaves_root(dir: str, spec: toml.Value) -> bool {
+    let .Some(path) = spec.get_str("path") else { return false }
+    cargo_inside(dir, path).is_none()
+}
+
+/// The crate that the entry `key` of a table is about.
+priv fn cargo_crate_of_entry(key: str, spec: toml.Value) -> str {
+    if spec.get_str("package") is .Some(renamed) { return renamed }
+    // A `[replace]` key is `name:version`, maybe after a `url#`.
+    let after = key.split("#")
+    after[after.len() - 1].split(":")[0].split("@")[0].clone()
+}
+
+/// Names a manifest or configuration takes from somewhere taka cannot judge, each with the directory it
+/// says so from.
+struct CargoElsewhere {
+    /// By `[patch]` or `[replace]`, wherever to: declarations of these names are foreign.
+    patched: Vec<(str, str)> = []
+    /// The directory of each `[replace]` entry, and of each `[patch]` one that is in a configuration or
+    /// of another source than crates.io: a graph check would not model them.
+    overrides: Vec<str> = []
+    /// The directory of each manifest with a `[patch.crates-io]`.
+    patches: Vec<str> = []
+    /// By a path that leaves the scanned root: a lock file has no source for these.
+    outside: Vec<(str, str)> = []
+}
+
+/// Adds what `file`, a manifest or, if `config`, a configuration, says for the directory `dir`.
+priv fn CargoElsewhere.read(mut all: CargoElsewhere, dir: str, file: toml.Value, config: bool) {
+    let tables: Vec<toml.Value> = [file.clone()]
+    for target in cargo_table(file.get("target")) { tables.push(target.value.clone()) }
+    if file.get("workspace") is .Some(workspace) { tables.push(workspace) }
+    for table in tables {
+        for kind in DEPENDENCY_KINDS {
+            for e in cargo_table(table.get(kind)) {
+                if !cargo_not_from_crates_io(e.value) && cargo_leaves_root(dir, e.value) {
+                    all.outside.push((dir.clone(), cargo_crate_of_entry(e.key, e.value)))
+                }
+            }
+        }
+    }
+    for source in cargo_table(file.get("patch")) {
+        for e in cargo_table(.Some(source.value.clone())) {
+            all.replaced(dir, e, source.key == "crates-io" && !config)
+        }
+    }
+    for e in cargo_table(file.get("replace")) { all.replaced(dir, e, false) }
+}
+
+priv fn CargoElsewhere.replaced(mut all: CargoElsewhere, dir: str, e: toml.Entry, modelled: bool) {
+    let name = cargo_crate_of_entry(e.key, e.value)
+    if cargo_leaves_root(dir, e.value) { all.outside.push((dir.clone(), name.clone())) }
+    if modelled { all.patches.push(dir.clone()) } else { all.overrides.push(dir.clone()) }
+    all.patched.push((dir.clone(), name))
+}
+
+/// Every declaration of a manifest but those of the project's own code. A version is known only when
+/// the requirement is exact.
+priv fn cargo_declared_crates(path: str, doc: TomlDoc) -> Vec<Dependency> fails { Refused } {
+    let dir = cargo_dir(path)
+    // Each table that holds dependencies, with its node.
+    let places: Vec<(toml.Value, u64)> = [(doc.root.clone(), 0)]
+    if doc.root.get("target") is .Some(targets) {
+        let node = doc.under(0, "target")
+        if !(targets is .Table(_)) { fail cargo_wrong_type(doc, node, "a map") }
+        for target in cargo_table(.Some(targets)) {
+            places.push((target.value.clone(), doc.under(node, target.key)))
+        }
+    }
+    if doc.root.get("workspace") is .Some(workspace) { places.push((workspace, doc.under(0, "workspace"))) }
+    let found: Vec<Dependency> = []
+    for (table, node) in places {
+        if !(table is .Table(_)) { fail cargo_wrong_type(doc, node, "a map") }
+        for kind in DEPENDENCY_KINDS {
+            let key = kind.clone()
+            let old = kind.replace("-", "_")
+            if old != kind && table.get(old).is_some() {
+                if table.get(kind).is_some() {
+                    fail Refused { why: "line ${doc.line(node)}: duplicate field `$kind`" }
+                }
+                key = old
+            }
+            let .Some(entries) = table.get(key) else { continue }
+            let at = doc.under(node, key)
+            if !(entries is .Table(_)) { fail cargo_wrong_type(doc, at, "a map") }
+            for e in cargo_table(.Some(entries)) {
+                let foreign = cargo_not_from_crates_io(e.value)
+                if !foreign && e.value.get_str("path").is_some() {
+                    if !cargo_leaves_root(dir, e.value) { continue }
+                    foreign = true
+                }
+                if e.value.get("workspace").is_some() { continue }
+                let name = e.value.get_str("package") ?? e.key.clone()
+                let requirement = cargo_str(.Some(e.value.clone())) ?? (e.value.get_str("version") ?? "")
+                let dep = cargo_crate_dependency(name, path, doc.line(doc.under(at, e.key)), requirement)
+                let trimmed = trim_spaces(requirement)
+                if trimmed.starts_with("=") {
+                    let exact = trim_spaces(trimmed[1..])
+                    if Ecosystem.Cargo.reads(exact) { dep.version = .Some(exact) }
+                }
+                if dep.version.is_none() {
+                    dep.unresolved = true
+                    dep.unresolved_reason = .Some(NO_LOCKFILE.clone())
+                }
+                if foreign { dep.foreign = .Some(NOT_CRATES_IO.clone()) }
+                found.push(dep)
+            }
+        }
+    }
+    found
+}
+
+/// Whether a configuration may build other code than the locked one: it overrides paths, or includes a
+/// file, which taka does not read and which could.
+priv fn cargo_may_override(config: toml.Value) -> bool {
+    config.get("paths").is_some() || config.get("include").is_some()
+}
+
+/// Whether a configuration takes crates.io elsewhere, or may override.
+priv fn cargo_replaces_crates_io(config: toml.Value) -> bool {
+    // Any key: `registry`, `directory` or `local-registry` move it as `replace-with` does.
+    cargo_may_override(config) || if config.get("source") is .Some(source) { source.get("crates-io").is_some() } else { false }
+}
+
+/// What a workspace's `members` and `exclude` say.
+struct CargoListed {
+    members: Vec<str>
+    /// The members written without a pattern, as directories; `.None` for one outside the root.
+    ///
+    /// shortcut: a member that only a pattern matches and `ignore.paths` hides is not seen. Check
+    /// those too once discovery reports what it ignored.
+    named: Vec<Option<str>>
+    excluded: std.BTreeSet<str>
+}
+
+priv fn cargo_listed_paths(workspace: toml.Value, key: str) -> Vec<str> {
+    let found: Vec<str> = []
+    for value in workspace.get_array(key) ?? [] {
+        let .Str(text) = value else { continue }
+        let from: u64 = 0
+        while text[from..].starts_with("./") { from += 2 }
+        let to = text.len()
+        while to > from && text.byte(to - 1) == '/' { to -= 1 }
+        found.push(text[from..to].clone())
+    }
+    found
+}
+
+pub fn cargo_listed(dir: str, workspace: toml.Value) -> CargoListed {
+    let members = cargo_listed_paths(workspace, "members")
+    let named: Vec<Option<str>> = []
+    let patterns: Vec<str> = []
+    for m in members {
+        if !m.contains("*") && !m.contains("?") && !m.contains("[") { named.push(cargo_inside(dir, m)) }
+        // A pattern that does not compile is one cargo refuses too.
+        if glob_fault(m).is_none() { patterns.push(m.clone()) }
+    }
+    let excluded: std.BTreeSet<str> = std.BTreeSet.new()
+    for p in cargo_listed_paths(workspace, "exclude") {
+        if cargo_inside(dir, p) is .Some(at) { let _ = excluded.insert(at) }
+    }
+    CargoListed { members: patterns, named, excluded }
+}
+
+pub fn CargoListed.excludes(l: CargoListed, dir: str) -> bool {
+    !l.excluded.is_empty() && (cargo_ancestors(dir).any { above => l.excluded.contains(above) })
+}
+
+/// Whether the workspace at `root` takes the manifest of `dir`, under it, in by its path.
+pub fn CargoListed.has(l: CargoListed, root: str, dir: str) -> bool {
+    let under = if dir == root {
+        ""
+    } else if root.is_empty() {
+        dir.clone()
+    } else {
+        dir[root.len() + 1..].clone()
+    }
+    (l.members.any { glob => walk.glob_at_bytes_with(glob, under, walk.GlobOptions.default()) }) && !l.excludes(dir)
+}
+
+/// Whether a member written without a pattern has no manifest among those of `read`.
+pub fn CargoListed.misses(l: CargoListed, read: std.BTreeSet<str>) -> bool {
+    l.named.any { named => match named {
+        .Some(dir) => !read.contains(dir) && !l.excludes(dir)
+        .None => true
+    } }
+}
+
+// Pairing.
+
+/// The places of a lock file's entries of each name: the direct ones, and the transitive ones.
+struct CargoPlaces {
+    direct: Vec<u64> = []
+    transitive: Vec<u64> = []
+}
+
+/// A lock file that was read.
+struct CargoPaired {
+    index: u64
+    dir: str
+    /// The packages it has no source for: its workspace.
+    members: Vec<str>
+    unused: bool
+    member_names: std.BTreeSet<str> = std.BTreeSet.new()
+    /// Those it locks from a path that was not scanned.
+    away: std.BTreeSet<str> = std.BTreeSet.new()
+    places: std.BTreeMap<str, CargoPlaces> = std.BTreeMap.new()
+    /// The version of each entry.
+    versions: Vec<Option<semver.Version>> = []
+    /// The packages whose manifest's declarations are bound to it.
+    bound: std.BTreeSet<str> = std.BTreeSet.new()
+    /// The names of those of these declarations that no entry answers.
+    unbound: std.BTreeSet<str> = std.BTreeSet.new()
+}
+
+/// A name's declarations of one kind, foreign or not: those are another entry's.
+@derive(Eq, Ord)
+struct CargoAsked {
+    lock: u64
+    name: str
+    foreign: bool
+}
+
+/// The entries of `lock` that the declaration `dep` of one of its members names: the direct ones, else
+/// what is locked for another package and fits.
+priv fn cargo_locked_as(dep: Dependency, locked: [Dependency], lock: CargoPaired) -> Vec<u64> {
+    let .Some(places) = lock.places.get_cloned(crate_key(dep.name)) else { return [] }
+    let wanted: Option<semver.VersionReq> = try semver.VersionReq.parse(dep.raw)
+    let found = places.direct.clone()
+    if found.is_empty() { found = [i for i in places.transitive if cargo_fits(lock.versions[i], wanted)] }
+    let foreign = dep.foreign.is_some()
+    // A registry declaration that was patched is locked from elsewhere. The reverse would hide a
+    // foreign declaration behind a crate of the same name.
+    if foreign || (found.any { i => locked[i].foreign.is_some() == foreign }) {
+        found = [i for i in found if locked[i].foreign.is_some() == foreign]
+    }
+    [i for i in found if cargo_fits(lock.versions[i], wanted)]
+}
+
+/// A requirement that does not parse admits all.
+priv fn cargo_fits(version: Option<semver.Version>, wanted: Option<semver.VersionReq>) -> bool {
+    let .Some(req) = wanted else { return true }
+    if version is .Some(v) { req.matches(v) } else { false }
+}
+
+priv fn cargo_declare(
+    mut asked: std.BTreeMap<CargoAsked, Result<Vec<Declared>, str>>, key: CargoAsked, path: str, requirement: str,
+) {
+    let all: Result<Vec<Declared>, str> = asked.get_cloned(key) ?? Result<Vec<Declared>, str>.Ok([])
+    let next: Result<Vec<Declared>, str> = match all {
+        .Err(why) => .Err(why.clone())
+        .Ok(found) => if requirement.len() > 256 {
+            .Err("a requirement is longer than 256 bytes")
+        } else if found.len() < CARGO_MANY {
+            let more = found.clone()
+            more.push(Declared { path: path.clone(), requirement: requirement.clone() })
+            .Ok(more)
+        } else {
+            .Err("too many declarations")
+        }
+    }
+    asked.insert(key.clone(), next.clone())
+}
+
+/// What the file at `path` declares, whatever the files beside it say.
+pub fn crates_alone(path: str, text: str) -> Vec<Dependency> fails { Refused } {
+    if is_cargo_config(path) {
+        let _ = toml_value(text)?
+        return []
+    }
+    if file_name(path) != "Cargo.lock" { return cargo_declared_crates(path, toml_doc(text)?)? }
+    let lock = cargo_lock(text)?
+    if cargo_dangling(lock.packages) is .Some(named) { fail Refused { why: "`$named` names no package, or more than one" } }
+    cargo_locked_crates(path, lock, std.BTreeSet.new())
+}
+
+/// What one file holds, once read.
+struct CargoFile {
+    path: str
+    /// Empty when it could not be read or parsed.
+    doc: Option<toml.Value> = .None
+    lock: Option<CargoLock> = .None
+    failed: Option<str> = .None
+}
+
+/// What the manifests, lock files and configurations of a repository declare, in the order of their
+/// paths. The lock file of a manifest's own directory, else of its workspace above that lists it, gives
+/// its direct dependencies their manifest line; the declarations it covers are then left out. Under a
+/// replaced crates.io, what no lock file covers is foreign, as it is under a manifest that cannot be
+/// read: it may be the workspace's and patch it. So is a patched declaration, under the directory of the
+/// patch.
+pub fn crates_in(files: [RepoFile]) -> Found {
+    let read: Vec<CargoFile> = []
+    let found: Vec<Vec<Dependency>> = []
+    let elsewhere: std.BTreeSet<str> = std.BTreeSet.new()
+    for file in files {
+        let one = CargoFile { path: file.path.clone() }
+        let deps: Vec<Dependency> = []
+        let outcome: Result<(), Refused> = try {
+            let text = match file.text {
+                .Ok(text) => text.clone()
+                .Err(why) => fail Refused { why: why.clone() }
+            }
+            if is_cargo_config(file.path) {
+                // Only read to know where crates come from.
+                one.doc = .Some(toml_value(text)?)
+            } else if file_name(file.path) == "Cargo.lock" {
+                let lock = cargo_lock(text)?
+                if cargo_dangling(lock.packages) is .Some(named) {
+                    fail Refused { why: "`$named` names no package, or more than one" }
+                }
+                deps = cargo_locked_crates(file.path, lock, std.BTreeSet.new())
+                one.lock = .Some(lock)
+            } else {
+                // A manifest of a wrong shape still says what it patches.
+                one.doc = .Some(toml_value(text)?)
+                deps = cargo_declared_crates(file.path, toml_doc(text)?)?
+            }
+        }
+        if outcome is .Err(refused) { one.failed = .Some(refused.why.clone()) }
+        let manifest = one.lock.is_none()
+        read.push(one)
+        // Before the files speak for each other: a setting for a whole directory says nothing of a name.
+        for d in deps {
+            if d.foreign.is_some() && manifest { let _ = elsewhere.insert(d.name.clone()) }
+        }
+        found.push(deps)
+    }
+    let result = Found {}
+    cargo_pair(files, read, mut found, mut result.manifests)
+    for i in 0..read.len() {
+        match read[i].failed {
+            .Some(why) => result.errors.push(ReportError { scope: read[i].path.clone(), message: why.clone() })
+            .None => for dep in found[i] {
+                if read[i].lock.is_some() { result.dependencies.push(dep.clone()) } else { result.declared(dep.clone(), elsewhere) }
+            }
+        }
+    }
+    result
+}
+
+priv fn cargo_pair(
+    texts: [RepoFile], files: [CargoFile], mut found: Vec<Vec<Dependency>>, mut manifests: std.BTreeMap<str, Vec<str>>,
+) {
+    let locks: Vec<CargoPaired> = []
+    // The directories of the lock files that could not be read.
+    let refused: Vec<str> = []
+    let replaced: Vec<str> = []
+    let overridden: Vec<str> = []
+    let elsewhere = CargoElsewhere {}
+    // The directories of the manifests that start a workspace, with what each lists.
+    let roots: std.BTreeMap<str, CargoListed> = std.BTreeMap.new()
+    let packages: std.BTreeSet<str> = std.BTreeSet.new()
+    // The directories of all manifests.
+    let manifest_dirs: std.BTreeSet<str> = std.BTreeSet.new()
+    // The directories of the manifests that could not be read.
+    let unread: Vec<str> = []
+    // Those of `elsewhere.outside` a configuration says: Cargo also reads it from above.
+    let configured: Vec<(str, str)> = []
+    for i in 0..files.len() {
+        let dir = cargo_dir(files[i].path)
+        let name = file_name(files[i].path)
+        if name == "Cargo.lock" {
+            match files[i].lock {
+                .Some(lock) => {
+                    let members: Vec<str> = [p.name.clone() for p in lock.packages if p.source.is_none()]
+                    members.sort()
+                    members.dedup()
+                    let member_names: std.BTreeSet<str> = std.BTreeSet.new()
+                    for m in members { let _ = member_names.insert(m.clone()) }
+                    locks.push(CargoPaired { index: i, dir, members, member_names, unused: lock.unused })
+                }
+                .None => refused.push(dir)
+            }
+        } else if name == "Cargo.toml" {
+            let _ = manifest_dirs.insert(dir.clone())
+            if files[i].doc is .Some(doc) {
+                elsewhere.read(dir, doc, false)
+                if doc.get("package") is .Some(package) && package.get_str("name") is .Some(name) {
+                    let _ = packages.insert(name)
+                }
+                if doc.get("workspace") is .Some(workspace) { roots.insert(dir.clone(), cargo_listed(dir, workspace)) }
+            }
+            if files[i].failed.is_some() {
+                unread.push(dir.clone())
+                replaced.push(dir)
+            }
+        } else if is_cargo_config(files[i].path) {
+            // Its paths start beside `.cargo`.
+            let above = cargo_dir(dir)
+            let failed = files[i].failed.is_some()
+            if files[i].doc is .Some(doc) {
+                let before = elsewhere.outside.len()
+                elsewhere.read(above, doc, true)
+                for n in before..elsewhere.outside.len() { configured.push(elsewhere.outside[n].clone()) }
+            }
+            // One that cannot be read may replace it, and override, too.
+            let replaces = if files[i].doc is .Some(doc) { cargo_replaces_crates_io(doc) } else { false }
+            let overrides = if files[i].doc is .Some(doc) { cargo_may_override(doc) } else { false }
+            if failed || replaces { replaced.push(above.clone()) }
+            if failed || overrides { overridden.push(above) }
+        }
+    }
+    // The first of `a/b` and `a-b`, as the paths are sorted.
+    locks.sort_by { a, b => by_path(a.dir, b.dir) }
+    for lock in mut locks {
+        let outside: std.BTreeSet<str> = std.BTreeSet.new()
+        for (dir, name) in elsewhere.outside {
+            if cargo_under(dir, lock.dir) { let _ = outside.insert(name.clone()) }
+        }
+        for (dir, name) in configured {
+            if cargo_under(lock.dir, dir) { let _ = outside.insert(name.clone()) }
+        }
+        // No manifest here names it: it is not the project's code.
+        for member in lock.members.clone() {
+            if !packages.contains(member) { let _ = outside.insert(member.clone()) }
+        }
+        let index = lock.index
+        if !outside.is_empty() && files[index].lock is .Some(read) {
+            found[index] = cargo_locked_crates(files[index].path, read, outside)
+        }
+        lock.away = outside
+        // The lock file keeps the registry's source for what a configuration overrides.
+        if (overridden.any { o => cargo_under(lock.dir, o) }) {
+            for n in 0..found[index].len() { found[index][n].foreign = .Some(NOT_CRATES_IO.clone()) }
+        }
+        // Before any entry moves: which are direct is what the lock file says.
+        for n in 0..found[index].len() {
+            let key = crate_key(found[index][n].name)
+            let places = lock.places.get_cloned(key) ?? CargoPlaces {}
+            if found[index][n].transitive {
+                if places.transitive.len() < CARGO_MANY { places.transitive.push(n) }
+            } else if places.direct.len() < CARGO_MANY {
+                places.direct.push(n)
+            }
+            lock.places.insert(key, places)
+            let version: Option<semver.Version> = match found[index][n].version {
+                .Some(text) => try semver.Version.parse(text)
+                .None => .None
+            }
+            lock.versions.push(version)
+        }
+    }
+    let lock_at: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    for n in 0..locks.len() { lock_at.insert(locks[n].dir.clone(), n) }
+    let asked: std.BTreeMap<CargoAsked, Result<Vec<Declared>, str>> = std.BTreeMap.new()
+    for i in 0..files.len() {
+        if file_name(files[i].path) != "Cargo.toml" || files[i].failed.is_some() { continue }
+        let .Some(doc) = files[i].doc else { continue }
+        let dir = cargo_dir(files[i].path)
+        let package = doc.get("package")
+        let name: Option<str> = if package is .Some(p) { p.get_str("name") } else { .None }
+        // Nothing above the nearest workspace speaks for this manifest.
+        let lock: Option<u64> = .None
+        for above in cargo_ancestors(dir) {
+            if lock_at.get_cloned(above) is .Some(at) {
+                // One the lock file does not have yet counts: cargo would add it.
+                let listed = if roots.get_cloned(above) is .Some(l) { l.has(above, dir) } else { false }
+                let member = if name is .Some(n) { locks[at].member_names.contains(n) } else { false }
+                if above == dir || listed || member {
+                    lock = .Some(at)
+                    break
+                }
+            }
+            if roots.contains(above) { break }
+        }
+        if lock is .Some(at) {
+            push_under(mut manifests, files[locks[at].index].path.clone(), files[i].path.clone())
+            if name is .Some(n) { let _ = locks[at].bound.insert(n.clone()) }
+        }
+        let under_replaced = replaced.any { r => cargo_under(dir, r) }
+        // A member may be outside the directory of its workspace, whose patches count for it too. One
+        // that names a manifest taka did not read may patch any name.
+        let unknown = false
+        let workspace: Option<str> = .None
+        if package is .Some(p) && p.get_str("workspace") is .Some(pointer) {
+            match cargo_inside(dir, pointer) {
+                .Some(at) => if manifest_dirs.contains(at) {
+                    unknown = unread.contains(at)
+                    workspace = .Some(at)
+                } else {
+                    unknown = true
+                }
+                .None => unknown = true
+            }
+        }
+        let patched: std.BTreeSet<str> = std.BTreeSet.new()
+        for (from, crate_name) in elsewhere.patched {
+            let counts = cargo_under(dir, from) || if workspace is .Some(at) { cargo_under(at, from) } else { false }
+            if counts { let _ = patched.insert(crate_key(crate_name)) }
+        }
+        let left: Vec<Dependency> = []
+        for declared in found[i].clone() {
+            let dep = declared.clone()
+            if unknown || patched.contains(crate_key(dep.name)) { dep.foreign = .Some(NOT_CRATES_IO.clone()) }
+            if lock is .Some(n) {
+                if dep.location is .Some(at) {
+                    let key = CargoAsked { lock: n, name: crate_key(dep.name), foreign: dep.foreign.is_some() }
+                    cargo_declare(mut asked, key, at.path, dep.raw)
+                }
+                let index = locks[n].index
+                let matched = cargo_locked_as(dep, found[index], locks[n])
+                for m in matched {
+                    found[index][m].transitive = false
+                    // The first manifest to declare a dependency gives its place.
+                    if found[index][m].location is .Some(at) && at.path == files[index].path {
+                        found[index][m].locked = .Some(LockEntry { at: at.clone(), declared: .Ok([]) })
+                        found[index][m].location = dep.location.clone()
+                        found[index][m].raw = dep.raw.clone()
+                    }
+                }
+                if !matched.is_empty() { continue }
+            }
+            if under_replaced {
+                dep.foreign = .Some(NOT_CRATES_IO.clone())
+            } else if lock.is_some() && dep.unresolved {
+                dep.unresolved_reason = .Some(NOT_IN_CARGO_LOCK.clone())
+            }
+            if lock is .Some(n) { let _ = locks[n].unbound.insert(crate_key(dep.name)) }
+            left.push(dep)
+        }
+        // What a lock file that was not read covers is not read as lockless.
+        if lock.is_none() && (refused.any { r => cargo_under(dir, r) }) {
+            for n in 0..left.len() {
+                left[n].version = .None
+                left[n].unresolved = true
+                left[n].unresolved_reason = .Some("lockfile not read")
+            }
+        }
+        found[i] = left
+    }
+    for n in 0..locks.len() {
+        let own: std.BTreeSet<str> = std.BTreeSet.new()
+        for path in manifests.get_cloned(files[locks[n].index].path) ?? [] { let _ = own.insert(path.clone()) }
+        let read: Vec<(str, str)> = []
+        for file in texts {
+            if file.text is .Ok(text) && own.contains(file.path) { read.push((file.path.clone(), text.clone())) }
+        }
+        let rust: Option<str> = .None
+        let members: Option<CargoMembers> = try cargo_members(locks[n].dir, read)
+        if members is .Some(all) && all.rust is .Some(least) { rust = .Some(least.to_str()) }
+        cargo_declarations(locks[n], n, asked, roots, manifest_dirs, unread, replaced, rust, elsewhere, mut found)
+    }
+}
+
+/// One above or under: it may be the workspace's and patch it.
+priv fn cargo_near(a: str, b: str) -> bool { cargo_under(a, b) || cargo_under(b, a) }
+
+/// Gives the entries of `lock` their declarations. They are all known only when every manifest of the
+/// lock file's packages was read and bound to it, and nothing overrides them.
+priv fn cargo_declarations(
+    lock: CargoPaired, n: u64, asked: std.BTreeMap<CargoAsked, Result<Vec<Declared>, str>>, roots: std.BTreeMap<str, CargoListed>,
+    manifest_dirs: std.BTreeSet<str>, unread: [str], replaced: [str], rust: Option<str>, elsewhere: CargoElsewhere,
+    mut found: Vec<Vec<Dependency>>,
+) {
+    let dir = lock.dir.clone()
+    // A scanned manifest of the same name as an outside package is not its manifest.
+    let missing: Option<str> = .None
+    for member in lock.members {
+        if lock.away.contains(member) || !lock.bound.contains(member) {
+            missing = .Some(member.clone())
+            break
+        }
+    }
+    let added: Vec<str> = [name.clone() for name in lock.bound.to_vec_cloned() if !lock.member_names.contains(name)]
+    // A member that was skipped, as by `ignore.paths`, is not read either.
+    let skipped = if roots.get_cloned(dir) is .Some(l) { l.misses(manifest_dirs) } else { false }
+    let incomplete: Option<str> = if (unread.any { d => cargo_near(d, dir) }) {
+        .Some("a manifest could not be read")
+    } else if !manifest_dirs.contains(dir) {
+        // That of a workspace without a package: no name in the lock file tells of it.
+        let manifest = if dir.is_empty() { "Cargo.toml" } else { "$dir/Cargo.toml" }
+        .Some("$manifest was not read")
+    } else if missing is .Some(member) {
+        .Some("the manifest of `$member` was not read for this lock file")
+    } else if skipped {
+        .Some("a manifest could not be read")
+    } else if !added.is_empty() {
+        .Some("`${added[0]}` is not in the lock file")
+    } else if lock.unused {
+        .Some("the lock file has an unused patch")
+    } else if (replaced.any { r => cargo_under(dir, r) }) {
+        // The lock keeps the source crates.io, but cargo reads the packages elsewhere.
+        .Some("a configuration may replace crates.io")
+    } else if (elsewhere.overrides.any { d => cargo_near(d, dir) })
+        || (elsewhere.patches.any { d => d != dir && cargo_near(d, dir) }) {
+        .Some("a package is patched or replaced")
+    } else {
+        .None
+    }
+    let index = lock.index
+    for m in 0..found[index].len() {
+        let dep = found[index][m].clone()
+        // A crate no manifest declares still has an entry an update can be written to.
+        if dep.transitive && dep.foreign.is_none() && dep.location is .Some(at) {
+            dep.locked = .Some(LockEntry { at: at.clone(), declared: .Ok([]) })
+        }
+        let .Some(entry) = dep.locked else { continue }
+        let key = crate_key(dep.name)
+        let declared: Result<Vec<Declared>, str> = if incomplete is .Some(why) {
+            .Err(why.clone())
+        } else if lock.unbound.contains(key) {
+            .Err("a declaration of `${dep.name}` is bound to no entry")
+        } else if dep.transitive {
+            // What is asked of its name is asked of other entries.
+            .Ok([])
+        } else {
+            let asked_as = CargoAsked { lock: n, name: key, foreign: dep.foreign.is_some() }
+            asked.get_cloned(asked_as) ?? Result<Vec<Declared>, str>.Ok([])
+        }
+        found[index][m].locked = .Some(LockEntry { at: entry.at.clone(), declared, rust: rust.clone() })
+    }
+}

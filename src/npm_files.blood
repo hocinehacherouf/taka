@@ -1,0 +1,572 @@
+/// What the files of npm and pnpm declare. A lock file and settings speak for the manifests beside them;
+/// the lock files themselves are read in `npm_locks.blood`.
+namespace taka
+
+const JS_MANIFEST: str = "package.json"
+const JS_NPMRC: str = ".npmrc"
+const JS_PNPM_LOCK: str = "pnpm-lock.yaml"
+const JS_WORKSPACE: str = "pnpm-workspace.yaml"
+
+priv fn js_is_lock(name: str) -> bool {
+    name == "package-lock.json" || name == "npm-shrinkwrap.json" || name == JS_PNPM_LOCK
+}
+
+pub fn is_npm_file(path: str) -> bool {
+    let name = file_name(path)
+    (name == JS_MANIFEST || name == JS_NPMRC || name == JS_WORKSPACE || js_is_lock(name))
+        && !(path.split("/").contains("node_modules"))
+}
+
+pub fn npm_file_bytes(path: str) -> u64 {
+    if js_is_lock(file_name(path)) { MAX_LOCKFILE_BYTES } else { MAX_BYTES }
+}
+
+/// Without the last part: `""` at the root.
+priv fn js_dir(path: str) -> str {
+    let name = file_name(path)
+    if name.len() == path.len() { "" } else { path[..path.len() - name.len() - 1].clone() }
+}
+
+priv fn js_join(dir: str, relative: str) -> str {
+    if dir.is_empty() || relative.starts_with("/") {
+        relative.clone()
+    } else if relative.is_empty() {
+        dir.clone()
+    } else {
+        "$dir/$relative"
+    }
+}
+
+/// `relative` from the directory `base` of the scanned root, when that stays under the root. `~` is a home
+/// directory for npm.
+priv fn js_inside(base: str, relative: str) -> Option<str> {
+    let joined = js_join(base, relative)
+    if joined.starts_with("/") { return .None }
+    let at: Vec<str> = []
+    for part in joined.split("/") {
+        if part.is_empty() || part == "." { continue }
+        if part == "~" { return .None }
+        if part == ".." {
+            if at.is_empty() { return .None }
+            at.truncate(at.len() - 1)
+        } else {
+            at.push(part.clone())
+        }
+    }
+    .Some(std.text.join(at, "/"))
+}
+
+/// What follows the first `n` bytes, which are an ASCII prefix.
+priv fn js_tail(text: str, n: u64) -> str { text[n..].clone() }
+
+/// Whether the file at `path` is under the directory `dir`.
+priv fn js_under(path: str, dir: str) -> bool {
+    dir.is_empty() || path.starts_with("$dir/")
+}
+
+/// A dependency whose version, when there is one, is exact.
+priv fn js_dependency(name: str, version: Option<str>, pin: Option<str>, path: str, line: u64, raw: str) -> Dependency {
+    Dependency {
+        ecosystem: .Npm, name: name.clone(), version: version.clone(), pin: pin.clone(),
+        pin_source: if pin.is_some() { .Some(.Lockfile) } else { .None },
+        raw: raw.clone(), foreign: .None, location: .Some(Location { path: path.clone(), line }),
+    }
+}
+
+/// Counts lines up to offsets that only grow.
+@derive(Copy)
+struct JsLines {
+    at: u64 = 0
+    line: u64 = 1
+}
+
+priv fn js_line_at(mut l: JsLines, text: str, offset: u64) -> u64 {
+    while l.at < offset {
+        if text.byte(l.at) == '\n' { l.line += 1 }
+        l.at += 1
+    }
+    l.line
+}
+
+/// Where the next key of the object `p` is in starts: only blanks and a comma come before its quote.
+priv fn js_key_start(text: str, p: std.json.Pull) -> u64 {
+    let at = p.offset()
+    while at < text.len() && text.byte(at) != '"' && text.byte(at) != '}' { at += 1 }
+    at
+}
+
+/// The wording of a parser is its own: only the line is said.
+priv fn js_bad(text: str, at: u64) -> Refused {
+    let lines = JsLines {}
+    let line = js_line_at(mut lines, text, std.num.min(at, text.len()))
+    Refused { why: "cannot be read at line $line" }
+}
+
+/// The next key of an object, decoded. One that is not UTF-8 cannot be: the text is.
+priv fn js_next_key(mut p: std.json.Pull, mut scratch: std.bytes.Bytes) -> Option<str> fails { std.json.Bad } {
+    let .Some(key) = p.next_field_key_bytes(mut scratch)? else { return .None }
+    .Some(std.text.from_utf8_slice(key) ?? "")
+}
+
+// `package.json`.
+
+/// One line of a manifest's dependencies.
+struct JsDeclared {
+    /// The one it is installed under: an alias names another package.
+    name: str
+    dependency: Dependency
+    /// Whether a lock file speaks for it.
+    accounted: bool = false
+}
+
+/// The specification and line of each dependency of one section. As in the Rust version, a name given
+/// twice keeps its first line and its last specification.
+priv fn js_section(text: str, mut p: std.json.Pull, mut lines: JsLines, mut specs: std.BTreeMap<str, (str, u64)>)
+    fails { Refused, std.json.Bad }
+{
+    p.enter_object()?
+    loop {
+        let start = js_key_start(text, p)
+        let .Some(raw) = p.next_field_key()? else { break }
+        // The Rust version borrows the names, which an escape does not allow.
+        if (raw.any { b => b == '\\' }) { fail js_bad(text, start) }
+        let name = std.text.from_utf8_slice(raw) catch { std.Malformed { .. } => fail js_bad(text, start) }
+        let line = js_line_at(mut lines, text, start)
+        let spec = p.read_str()?
+        let first = match specs.get_cloned(name) {
+            .Some(one) => one.1
+            .None => line
+        }
+        specs.insert(name, (spec, first))
+    }
+}
+
+/// The name, specification and line of each dependency. `peerDependencies` are asked of the host, not
+/// installed.
+priv fn js_specs(content: str) -> Vec<(str, str, u64)> fails { Refused } {
+    // npm accepts a byte order mark.
+    let text = without_bom(content)
+    let sections: [str; 3] = ["dependencies", "devDependencies", "optionalDependencies"]
+    let found: Vec<std.BTreeMap<str, (str, u64)>> = [std.BTreeMap.new(), std.BTreeMap.new(), std.BTreeMap.new()]
+    let seen: Vec<bool> = [false, false, false]
+    let p = std.json.Pull.new(text)
+    let lines = JsLines {}
+    let scratch = std.bytes.Bytes.new()
+    try {
+        p.enter_object()?
+        while js_next_key(mut p, mut scratch)? is .Some(key) {
+            let which: u64 = 3
+            for i in 0..3u64 {
+                if key == sections[i] { which = i }
+            }
+            if which == 3 {
+                p.skip_value()?
+                continue
+            }
+            if seen[which] { fail js_bad(text, p.offset()) }
+            seen[which] = true
+            js_section(text, mut p, mut lines, mut found[which])?
+        }
+    } catch {
+        std.json.Bad { at, .. } => fail js_bad(text, at)
+        Refused { why } => fail Refused { why }
+    }
+    if !p.at_end() { fail js_bad(text, p.offset()) }
+    let all: Vec<(str, str, u64)> = []
+    for section in found {
+        section.for_each { name, one => all.push((name.clone(), one.0.clone(), one.1)) }
+    }
+    all
+}
+
+/// An alias names another package: `npm:name@spec`.
+priv fn js_alias(alias: str) -> (str, str) {
+    // The first `@` of a scoped name is its own.
+    if !alias.is_empty() && alias.byte(0) < 0x80 {
+        if (try alias.find_from("@", 1)).ok() is .Some(at) { return (alias[..at].clone(), alias[at + 1..].clone()) }
+    }
+    (alias.clone(), "")
+}
+
+/// `.None` for the project's own code.
+priv fn js_judge(path: str, key: str, written: str, line: u64) -> Option<Dependency> {
+    let name = key.clone()
+    let spec = trim_spaces(written)
+    if spec.starts_with("npm:") {
+        let (target, wanted) = js_alias(js_tail(spec, 4))
+        name = target.clone()
+        spec = wanted.clone()
+    }
+    if spec.starts_with("workspace:") { return .None }
+    let local: Option<str> = if spec.starts_with("file:") || spec.starts_with("link:") {
+        .Some(spec[5..].clone())
+    } else if spec.starts_with("portal:") {
+        .Some(spec[7..].clone())
+    } else if spec.starts_with(".") || spec.starts_with("/") || spec.starts_with("~/") {
+        .Some(spec.clone())
+    } else {
+        .None
+    }
+    if local is .Some(one) && js_inside(js_dir(path), one).is_some() { return .None }
+    // npm takes `foo-1.0.0.tgz` for a file: listed, and its name not sent.
+    let archive = !spec.contains(":") && !spec.contains("/") && is_archive(spec)
+    let exact = local.is_none() && Ecosystem.Npm.reads(spec)
+    // Git, a URL, a `user/repository` shorthand or another protocol.
+    let elsewhere = local.is_some() || archive
+        || (!exact && !spec.starts_with("catalog:") && (spec.contains(":") || spec.contains("/")))
+    // A URL can hold a password: it is not copied into the report.
+    let raw: str = if elsewhere { name.clone() } else { "$name@$spec" }
+    let version: Option<str> = if exact { .Some(spec.clone()) } else { .None }
+    let dep = js_dependency(name, version, .None, path, line, raw)
+    if elsewhere {
+        dep.foreign = .Some(NOT_NPM.clone())
+    } else if !exact {
+        dep.unresolved = true
+        dep.unresolved_reason = .Some(NO_LOCKFILE.clone())
+    }
+    .Some(dep)
+}
+
+/// What the manifest installs, but the project's own code.
+priv fn js_manifest(path: str, content: str) -> Vec<JsDeclared> fails { Refused } {
+    let declared: Vec<JsDeclared> = []
+    for one in js_specs(content)? {
+        if js_judge(path, one.0, one.1, one.2) is .Some(dependency) {
+            declared.push(JsDeclared { name: one.0.clone(), dependency })
+        }
+    }
+    declared
+}
+
+// `.npmrc` and `pnpm-workspace.yaml`, read as `check` reads them.
+
+/// What one settings file says. One that is not there says nothing.
+struct JsSettings {
+    npmrc: std.BTreeMap<str, bool> = std.BTreeMap.new()
+    /// The `scope` setting of an `.npmrc`.
+    project: str = ""
+    workspace: std.BTreeMap<str, bool> = std.BTreeMap.new()
+    /// The names a catalog takes from elsewhere.
+    catalog: std.BTreeMap<str, bool> = std.BTreeMap.new()
+    unread: bool = false
+}
+
+priv fn js_settings(name: str, text: str) -> JsSettings fails { Refused } {
+    let s = JsSettings {}
+    if name == JS_NPMRC {
+        s.project = read_npmrc(text, mut s.npmrc)
+    } else {
+        let catalog: Vec<(str, str)> = []
+        read_workspace(text, mut s.workspace, mut catalog)?
+        // Only its key and the target of an alias can be routed by an entry.
+        for one in catalog {
+            let (target, _) = js_alias(if one.1.starts_with("npm:") { js_tail(one.1, 4) } else { "" })
+            for name in [one.0.clone(), target.clone()] {
+                if spec_routes(one.0, one.1, name) { s.catalog.insert(name.clone(), true) }
+            }
+        }
+    }
+    s
+}
+
+/// The settings that hold in `dir`, as places in `settings`: from `dir` up to the root, the nearest first.
+priv fn js_above(places: std.BTreeMap<str, u64>, dir: str) -> Vec<u64> {
+    let found: Vec<u64> = []
+    let at: str = dir.clone()
+    loop {
+        for name in [JS_NPMRC, JS_WORKSPACE] {
+            if places.get_cloned(js_join(at, name)) is .Some(i) { found.push(i) }
+        }
+        if at.is_empty() { break }
+        at = js_dir(at)
+    }
+    found
+}
+
+/// Marks what comes from another registry, for a dependency whose file does not say where it comes from.
+priv fn js_route(mut dep: Dependency, settings: [JsSettings], above: [u64]) {
+    let scope = if dep.name.contains("/") { dep.name.split("/")[0].clone() } else { "" }
+    let unread = false
+    let own: Option<bool> = .None
+    let default: Option<bool> = .None
+    let project = ""
+    // Every registry a workspace file names counts: one that is not the public one stays.
+    let scoped = true
+    let fallback = true
+    let scoped_named = false
+    for i in above {
+        if settings[i].unread { unread = true }
+        if project.is_empty() { project = settings[i].project.clone() }
+        if own.is_none() && !scope.is_empty() { own = settings[i].npmrc.get_cloned(scope) }
+        if default.is_none() { default = settings[i].npmrc.get_cloned("") }
+        if settings[i].workspace.get_cloned(scope) is .Some(public) {
+            scoped_named = true
+            if !public { scoped = false }
+        }
+        if settings[i].workspace.get_cloned("") is .Some(public) && !public { fallback = false }
+    }
+    // npm gives a name without a registry of its own that of the `scope` setting, pnpm the default one.
+    let shared = default ?? true
+    if !project.is_empty() {
+        for i in above {
+            if settings[i].npmrc.get_cloned(project) is .Some(public) {
+                if !public { shared = false }
+                break
+            }
+        }
+    }
+    let workspace = if scoped_named { scoped } else { fallback }
+    // An unread file may name a private registry for any name: none is sent.
+    if unread || !(own ?? shared) || !workspace { dep.foreign = .Some(NOT_NPM.clone()) }
+}
+
+/// Whether a catalog of the workspace takes what `catalog:` stands for from elsewhere.
+priv fn js_route_catalog(mut dep: Dependency, settings: [JsSettings], above: [u64]) {
+    if !dep.unresolved || !dep.raw.starts_with("${dep.name}@catalog:") { return }
+    for i in above {
+        if settings[i].catalog.contains(dep.name) { dep.foreign = .Some(NOT_NPM.clone()) }
+    }
+}
+
+// Pairing.
+
+/// The range of an unresolved declaration, when `semver` reads it as npm does.
+priv fn js_range(dep: Dependency) -> Option<semver.VersionReq> {
+    let prefix = "${dep.name}@"
+    if !dep.raw.starts_with(prefix) { return .None }
+    let spec = trim_spaces(dep.raw[prefix.len()..])
+    // To npm `1.2` is `1.2.x`, to `semver` it is `^1.2`.
+    let partial = spec.split(".").len() == 2 && made_of(spec.replace(".", "0"), "") && js_digits(spec)
+    try semver.VersionReq.parse(if partial { "~$spec" } else { spec.clone() })
+}
+
+priv fn js_digits(spec: str) -> bool {
+    for i in 0..spec.len() {
+        if !std.text.is_ascii_digit(spec.byte(i)) && spec.byte(i) != '.' { return false }
+    }
+    true
+}
+
+/// For a manifest: its lock file, and what it declares, less what a lock file accounts for.
+struct JsCovered {
+    by: str
+    declared: Vec<JsDeclared>
+}
+
+/// Gives the direct dependencies of one lock file their line in a manifest, and notes in `covered` what
+/// it speaks for in each manifest. Returns what the lock file holds.
+priv fn js_pair(
+    path: str, mut lock: JsLock, manifests: std.BTreeMap<u64, Vec<JsDeclared>>, places: std.BTreeMap<str, u64>,
+    settings: [JsSettings], mut covered: std.BTreeMap<u64, JsCovered>,
+) -> Vec<Dependency> {
+    let dir = js_dir(path)
+    let above = js_above(places, dir)
+    for at in lock.unsaid { js_route(mut lock.dependencies[at], settings, above) }
+    for pair in lock.bundled {
+        if lock.dependencies[pair.1].foreign is .Some(why) {
+            let why = why.clone()
+            lock.dependencies[pair.0].foreign = .Some(why)
+        }
+    }
+    // One directory can be written in many ways: each manifest is handled once.
+    let direct: std.BTreeMap<u64, std.BTreeMap<str, Option<u64>>> = std.BTreeMap.new()
+    for importer in lock.importers {
+        let .Some(inner) = js_inside(dir, importer.0) else { continue }
+        let .Some(at_file) = places.get_cloned(js_join(inner, JS_MANIFEST)) else { continue }
+        let names: std.BTreeMap<str, Option<u64>> = direct.remove(at_file) ?? std.BTreeMap.new()
+        for one in importer.1 { names.insert(one.0.clone(), one.1) }
+        direct.insert(at_file, move names)
+    }
+    // shortcut: only the first 100 transitive entries of a name are matched with a declaration, so that a
+    // crafted file cannot have each declaration read them all. Raise it if a real project locks more.
+    let locked: std.BTreeMap<str, Vec<u64>> = std.BTreeMap.new()
+    for i in 0..lock.dependencies.len() {
+        if !lock.dependencies[i].transitive { continue }
+        let of_name: Vec<u64> = locked.remove(lock.dependencies[i].name) ?? []
+        if of_name.len() < 100 { of_name.push(i) }
+        locked.insert(lock.dependencies[i].name.clone(), move of_name)
+    }
+    let moved: Vec<bool> = [false for _ in lock.dependencies]
+    for at_file in direct.keys_cloned() {
+        let names: std.BTreeMap<str, Option<u64>> = direct.remove(at_file) ?? std.BTreeMap.new()
+        // What could not be read stays an error.
+        let .Some(read) = manifests.get_view(at_file) else { continue }
+        let one: JsCovered = match covered.remove(at_file) {
+            .Some(c) => move c
+            .None => JsCovered { by: "", declared: read.to_owned() }
+        }
+        one.by = path.clone()
+        for d in 0..one.declared.len() {
+            let dependency = one.declared[d].dependency.clone()
+            let found: Vec<u64> = []
+            match names.get_cloned(one.declared[d].name) {
+                // The project's own code.
+                .Some(.None) => {
+                    if dependency.foreign.is_none() { one.declared[d].accounted = true }
+                    continue
+                }
+                .Some(.Some(at)) => found.push(at)
+                // Locked for another package only.
+                .None => {
+                    let range: Option<semver.VersionReq> = if dependency.unresolved { js_range(dependency) } else { .None }
+                    let candidates: Vec<u64> = locked.get_cloned(dependency.name) ?? []
+                    for at in candidates {
+                        let version = lock.dependencies[at].version.clone()
+                        let fits = if dependency.unresolved && range.is_none() {
+                            // A range that cannot be evaluated takes nothing.
+                            false
+                        } else if range is .Some(wanted) {
+                            let parsed: Option<semver.Version> = if version is .Some(v) {
+                                try semver.Version.parse(v)
+                            } else {
+                                .None
+                            }
+                            if parsed is .Some(v) { wanted.matches(v) } else { false }
+                        } else {
+                            dependency.version.is_none() || version == dependency.version
+                        }
+                        if fits { found.push(at) }
+                    }
+                }
+            }
+            // A public package of the same name does not speak for a foreign declaration.
+            if found.is_empty()
+                || (dependency.foreign.is_some() && !(found.any { at => lock.dependencies[at].foreign.is_some() })) {
+                continue
+            }
+            one.declared[d].accounted = true
+            for at in found {
+                if moved[at] { continue }
+                moved[at] = true
+                lock.dependencies[at].transitive = false
+                lock.dependencies[at].location = dependency.location.clone()
+            }
+        }
+        covered.insert(at_file, move one)
+    }
+    lock.dependencies.clone()
+}
+
+pub fn npm_in(files: [RepoFile]) -> Found {
+    let found = Found {}
+    let places: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    for i in 0..files.len() { places.insert(files[i].path.clone(), i) }
+    let settings: Vec<JsSettings> = []
+    let manifests: std.BTreeMap<u64, Vec<JsDeclared>> = std.BTreeMap.new()
+    // The directories of the lock files that could not be read, and of such manifests: one may be the
+    // workspace's, and its `overrides` can take a name elsewhere.
+    let refused: Vec<str> = []
+    let unread: Vec<str> = []
+    let elsewhere: std.BTreeSet<str> = std.BTreeSet.new()
+    for i in 0..files.len() {
+        let name = file_name(files[i].path)
+        let one = JsSettings {}
+        let why: Option<str> = .None
+        if name == JS_NPMRC || name == JS_WORKSPACE {
+            match files[i].text {
+                .Err(e) => why = .Some(e.clone())
+                .Ok(text) => {
+                    let read: Result<JsSettings, Refused> = try js_settings(name, text)
+                    match read {
+                        .Ok(s) => {
+                            one = s.clone()
+                            for name in s.catalog.keys_cloned() { let _ = elsewhere.insert(name.clone()) }
+                        }
+                        .Err(e) => why = .Some(e.why.clone())
+                    }
+                }
+            }
+            one.unread = why.is_some()
+        } else if name == JS_MANIFEST {
+            match files[i].text {
+                .Err(e) => why = .Some(e.clone())
+                .Ok(text) => {
+                    let read: Result<Vec<JsDeclared>, Refused> = try js_manifest(files[i].path, text)
+                    match read {
+                        .Ok(all) => {
+                            for d in all {
+                                if d.dependency.foreign.is_some() { let _ = elsewhere.insert(d.dependency.name.clone()) }
+                            }
+                            manifests.insert(i, all.clone())
+                        }
+                        .Err(e) => why = .Some(e.why.clone())
+                    }
+                }
+            }
+            if why.is_some() { unread.push(js_dir(files[i].path)) }
+        }
+        if why is .Some(message) { found.errors.push(ReportError { scope: files[i].path.clone(), message: message.clone() }) }
+        settings.push(move one)
+    }
+    let covered: std.BTreeMap<u64, JsCovered> = std.BTreeMap.new()
+    for file in files {
+        if !js_is_lock(file_name(file.path)) { continue }
+        let lock: Result<JsLock, str> = match file.text {
+            .Err(e) => .Err(e.clone())
+            .Ok(text) => {
+                let read: Result<JsLock, Refused> = try js_lock(file.path, text)
+                match read {
+                    .Ok(one) => .Ok(one.clone())
+                    .Err(e) => .Err(e.why.clone())
+                }
+            }
+        }
+        match lock {
+            .Ok(one) => {
+                let read = one.clone()
+                for dep in js_pair(file.path, mut read, manifests, places, settings, mut covered) {
+                    found.dependencies.push(dep.clone())
+                }
+            }
+            .Err(why) => {
+                found.errors.push(ReportError { scope: file.path.clone(), message: why.clone() })
+                refused.push(js_dir(file.path))
+            }
+        }
+    }
+    for i in 0..files.len() {
+        let .Some(read) = manifests.get_view(i) else { continue }
+        let path = files[i].path.clone()
+        // What a lock file does not account for is judged as without one.
+        let dependencies: Vec<Dependency> = []
+        let lock: Option<str> = .None
+        match covered.get_view(i) {
+            .Some(c) => {
+                lock = .Some(c.by.clone())
+                for one in c.declared {
+                    if one.accounted { continue }
+                    let dep = one.dependency.clone()
+                    if dep.unresolved { dep.unresolved_reason = .Some("not in ${file_name(c.by)}") }
+                    dependencies.push(dep)
+                }
+            }
+            .None => for one in read { dependencies.push(one.dependency.clone()) }
+        }
+        if lock.is_none() && (refused.any { dir => js_under(path, dir) }) {
+            for d in 0..dependencies.len() {
+                dependencies[d].version = .None
+                dependencies[d].unresolved = true
+                dependencies[d].unresolved_reason = .Some("lockfile not read")
+            }
+        }
+        let above = js_above(places, js_dir(path))
+        // A manifest can be outside its lock file's directory.
+        let of_lock: Vec<u64> = if lock is .Some(by) { js_above(places, js_dir(by)) } else { [] }
+        let closed = unread.any { dir => js_under(path, dir) }
+        for d in 0..dependencies.len() {
+            js_route_catalog(mut dependencies[d], settings, above)
+            js_route(mut dependencies[d], settings, above)
+            if lock.is_some() { js_route(mut dependencies[d], settings, of_lock) }
+            if closed { dependencies[d].foreign = .Some(NOT_NPM.clone()) }
+            found.declared(dependencies[d].clone(), elsewhere)
+        }
+    }
+    found
+}
+
+/// The file that holds `dep`. The `raw` of a locked one starts with its lock file, that of a declared one
+/// does not.
+pub fn npm_file_of(dep: Dependency) -> str {
+    let file = dep.raw.split("#")[0].clone()
+    if file == "package-lock.json" || file == "npm-shrinkwrap.json" || file == JS_PNPM_LOCK { file } else { JS_MANIFEST }
+}

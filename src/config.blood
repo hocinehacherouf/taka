@@ -1,0 +1,419 @@
+/// Loads `.taka.yaml` and merges it with its presets.
+namespace taka
+
+const CONFIG_FILE: str = ".taka.yaml"
+/// Bounds the recursion over presets.
+const MAX_PRESETS_DEPTH: u64 = 16
+
+/// The merged configuration.
+pub struct Config {
+    pub enabled: Map<Ecosystem, bool>
+    pub pin: Map<Ecosystem, bool>
+    pub ignore_paths: Vec<str>
+    pub github_api_url: str
+    pub rules: Vec<Rule>
+    /// Every file and preset that was read, in merge order.
+    pub sources: Vec<str>
+}
+
+/// Whether a reference gets a pin that has none.
+pub fn Config.pins(c: Config, e: Ecosystem) -> bool { c.pin.get_cloned(e) ?? false }
+
+@derive(Eq, Show)
+pub struct ConfigError {
+    file: str
+    /// Set when the file could not be read as a configuration. 0 when the line is not known.
+    line: Option<u64>
+    message: str
+}
+
+pub fn ConfigError.text(e: ConfigError) -> str {
+    match e.line {
+        .Some(line) => "${e.file}:$line: ${e.message}"
+        .None => "${e.file}: ${e.message}"
+    }
+}
+
+/// One configuration or preset file. `.None` is a key that is not there.
+struct ConfigDoc {
+    extends: Option<Vec<str>> = .None
+    enabled: Vec<(Ecosystem, bool)> = []
+    pin: Vec<(Ecosystem, bool)> = []
+    ignore_paths: Vec<str> = []
+    api_url: Option<str> = .None
+    rules: Vec<Rule> = []
+}
+
+/// Visits files depth first, so the first one to set a value wins.
+struct Loader {
+    root: str
+    /// The files being read, to detect cycles.
+    stack: Vec<str>
+    /// Presets already merged: a second copy of their rules could never match.
+    done: std.BTreeSet<str>
+    enabled_set: Set<Ecosystem>
+    pin_set: Set<Ecosystem>
+    api_url_set: bool
+    config: Config
+}
+
+/// Reads `explicit`, or else `root/.taka.yaml`, and every preset it extends.
+pub fn load_config(root: str, explicit: Option<str>) -> Config
+    needs { std.sys.Fs }
+    fails { ConfigError }
+{
+    let at = std.path.resolve(root) catch { e => fail unreadable(root, e) }
+    // A directory that is not there, or cannot be read, is not one without a configuration.
+    let _ = std.sys.Fs.list(at) catch { e => fail unreadable(root, e) }
+    let loader = Loader.new(at)
+    let (name, path) = match explicit {
+        // The user chose this path, so only the file itself must not be a symlink.
+        .Some(file) => (file.clone(), resolve_parent(file)?)
+        .None => (CONFIG_FILE, std.path.join(at, CONFIG_FILE))
+    }
+    if explicit is .None && is_missing(path) {
+        loader.preset(name, .None, "balanced")?
+        return loader.config
+    }
+    let file = ConfigDoc.parse(name, read_config(name, path)?)?
+    if file.extends is .None { file.extends = .Some(["balanced"]) }
+    loader.stack.push(path.clone())
+    let dir = std.path.parent(path) ?? "/"
+    loader.merge(name, .Some(dir), move file)?
+    loader.config
+}
+
+priv fn is_missing(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.lstat(path)?
+        false
+    } catch {
+        std.sys.IoError { kind, .. } => kind is .NotFound
+    }
+}
+
+priv fn resolve_parent(file: str) -> str needs { std.sys.Fs } fails { ConfigError } {
+    let .Some(leaf) = std.path.file_name_view_in(.Posix, file) else {
+        fail invalid(file, "not a file")
+    }
+    let dir = std.path.parent(file) ?? "."
+    let real = std.path.resolve(if dir.is_empty() { "." } else { dir }) catch { e => fail unreadable(file, e) }
+    std.path.join(real, leaf.to_owned())
+}
+
+priv fn read_config(name: str, path: str) -> str needs { std.sys.Fs } fails { ConfigError } {
+    read_text(path, MAX_BYTES) catch {
+        Refused { why } => fail invalid(name, why)
+        std.sys.IoError { kind, path } => fail unreadable(name, std.sys.IoError { kind, path })
+    }
+}
+
+priv fn unreadable(file: str, e: std.sys.IoError) -> ConfigError {
+    ConfigError { file: file.clone(), line: .None, message: e.kind.message() }
+}
+
+priv fn invalid(file: str, message: str) -> ConfigError {
+    ConfigError { file: file.clone(), line: .None, message: message.clone() }
+}
+
+priv fn Loader.new(root: str) -> Loader {
+    let enabled: Map<Ecosystem, bool> = Map.new()
+    for e in ECOSYSTEMS { enabled.insert(e, true) }
+    let pin: Map<Ecosystem, bool> = Map.new()
+    // A lock file pins the packages of the others.
+    pin.insert(.Docker, false)
+    pin.insert(.GithubActions, false)
+    Loader {
+        root: root.clone(), stack: [], done: std.BTreeSet.new(), enabled_set: Set.new(), pin_set: Set.new(),
+        api_url_set: false,
+        config: Config {
+            enabled, pin, ignore_paths: [], github_api_url: "https://api.github.com", rules: [], sources: [],
+        },
+    }
+}
+
+/// `entry` is one item of the `extends` list of `from`, a file in `dir`.
+priv fn Loader.preset(mut l: Loader, from: str, dir: Option<str>, entry: str)
+    needs { std.sys.Fs }
+    fails { ConfigError }
+{
+    let builtin: Option<str> = match entry {
+        "balanced" => .Some(BALANCED)
+        "strict" => .Some(STRICT)
+        _ => .None
+    }
+    // A built-in name, or else the absolute path of the preset.
+    let key = if builtin is .Some(_) { entry.clone() } else {
+        let .Some(dir) = dir else { fail invalid(from, "`$entry`: remote presets are not supported yet") }
+        if !entry.starts_with("./") {
+            fail invalid(from, "`$entry`: remote presets are not supported yet")
+        }
+        l.inside_root(from, dir, entry)?
+    }
+    if l.stack.contains(key) { fail invalid(from, "`$entry`: cycle in `extends`") }
+    if !l.done.insert(key.clone()) { return }
+    if l.stack.len() >= MAX_PRESETS_DEPTH { fail invalid(from, "presets are nested too deeply") }
+    let (text, dir): (str, Option<str>) = match builtin {
+        .Some(text) => (text, .None)
+        .None => (read_config(entry, key)?, .Some(std.path.parent(key) ?? "/"))
+    }
+    let file = ConfigDoc.parse(entry, move text)?
+    l.stack.push(key)
+    l.merge(entry, dir, move file)?
+    let _ = l.stack.pop() ?? ""
+}
+
+/// Resolves `entry` without following any symlink below the root.
+priv fn Loader.inside_root(l: Loader, from: str, dir: str, entry: str) -> str
+    needs { std.sys.Fs }
+    fails { ConfigError }
+{
+    let path = std.path.normalize(std.path.join(dir, entry))
+    if !std.path.is_under_in(.Posix, path, l.root) {
+        fail invalid(from, "`$entry` is outside the scanned directory")
+    }
+    let walked = l.root.clone()
+    for part in std.path.relative(l.root, path).split("/") {
+        walked = std.path.join(walked, part)
+        // One that is not there is reported when it is read.
+        let linked = try { std.sys.Fs.lstat(walked)?.kind is .Symlink } catch { std.sys.IoError { .. } => false }
+        if linked { fail invalid(from, "`$entry`: symlinks are not followed") }
+    }
+    path
+}
+
+priv fn Loader.merge(mut l: Loader, name: str, dir: Option<str>, move file: ConfigDoc)
+    needs { std.sys.Fs }
+    fails { ConfigError }
+{
+    l.config.sources.push(name.clone())
+    let names: std.BTreeSet<str> = std.BTreeSet.new()
+    for r in file.rules {
+        if r.fault() is .Some(why) { fail invalid(name, "rule `${r.name}`: $why") }
+        if !names.insert(r.name.clone()) { fail invalid(name, "two rules are named `${r.name}`") }
+        l.config.rules.push(r.clone())
+    }
+    for one in file.enabled {
+        if l.enabled_set.insert(one.0) { l.config.enabled.insert(one.0, one.1) }
+    }
+    for one in file.pin {
+        if l.pin_set.insert(one.0) { l.config.pin.insert(one.0, one.1) }
+    }
+    if file.api_url is .Some(url) {
+        if !url.starts_with("https://") { fail invalid(name, "`github.api_url` must start with https://") }
+        if !l.api_url_set {
+            l.api_url_set = true
+            l.config.github_api_url = url.clone()
+        }
+    }
+    for p in file.ignore_paths { l.config.ignore_paths.push(p.clone()) }
+    for entry in file.extends ?? [] { l.preset(name, dir, entry)? }
+}
+
+// --- One file ---
+
+/// Reads the values of one file. Every key must be known: a mistyped one would be ignored in silence.
+struct Reader {
+    file: str
+    yaml: Yaml
+}
+
+priv fn ConfigDoc.parse(file: str, move text: str) -> ConfigDoc fails { ConfigError } {
+    let yaml = Yaml.parse(move text) catch {
+        YamlError { line, message } => fail ConfigError { file: file.clone(), line: .Some(line), message }
+    }
+    let r = Reader { file: file.clone(), yaml }
+    let out = ConfigDoc {}
+    let .Some(root) = r.yaml.root() else { return out }
+    if r.yaml.is_null(root) { return out }
+    for (key, value) in r.fields(root, ["extends", "ecosystems", "pin", "ignore", "github", "rules"])? {
+        match r.text(key)? {
+            "extends" => if !r.yaml.is_null(value) { out.extends = .Some(r.texts(value)?) }
+            "ecosystems" => for (id, one) in r.by_ecosystem(value)? {
+                let on = true
+                for (_, flag) in r.fields(one, ["enabled"])? { on = r.flag(flag)? }
+                out.enabled.push((id, on))
+            }
+            "pin" => for (id, one) in r.by_ecosystem(value)? { out.pin.push((id, r.flag(one)?)) }
+            "ignore" => for (_, paths) in r.fields(value, ["paths"])? { out.ignore_paths = r.texts(paths)? }
+            "github" => for (_, url) in r.fields(value, ["api_url"])? {
+                if !r.yaml.is_null(url) { out.api_url = .Some(r.text(url)?) }
+            }
+            _ => for one in r.list(value)? { out.rules.push(r.rule(one)?) }
+        }
+    }
+    out
+}
+
+/// `at` is the value to blame, or the nearest one that has a line.
+priv fn Reader.fault(r: Reader, at: yaml.NodeId, message: str) -> ConfigError {
+    ConfigError { file: r.file.clone(), line: .Some(r.line(at)), message: message.clone() }
+}
+
+/// That of the first scalar in the value, for one that is no scalar.
+priv fn Reader.line(r: Reader, at: yaml.NodeId) -> u64 {
+    if r.yaml.line(at) is .Some(line) { return line }
+    for (key, _) in r.yaml.pairs(at) { return r.line(key) }
+    for item in r.yaml.items(at) { return r.line(item) }
+    0
+}
+
+priv fn Reader.fields(r: Reader, at: yaml.NodeId, known: [str]) -> Vec<(yaml.NodeId, yaml.NodeId)>
+    fails { ConfigError }
+{
+    if !(r.yaml.kind(at) is .Map) { fail r.fault(at, "expected a mapping") }
+    let pairs = r.yaml.pairs(at)
+    for (key, _) in pairs {
+        let name = r.text(key)?
+        if !(known.any { k => k == name }) {
+            let names = std.text.join(["`$k`" for k in known], ", ")
+            fail r.fault(key, "unknown field `$name`, expected one of $names")
+        }
+    }
+    pairs
+}
+
+priv fn Reader.by_ecosystem(r: Reader, at: yaml.NodeId) -> Vec<(Ecosystem, yaml.NodeId)>
+    fails { ConfigError }
+{
+    if !(r.yaml.kind(at) is .Map) { fail r.fault(at, "expected a mapping") }
+    let out: Vec<(Ecosystem, yaml.NodeId)> = []
+    for (key, value) in r.yaml.pairs(at) { out.push((r.ecosystem(key)?, value)) }
+    out
+}
+
+priv fn Reader.ecosystem(r: Reader, at: yaml.NodeId) -> Ecosystem fails { ConfigError } {
+    let name = r.text(at)?
+    let .Some(id) = Ecosystem.named(name) else { fail r.fault(at, "unknown ecosystem `$name`") }
+    id
+}
+
+priv fn Reader.list(r: Reader, at: yaml.NodeId) -> Vec<yaml.NodeId> fails { ConfigError } {
+    if !(r.yaml.kind(at) is .Seq) { fail r.fault(at, "expected a list") }
+    r.yaml.items(at)
+}
+
+priv fn Reader.texts(r: Reader, at: yaml.NodeId) -> Vec<str> fails { ConfigError } {
+    let out: Vec<str> = []
+    for one in r.list(at)? { out.push(r.text(one)?) }
+    out
+}
+
+priv fn Reader.text(r: Reader, at: yaml.NodeId) -> str fails { ConfigError } {
+    let .Some(text) = r.yaml.as_str(at) else { fail r.fault(at, "expected a text") }
+    text
+}
+
+priv fn Reader.flag(r: Reader, at: yaml.NodeId) -> bool fails { ConfigError } {
+    let .Some(on) = r.yaml.as_bool(at) else { fail r.fault(at, "expected `true` or `false`") }
+    on
+}
+
+priv fn Reader.rule(r: Reader, at: yaml.NodeId) -> Rule fails { ConfigError } {
+    let out = Rule {
+        name: "", scope: .Candidate, ecosystem: .None, package: .None, update_type: .None, tests: [],
+        action: .Review, origin: r.file.clone(),
+    }
+    let named = false
+    let decided = false
+    // Read last: what is wrong with one names the rule.
+    let when: Vec<(yaml.NodeId, yaml.NodeId)> = []
+    for (key, value) in r.fields(at, ["name", "on", "match", "when", "action"])? {
+        match r.text(key)? {
+            "name" => {
+                out.name = r.text(value)?
+                named = true
+            }
+            "on" => out.scope = match r.text(value)? {
+                "current" => .Current
+                "candidate" => .Candidate
+                other => fail r.fault(value, "unknown scope `$other`")
+            }
+            "match" => for (key, value) in r.fields(value, ["ecosystem", "name", "update_type"])? {
+                if r.yaml.is_null(value) { continue }
+                match r.text(key)? {
+                    "ecosystem" => out.ecosystem = .Some(r.ecosystem(value)?)
+                    "name" => out.package = .Some(r.text(value)?)
+                    _ => {
+                        let text = r.text(value)?
+                        let .Some(kind) = UpdateType.named(text) else {
+                            fail r.fault(value, "unknown update type `$text`")
+                        }
+                        out.update_type = .Some(kind)
+                    }
+                }
+            }
+            "when" => {
+                if !(r.yaml.kind(value) is .Map) { fail r.fault(value, "expected a mapping") }
+                when = r.yaml.pairs(value)
+            }
+            _ => {
+                let text = r.text(value)?
+                let found = false
+                for a in ACTIONS {
+                    if a.name() == text {
+                        out.action = a
+                        found = true
+                    }
+                }
+                if !found { fail r.fault(value, "unknown action `$text`") }
+                decided = true
+            }
+        }
+    }
+    if !named { fail r.fault(at, "missing field `name`") }
+    if !decided { fail r.fault(at, "missing field `action`") }
+    for (key, value) in when {
+        let name = r.text(key)?
+        // YAML has other spellings of `true`.
+        let text = if r.yaml.as_bool(value) is .Some(yes) { "$yes" } else { r.text(value)? }
+        let .Some(one) = Test.parse(name, text) else {
+            fail invalid(r.file, "rule `${out.name}`: invalid condition `$name: $text`")
+        }
+        out.tests.push(one)
+    }
+    out.tests.sort_by { a, b => a.name.cmp(b.name) }
+    out
+}
+
+// --- config show ---
+
+priv fn quoted(s: str) -> str { std.json.Value.Str(s.clone()).encode() }
+
+/// The merged configuration as YAML that loads as it is: JSON values are YAML too.
+pub fn Config.show(c: Config) -> str {
+    let by_name = ECOSYSTEMS.to_vec()
+    by_name.sort_by { a, b => a.name().cmp(b.name()) }
+    let enabled: Vec<str> = []
+    for e in by_name {
+        if c.enabled.get_cloned(e) is .Some(on) { enabled.push("\"${e.name()}\":{\"enabled\":$on}") }
+    }
+    let pin: Vec<str> = []
+    for e in ECOSYSTEMS {
+        if c.pin.get_cloned(e) is .Some(on) { pin.push("\"${e.name()}\":$on") }
+    }
+    let paths = std.text.join([quoted(p) for p in c.ignore_paths], ",")
+    let lines: Vec<str> = [
+        "extends: []",
+        "ecosystems: {${std.text.join(enabled, ",")}}",
+        "pin: {${std.text.join(pin, ",")}}",
+        "ignore: {\"paths\":[$paths]}",
+        "github: {\"api_url\":${quoted(c.github_api_url)}}",
+        if c.rules.is_empty() { "rules: []" } else { "rules:" },
+    ]
+    for r in c.rules {
+        lines.push("# from: ${r.origin}")
+        let narrow: Vec<str> = []
+        if r.ecosystem is .Some(e) { narrow.push("\"ecosystem\":\"${e.name()}\"") }
+        if r.package is .Some(glob) { narrow.push("\"name\":${quoted(glob)}") }
+        if r.update_type is .Some(t) { narrow.push("\"update_type\":\"${t.name()}\"") }
+        let when = std.text.join(["${quoted(t.name)}:${quoted(t.text)}" for t in r.tests], ",")
+        lines.push(
+            "  - {\"name\":${quoted(r.name)},\"on\":\"${r.scope.name()}\",\"match\":{${std.text.join(narrow, ",")}},\"when\":{$when},\"action\":\"${r.action.name()}\"}",
+        )
+    }
+    // An origin or a name from the repository must not drive the terminal.
+    let out = ""
+    for line in lines { out.push("${clean(line)}\n") }
+    out
+}

@@ -1,0 +1,83 @@
+namespace taka
+
+priv fn loaded(files: [(str, str)]) -> Result<Config, ConfigError> needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/repo/sub")?
+    for one in files { std.sys.write_text("/repo/${one.0}", one.1)? }
+    try load_config("/repo", .None)
+}
+
+test "without a file, the balanced preset" {
+    provide { std.sys.MemFs } {
+        let .Ok(c) = loaded([])? else { assert false; return }
+        assert c.sources == ["balanced"] && c.rules[0].name == "malicious-candidate"
+        assert c.pin.get_cloned(.GithubActions) == .Some(true) && c.pin.get_cloned(.Docker) == .Some(false)
+    }
+}
+
+/// A preset that lost its last rule, or read what was not checked as clean, would let anything in.
+test "presets end with a catch-all and review what was not checked" {
+    provide { std.sys.MemFs } {
+        for name in ["balanced", "strict"] {
+            let .Ok(c) = loaded([(".taka.yaml", "extends: [$name]")])? else { assert false; return }
+            for scope in [Scope.Candidate, Scope.Current] {
+                let last = [r.clone() for r in c.rules if r.scope == scope]
+                assert last[last.len() - 1].tests.is_empty()
+            }
+            for (scope, key) in [
+                (Scope.Current, Key.Vulnerabilities), (Scope.Current, Key.Exploited),
+                (Scope.Current, Key.MovedTag), (Scope.Current, Key.Withdrawn), (Scope.Candidate, Key.Exploited),
+            ] {
+                let facts: Map<Key, Fact> = Map.new()
+                facts.insert(.Pinned, .Bool(true))
+                facts.insert(key, .Unknown("no answer"))
+                assert evaluate(c.rules, scope, .GithubActions, "a/b", facts).action is .Review
+            }
+        }
+    }
+}
+
+test "the file comes first, then its presets, each read once" {
+    provide { std.sys.MemFs } {
+        let .Ok(c) = loaded([
+            (".taka.yaml", "extends: [./sub/a.yaml, ./sub/b.yaml]\nignore: { paths: ['v/**'] }"),
+            ("sub/a.yaml", "extends: [./b.yaml]\npin: { docker: true }\ngithub: { api_url: 'https://a.example' }"),
+            ("sub/b.yaml", "pin: { docker: false }\ngithub: { api_url: 'https://b.example' }\nrules: [{ name: b, action: allow, when: { pinned: false } }]"),
+        ])? else { assert false; return }
+        assert c.sources == [".taka.yaml", "./sub/a.yaml", "./b.yaml"]
+        assert c.pin.get_cloned(.Docker) == .Some(true) && c.github_api_url == "https://a.example"
+        assert c.rules.len() == 1 && c.rules[0].tests[0].text == "false"
+    }
+}
+
+test "a directory that is not there is not one without a configuration" {
+    provide { std.sys.MemFs } {
+        let found: Option<Config> = try load_config("/nope", .None)
+        assert found is .None
+    }
+}
+
+test "what is wrong is refused, with its place" {
+    provide { std.sys.MemFs } {
+        for (text, want) in [
+            ("extends: []\nextnds: [balanced]", ".taka.yaml:2: unknown field `extnds`"),
+            ("rules:\n  - { name: x, action: allow, wehn: {} }", ".taka.yaml:2: unknown field `wehn`"),
+            ("rules:\n  - action: allow", ".taka.yaml:2: missing field `name`"),
+            ("pin: { docker: maybe }", ".taka.yaml:1: expected `true`"),
+            ("extends: [github.com/a/b@c]", ".taka.yaml: `github.com/a/b@c`: remote presets"),
+            ("extends: [./../x.yaml]", ".taka.yaml: `./../x.yaml` is outside"),
+            ("extends: [./loop.yaml]", "./loop.yaml: `./loop.yaml`: cycle"),
+            ("github: { api_url: 'http://x' }", ".taka.yaml: `github.api_url` must start with https://"),
+            ("rules: [{ name: r, action: allow }, { name: r, action: block }]", ".taka.yaml: two rules are named `r`"),
+            ("rules: [{ name: r, on: current, action: wait }]", ".taka.yaml: rule `r`: `wait`"),
+            ("rules: [{ name: r, match: { name: 'a[' }, action: allow }]", ".taka.yaml: rule `r`: error parsing glob"),
+            ("rules: [{ name: r, when: { agee: '< 7d' }, action: wait }]", ".taka.yaml: rule `r`: invalid condition `agee: < 7d`"),
+            ("a: [", ".taka.yaml:1:"),
+        ] {
+            let .Err(e) = loaded([(".taka.yaml", text.clone()), ("loop.yaml", "extends: [./loop.yaml]")])? else {
+                assert text == "should be refused"
+                return
+            }
+            assert e.text().starts_with(want)
+        }
+    }
+}

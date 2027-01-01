@@ -1,0 +1,243 @@
+/// The report as text for a terminal. Much of it comes from the scanned repository and from remote
+/// sources, so every line goes through `clean`.
+namespace taka
+
+const DETAIL: str = "            "
+
+priv fn line(mut out: str, text: str) {
+    out.push(clean(text))
+    out.push("\n")
+}
+
+/// `<label>  <ACTION>  <rule> (<origin>)`, the action in colour.
+priv fn verdict_line(mut out: str, label: str, verdict: Verdict, colour: bool) {
+    let code = match verdict.action {
+        .Allow => "32"
+        .Wait | .Review => "33"
+        .Block => "31"
+    }
+    let action = match verdict.action {
+        .Allow => "ALLOW"
+        .Wait => "WAIT"
+        .Review => "REVIEW"
+        .Block => "BLOCK"
+    }
+    let shown = if colour { "\u{1b}[${code}m$action\u{1b}[0m" } else { action.clone() }
+    out.push("${clean(label)}  $shown  ${clean("${verdict.rule} (${verdict.origin})")}\n")
+}
+
+pub fn Report.terminal(r: Report, colour: bool) -> str {
+    let out = ""
+    if r.command != "check" { r.totals(mut out) }
+    // By lock file: how many transitive packages have nothing to say.
+    let folded: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    for d in r.dependencies {
+        if d.dependency.location is .Some(at) && d.is_quiet() {
+            folded.insert(at.path.clone(), (folded.get_cloned(at.path) ?? 0) + 1)
+            continue
+        }
+        if !out.is_empty() { line(mut out, "") }
+        dependency_lines(mut out, d, r.generated_at, colour)
+    }
+    if !folded.is_empty() { line(mut out, "") }
+    folded.for_each { path, count => line(mut out, "$path: $count more transitive, verdict allow") }
+    if !r.entering.is_empty() {
+        line(mut out, "")
+        line(mut out, "Entering with these updates")
+    }
+    for one in r.entering {
+        line(mut out, "")
+        dependency_lines(mut out, one, r.generated_at, colour)
+    }
+    if !r.errors.is_empty() {
+        line(mut out, "")
+        line(mut out, "Errors and unknowns")
+        for e in r.errors { line(mut out, "  ${e.scope}: ${e.message}") }
+    }
+    if r.command == "check" {
+        line(mut out, "")
+        line(mut out, r.answer())
+    }
+    if r.plan is .Some(plan) {
+        line(mut out, "")
+        plan_lines(mut out, plan)
+    }
+    out
+}
+
+priv fn DependencyReport.is_quiet(d: DependencyReport) -> bool {
+    let offers = d.proposal.is_some() || d.held_back.is_some() || d.newer_rust.is_some() || d.unfixed.is_some()
+    d.dependency.transitive && !offers && d.finding.action == Action.Allow && (facts_that(d.facts) { f => f is .Unknown(_) }).is_empty()
+}
+
+priv fn Report.totals(r: Report, mut out: str) {
+    let sums = r.summary()
+    line(mut out, "${r.dependencies.len()} dependencies, ${sums.unresolved} unresolved")
+    line(mut out, "Findings:  ${counts(sums.findings)}")
+    if r.command == "plan" { line(mut out, "Proposals: ${counts(sums.proposals)}") }
+    let each = ["${e.name()} ${std.text.fmt_f64_fixed(years, 2)}" for (e, years) in sums.libyears]
+    let of = if each.is_empty() { "" } else { " (${std.text.join(each, ", ")})" }
+    line(mut out, "Libyears:  ${std.text.fmt_f64_fixed(sums.libyears_total, 2)}$of, ${sums.undated} undated")
+    if sums.advisories_only > 0 { line(mut out, "Checked against advisories only: ${sums.advisories_only} transitive") }
+    if !sums.not_assessed.is_empty() { line(mut out, "Not assessed: ${std.text.join(sums.not_assessed, ", ")}") }
+    line(mut out, "Errors: ${r.errors.len()}")
+}
+
+/// The strictest first.
+priv fn counts(by_action: [(Action, u64)]) -> str {
+    if by_action.is_empty() { return "none" }
+    let all = ["$n ${action.name()}" for (action, n) in by_action]
+    all.reverse()
+    std.text.join(all, ", ")
+}
+
+/// The last line of `check`. Any error, an answer missing offline included, is never a go-ahead,
+/// whatever the rules say. A go-ahead names what it was given without.
+priv fn Report.answer(r: Report) -> str {
+    if !r.errors.is_empty() || r.dependencies.is_empty() { return "Do not download: the check is incomplete" }
+    let d = r.dependencies[0]
+    let v = d.verdict()
+    if v.action != Action.Allow { return "Do not download: ${v.rule} (${v.origin})" }
+    let gaps = facts_that(d.facts) { f => f is .NotAssessed }
+    if gaps.is_empty() { return "OK to download" }
+    "OK to download (not assessed: ${std.text.join(gaps, ", ")})"
+}
+
+priv fn dependency_lines(mut out: str, d: DependencyReport, now: std.time.Timestamp, colour: bool) {
+    let version = d.dependency.version.clone() ?? d.exact_version.clone() ?? d.dependency.pin.clone() ?? "-"
+    let at = match d.dependency.location {
+        .Some(at) => "  ${at.path}:${at.line}"
+        .None => ""
+    }
+    line(mut out, "${d.dependency.name}  $version$at${if d.dependency.transitive { "  (transitive)" } else { "" }}")
+    verdict_line(mut out, "  current ", d.finding, colour)
+    // One reason: why it is foreign says enough.
+    let why = if d.dependency.foreign is .Some(_) { d.dependency.foreign.clone() } else { d.dependency.unresolved_reason.clone() }
+    if why is .Some(why) { line(mut out, "$DETAIL$why") }
+    for a in d.advisories {
+        let exploited = match a.exploited {
+            .Some(yes) => if yes { "  exploited" } else { "" }
+            .None => "  exploitation unknown"
+        }
+        let versions = a.fixed_in()
+        let fixed = if versions.is_empty() { "no fixed version" } else { "fixed in ${std.text.join(versions, ", ")}" }
+        line(mut out, "$DETAIL${a.id}$exploited  $fixed")
+    }
+    gap_lines(mut out, d.facts)
+    if d.adoption is .Some(adoption) {
+        verdict_line(mut out, "  adoption", adoption, colour)
+        if age_text(age(d.release_date, now)) is .Some(text) { line(mut out, "$DETAIL$text") }
+    }
+    if d.proposal is .Some(p) { proposal_lines(mut out, "proposal", p, colour) }
+    if d.held_back is .Some(p) { proposal_lines(mut out, "held back", p, colour) }
+    if d.newer_rust is .Some(newer) {
+        verdict_line(mut out, "  newer Rust  ${newer.version}", newer.verdict, colour)
+        line(mut out, "$DETAIL${newer.reason}")
+        let but = if d.proposal.is_some() { ", which the proposal does not" } else { "" }
+        if !newer.fixes.is_empty() { line(mut out, "${DETAIL}fixes ${std.text.join(newer.fixes, ", ")}$but") }
+    }
+    if d.unfixed is .Some(why) { line(mut out, "  no fix      $why") }
+    if d.candidates_capped { line(mut out, "  not every newer version was judged") }
+}
+
+/// What a verdict was given without: never to be read as clean.
+priv fn gap_lines(mut out: str, facts: Map<Key, Fact>) {
+    let unknown = facts_that(facts) { f => f is .Unknown(_) }
+    if !unknown.is_empty() { line(mut out, "${DETAIL}unknown: ${std.text.join(unknown, ", ")}") }
+    let skipped = facts_that(facts) { f => f is .NotAssessed }
+    if !skipped.is_empty() { line(mut out, "${DETAIL}not assessed: ${std.text.join(skipped, ", ")}") }
+}
+
+priv fn age_text(fact: Fact) -> Option<str> {
+    match fact {
+        .Age { days, origin } => .Some("age $days days (${origin.name()} date)")
+        .Unknown(reason) => .Some("age unknown: $reason")
+        _ => .None
+    }
+}
+
+priv fn proposal_lines(mut out: str, label: str, p: Proposal, colour: bool) {
+    let kind = p.update_type.name()
+    if p.facts.get_cloned(.Vulnerabilities) is .Some(.Count(n)) && n > 0 { kind = "$kind, known vulnerabilities: $n" }
+    verdict_line(mut out, "  $label  ${p.version} ($kind)", p.verdict, colour)
+    let details: Vec<str> = []
+    if p.facts.get_cloned(.Age) is .Some(fact) && age_text(fact) is .Some(text) { details.push(text.clone()) }
+    if p.eligible_on is .Some(day) { details.push("eligible on $day") }
+    if !p.fixes.is_empty() { details.push("fixes ${std.text.join(p.fixes, ", ")}") }
+    if !details.is_empty() { line(mut out, "$DETAIL${std.text.join(details, "   ")}") }
+    match p.pin {
+        .Value(pin) => line(mut out, "${DETAIL}pin $pin")
+        .Unknown(reason) => line(mut out, "${DETAIL}pin unknown: $reason")
+        _ => {}
+    }
+    gap_lines(mut out, p.facts)
+}
+
+priv fn many(n: u64, noun: str) -> str { if n == 1 { "1 $noun" } else { "$n ${noun}s" } }
+
+/// What `apply` would write, and what the plan leaves out.
+priv fn plan_lines(mut out: str, plan: Plan) {
+    let edits = many(plan.edits.len(), "edit")
+    line(mut out, "Plan: $edits in ${many(files_written(plan.edits), "file")}, ${plan.skipped.len()} left out.")
+    for edit in plan.edits { edit_lines(mut out, edit) }
+    for one in plan.skipped {
+        let at = if one.path is .Some(path) && one.line is .Some(n) { "$path:$n  " } else { "" }
+        line(mut out, "  $at${one.name}  ${one.reason}")
+    }
+}
+
+priv fn edit_lines(mut out: str, edit: Edit) {
+    let at = "${edit.path}:${edit.line}"
+    while std.text.char_count(at) < 28 { at = "$at " }
+    let pinned = if edit.pin.is_some() { " (pinned)" } else { "" }
+    let accepted = if edit.accepted { " (accepted)" } else { "" }
+    line(mut out, "  $at  ${edit.name} ${edit.from} -> ${edit.version}$pinned$accepted")
+    for one in edit.requirements {
+        line(mut out, "      ${one.path}:${one.line}: ${trim_spaces(one.before)} -> ${trim_spaces(one.after)}")
+    }
+    let .Some(lock) = edit.lock else { return }
+    if lock.kept == .Some(true) {
+        line(mut out, "      stays in the lock file, other packages need it: ${edit.name} ${edit.from}")
+    }
+    let moves: Vec<str> = []
+    let new: Vec<str> = []
+    let rewired: Vec<str> = []
+    for one in lock.entries {
+        let .Some(from) = one.from else {
+            new.push("${one.name} ${one.version}")
+            continue
+        }
+        if from != one.version { moves.push("${one.name} $from -> ${one.version}") }
+        let all: Vec<str> = ["+$to" for to in one.added]
+        for to in one.dropped { all.push("-$to") }
+        if !all.is_empty() { rewired.push("${one.name} ${one.version} (${std.text.join(all, ", ")})") }
+    }
+    for (what, packages) in [
+        ("now depends on", lock.added.clone()), ("no longer depends on", lock.dropped.clone()), ("also moves", moves),
+        ("added to the lock file", new), ("also changes the dependencies of", rewired),
+        ("removed from the lock file", lock.removed.clone()),
+    ] {
+        if !packages.is_empty() { line(mut out, "      $what: ${std.text.join(packages, ", ")}") }
+    }
+}
+
+/// The report of `apply`, done or refused.
+pub fn Applied.terminal(a: Applied) -> str {
+    let out = ""
+    if a.errors.is_empty() {
+        line(mut out, "Applied ${many(a.applied.len(), "update")} in ${many(files_written(a.applied), "file")}.")
+        for edit in a.applied { edit_lines(mut out, edit) }
+        line(mut out, "Left out by the plan: ${a.skipped.len()}.")
+        line(mut out, "Nothing was committed.")
+        return out
+    }
+    for e in a.errors { line(mut out, "error: ${e.message}") }
+    // Only a failure between two files leaves some written.
+    if a.written.is_empty() {
+        line(mut out, "Nothing was written.")
+    } else {
+        line(mut out, "Written: ${std.text.join(a.written, ", ")}")
+        line(mut out, "The directory is partly updated.")
+    }
+    out
+}

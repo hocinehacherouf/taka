@@ -1,0 +1,37 @@
+namespace taka
+
+/// Writes "new" to `paths` under `root`, for a plan made when a/Dockerfile was `seen`. The refusal, or
+/// "written".
+priv fn write_over(root: str, seen: str, paths: [str]) -> str needs { std.sys.Fs } {
+    let files = [PlannedFile { path: "a/Dockerfile", sha256: std.enc.hex_str(std.crypto.sha256(seen)) }]
+    let changes: Vec<(str, str)> = [(path.clone(), "new") for path in paths]
+    try {
+        write_all(root, files, [.Docker], changes)?
+        "written"
+    } catch {
+        Refused { why } => why
+        HalfWritten { why, .. } => why
+    }
+}
+
+test "all the files are written or none, and never over what changed since the plan" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        std.test.with_temp_dir("taka") { root =>
+            let file = "$root/a/Dockerfile"
+            std.sys.Fs.make_dir_all("$root/a")?
+            std.sys.write_text(file, "old")?
+            // The second cannot be written.
+            assert write_over(root, "old", ["a/Dockerfile", "b/Dockerfile"]).starts_with("cannot write b/Dockerfile")
+            // An edit made while `apply` was at work.
+            assert write_over(root, "older", ["a/Dockerfile"]).contains("changed since the plan was made")
+            assert std.sys.Fs.read_text(file)? == "old" && std.sys.Fs.list("$root/a")?.len() == 1
+            assert write_over(root, "old", ["a/Dockerfile"]) == "written"
+            assert std.sys.Fs.read_text(file)? == "new" && std.sys.Fs.list("$root/a")?.len() == 1
+            // A directory replaced by a link to another.
+            std.sys.Fs.rename("$root/a", "$root/outside")?
+            std.sys.Fs.symlink("$root/outside", "$root/a")?
+            assert write_over(root, "new", ["a/Dockerfile"]).contains("symbolic links are not followed")
+            assert std.sys.Fs.list("$root/outside")?.len() == 1
+        }?
+    }
+}

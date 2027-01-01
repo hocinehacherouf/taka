@@ -1,0 +1,139 @@
+[
+ {
+  "method": "GET",
+  "url": "https://registry.npmjs.org/minimist",
+  "status": 200,
+  "body_file": "minimist.json"
+ },
+ {
+  "method": "GET",
+  "url": "https://registry.npmjs.org/mkdirp",
+  "status": 200,
+  "body_file": "mkdirp.json"
+ },
+ {
+  "method": "GET",
+  "url": "https://registry.npmjs.org/chalk",
+  "status": 200,
+  "body_file": "chalk.json"
+ },
+ {
+  "method": "GET",
+  "url": "https://registry.npmjs.org/@acme%2fodd",
+  "status": 200,
+  "body_file": "odd.json"
+ },
+ {
+  "method": "GET",
+  "url": "https://registry.npmjs.org/osv-down",
+  "status": 200,
+  "body_file": "mkdirp.json"
+ },
+ {
+  "method": "GET",
+  "url": "https://registry.npmjs.org/nothere",
+  "status": 404,
+  "body": "{\"error\":\"Not found\"}"
+ },
+ {
+  "method": "GET",
+  "url": "https://registry.npmjs.org/broken",
+  "status": 500
+ },
+ {
+  "method": "GET",
+  "url": "https://registry.npmjs.org/private",
+  "status": 401
+ },
+ {
+  "method": "GET",
+  "url": "https://registry.npmjs.org/busy",
+  "status": 429
+ },
+ {
+  "method": "GET",
+  "url": "https://registry.npmjs.org/slow",
+  "error": "timeout"
+ },
+ {
+  "method": "POST",
+  "url": "https://api.osv.dev/v1/query",
+  "body_contains": "\"minimist\"",
+  "status": 200,
+  "body_file": "query-minimist.json"
+ },
+ {
+  "method": "POST",
+  "url": "https://api.osv.dev/v1/query",
+  "body_contains": "\"chalk\"",
+  "status": 200,
+  "body_file": "query-chalk.json"
+ },
+ {
+  "method": "POST",
+  "url": "https://api.osv.dev/v1/query",
+  "body_contains": "\"mkdirp\"",
+  "status": 200,
+  "body": "{}"
+ },
+ {
+  "method": "POST",
+  "url": "https://api.osv.dev/v1/query",
+  "body_contains": "\"@acme/odd\"",
+  "status": 200,
+  "body": "{}"
+ },
+ {
+  "method": "POST",
+  "url": "https://api.osv.dev/v1/query",
+  "body_contains": "\"osv-down\"",
+  "status": 503
+ },
+ {
+  "method": "POST",
+  "url": "https://api.osv.dev/v1/query",
+  "body_contains": "\"nothere\"",
+  "status": 200,
+  "body": "{}"
+ },
+ {
+  "method": "POST",
+  "url": "https://api.osv.dev/v1/query",
+  "body_contains": "\"broken\"",
+  "status": 200,
+  "body": "{}"
+ },
+ {
+  "method": "POST",
+  "url": "https://api.osv.dev/v1/query",
+  "body_contains": "\"private\"",
+  "status": 200,
+  "body": "{}"
+ },
+ {
+  "method": "POST",
+  "url": "https://api.osv.dev/v1/query",
+  "body_contains": "\"busy\"",
+  "status": 200,
+  "body": "{}"
+ },
+ {
+  "method": "POST",
+  "url": "https://api.osv.dev/v1/query",
+  "body_contains": "\"slow\"",
+  "status": 200,
+  "body": "{}"
+ },
+ {
+  "method": "GET",
+  "url": "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json",
+  "status": 200,
+  "body_file": "../advisories/kev.json"
+ },
+ {
+  "method": "GET",
+  "url": "https://api.first.org/data/v1/epss?cve=CVE-2020-7598,CVE-2021-44906",
+  "status": 200,
+  "body_file": "../osv/epss.json"
+ }
+]

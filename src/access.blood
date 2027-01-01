@@ -1,0 +1,72 @@
+/// What lets taka in: the GitHub token and the registry logins of the user, each for its own host.
+namespace taka
+
+pub shareable service Access {
+    /// The GitHub API, without a final `/`. The configuration of the scanned repository can name it.
+    fn github_api() -> str;
+    /// Only when the API is GitHub's own, or one the user named in `TAKA_GITHUB_API_URL`.
+    fn github_token() -> Option<str>;
+    /// `user:password` for this exact host. Docker Hub also answers to `docker.io`.
+    fn registry_login(host: str) -> Option<str>;
+    /// The token a registry gave for a repository, kept in memory for the run. By host and repository,
+    /// not by what the registry says: a hostile one could name another's scope and get its token.
+    fn bearer(host: str, repository: str) -> Option<str>;
+    fn keep_bearer(host: str, repository: str, token: str);
+}
+
+/// The variables taka may see, and no other.
+pub fn access_variables() -> Vec<(str, str)> needs { std.sys.Env } {
+    let seen = std.sys.Env.vars().filter { v => v.0 == "GITHUB_TOKEN" || v.0 == "TAKA_GITHUB_API_URL" || v.0.starts_with("TAKA_REGISTRY_AUTH_") }
+    // By name: of two logins for one host, the same one wins on every run.
+    seen.sort_by { a, b => std.Ord.cmp(a.0, b.0) }
+    seen
+}
+
+pub layer Access.User(move api: str, move env: Vec<(str, str)>): Access needs { std.Log } {
+    let kept: std.sync.Shared<std.sync.Mutex<Map<str, str>>> = std.sync.Shared.new_mutex<Map<str, str>>(Map.new());
+
+    fn github_api() -> str { if api.ends_with("/") { api[..api.len() - 1].clone() } else { api.clone() } }
+
+    fn github_token() -> Option<str> {
+        let trusted = std.text.eq_ignore_ascii_case(host_of(api), "api.github.com")
+            || variable(env, "TAKA_GITHUB_API_URL") == .Some(api.clone())
+        if trusted { variable(env, "GITHUB_TOKEN").filter { t => !t.is_empty() } } else { .None }
+    }
+
+    fn registry_login(host: str) -> Option<str> {
+        // The suffix of the name means nothing: it cannot spell a host. The value is `host=user:password`.
+        for (name, value) in env {
+            if !name.starts_with("TAKA_REGISTRY_AUTH_") { continue }
+            let at: Option<u64> = try value.find("=")
+            let .Some(i) = at else {
+                // Never the value: it may be a password.
+                std.Log.warn("$name ignored: expected host=user:password")
+                continue
+            }
+            let named = value[..i].clone()
+            if std.text.eq_ignore_ascii_case(named, host)
+                || (host == "registry-1.docker.io" && std.text.eq_ignore_ascii_case(named, "docker.io"))
+            {
+                return .Some(value[i + 1..].clone())
+            }
+        }
+        .None
+    }
+
+    fn bearer(host: str, repository: str) -> Option<str> {
+        let key = "$host $repository"
+        std.sync.Shared.with_mutex<Map<str, str>, Option<str>>(kept, |mut m: Map<str, str>| { m.get_cloned(key) })
+    }
+
+    fn keep_bearer(host: str, repository: str, token: str) {
+        let (key, value) = ("$host $repository", token.clone())
+        std.sync.Shared.with_mutex<Map<str, str>, ()>(kept, |mut m: Map<str, str>| { m.insert(key.clone(), value.clone()) })
+    }
+}
+
+priv fn variable(env: [(str, str)], name: str) -> Option<str> {
+    for (key, value) in env {
+        if key == name { return .Some(value.clone()) }
+    }
+    .None
+}

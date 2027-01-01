@@ -1,0 +1,150 @@
+/// Python versions, as PEP 440 defines and orders them.
+namespace taka
+
+/// The fields are in the order they are compared in.
+@derive(Eq, Ord)
+pub struct Pep440 {
+    pub epoch: u64
+    /// Without trailing zeros: `1.0` is `1.0.0`.
+    pub release: Vec<u64>
+    priv pre: Pep440.Pre
+    priv post: Option<u64>
+    priv dev: Pep440.Dev
+    priv local: Vec<Pep440.Local>
+}
+
+@derive(Copy, Eq, Ord)
+priv enum Pep440.Pre {
+    /// `1.0.dev1` comes before `1.0a1`.
+    OnlyDev
+    Alpha(u64)
+    Beta(u64)
+    Candidate(u64)
+    Final
+}
+
+@derive(Copy, Eq, Ord)
+priv enum Pep440.Dev {
+    Dev(u64)
+    Absent
+}
+
+@derive(Eq, Ord)
+priv enum Pep440.Local {
+    Text(str)
+    Number(u64)
+}
+
+/// Accepts the spellings PEP 440 normalises, such as `v1.0` and `1.0-1`. `cmp` orders them.
+pub fn Pep440.parse(text: str) -> Option<Pep440> {
+    let lower = std.text.ascii_lower_str(trim_spaces(text))
+    let rest = if lower.starts_with("v") { lower[1..].clone() } else { lower.clone() }
+
+    let epoch: u64 = 0
+    let halves = rest.split("!")
+    if halves.len() > 2 { return .None }
+    if halves.len() == 2 {
+        epoch = pep440_integer(halves[0])?
+        rest = halves[1].clone()
+    }
+
+    let local: Vec<Pep440.Local> = []
+    let halves = rest.split("+")
+    if halves.len() > 2 { return .None }
+    if halves.len() == 2 {
+        local = pep440_local(halves[1])?
+        rest = halves[0].clone()
+    }
+
+    let end = pep440_digits(rest)
+    let release: Vec<u64> = [pep440_integer(rest[..end])?]
+    rest = rest[end..].clone()
+    while rest.starts_with(".") && pep440_digits(rest[1..]) > 0 {
+        let end = 1 + pep440_digits(rest[1..])
+        release.push(pep440_integer(rest[1..end])?)
+        rest = rest[end..].clone()
+    }
+    while release.len() > 0 && release[release.len() - 1] == 0 { release.truncate(release.len() - 1) }
+
+    let pre: Pep440.Pre = .Final
+    let names = ["alpha", "a", "beta", "b", "preview", "pre", "rc", "c"]
+    if pep440_labelled(rest, names) is .Some(found) {
+        pre = match found.0 {
+            0 | 1 => .Alpha(found.1)
+            2 | 3 => .Beta(found.1)
+            _ => .Candidate(found.1)
+        }
+        rest = found.2.clone()
+    }
+    let post: Option<u64> = .None
+    let implicit = if rest.starts_with("-") { pep440_digits(rest[1..]) } else { 0 }
+    if implicit > 0 {
+        post = .Some(pep440_integer(rest[1..1 + implicit])?)
+        rest = rest[1 + implicit..].clone()
+    } else if pep440_labelled(rest, ["post", "rev", "r"]) is .Some(found) {
+        post = .Some(found.1)
+        rest = found.2.clone()
+    }
+    let dev: Pep440.Dev = .Absent
+    if pep440_labelled(rest, ["dev"]) is .Some(found) {
+        dev = .Dev(found.1)
+        rest = found.2.clone()
+        if pre is .Final && post.is_none() { pre = .OnlyDev }
+    }
+    if !rest.is_empty() { return .None }
+    .Some(Pep440 { epoch, release, pre, post, dev, local })
+}
+
+pub fn Pep440.is_prerelease(v: Pep440) -> bool {
+    !(v.pre is .Final) || !(v.dev is .Absent)
+}
+
+/// How many bytes of ASCII digits `text` starts with.
+priv fn pep440_digits(text: str) -> u64 {
+    let n: u64 = 0
+    while n < text.len() && std.text.is_ascii_digit(text.byte(n)) { n += 1 }
+    n
+}
+
+/// `.None` unless all digits and within `u64`. `parse_u64` alone would take `+1`.
+priv fn pep440_integer(text: str) -> Option<u64> {
+    if pep440_digits(text) != text.len() { return .None }
+    try std.num.parse_u64(text)
+}
+
+priv fn pep440_unseparated(text: str) -> str {
+    let separated = text.starts_with("-") || text.starts_with("_") || text.starts_with(".")
+    if separated { text[1..].clone() } else { text.clone() }
+}
+
+/// Which of `names` `text` starts with, the number after it (zero when there is none) and
+/// the rest. A separator can precede both.
+priv fn pep440_labelled(text: str, names: [str]) -> Option<(u64, u64, str)> {
+    let bare = pep440_unseparated(text)
+    for i in 0..names.len() {
+        if !bare.starts_with(names[i]) { continue }
+        let tail = bare[names[i].len()..].clone()
+        let after = pep440_unseparated(tail)
+        let end = pep440_digits(after)
+        let number = if end == 0 { 0 } else { pep440_integer(after[..end])? }
+        return .Some((i, number, after[end..].clone()))
+    }
+    .None
+}
+
+/// A segment too large for a number stays a text.
+priv fn pep440_local(text: str) -> Option<Vec<Pep440.Local>> {
+    let out: Vec<Pep440.Local> = []
+    for segment in text.replace("-", ".").replace("_", ".").split(".") {
+        if segment.is_empty() { return .None }
+        for i in 0..segment.len() {
+            let b = segment.byte(i)
+            if !std.text.is_ascii_lower(b) && !std.text.is_ascii_digit(b) { return .None }
+        }
+        match pep440_integer(segment) {
+            .Some(n) => out.push(.Number(n))
+            .None => out.push(.Text(segment.clone()))
+        }
+    }
+    .Some(out)
+}

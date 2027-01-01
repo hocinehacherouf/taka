@@ -1,0 +1,361 @@
+/// JavaScript packages: the documents of registry.npmjs.org, and where a project takes them from.
+namespace taka
+
+const NPM_HOST: str = "registry.npmjs.org"
+/// A new version or a deprecation shows after an hour at most.
+const NPM_TTL: u64 = 3600
+/// Why a package is `source-not-assessed`.
+const NOT_NPM: str = "not from registry.npmjs.org"
+/// The full document, as the abbreviated one has no release dates. Only what is used of it: it
+/// can weigh tens of megabytes.
+@derive(std.Json)
+struct Packument {
+    versions: std.BTreeMap<str, Listed>
+    /// By version; `unpublished` is an object, hence `Value`.
+    time: std.BTreeMap<str, std.json.Value> = std.BTreeMap.new()
+}
+
+@derive(std.Json)
+struct Listed {
+    deprecated: Option<std.json.Value>
+    dist: Dist = Dist { integrity: .None }
+}
+
+@derive(std.Json)
+struct Dist { integrity: Option<str> }
+
+/// Whether `name` can be a package's: it goes into a URL.
+fn is_package_name(name: str) -> bool {
+    let bare: str = name.clone()
+    if name.starts_with("@") {
+        let scoped = name[1..].clone()
+        let parts = scoped.split("/")
+        if parts.len() != 2 || !made_of(parts[0], "-._~") { return false }
+        bare = parts[1].clone()
+    }
+    made_of(bare, "-._~!*'()") && !bare.starts_with(".")
+}
+
+/// `@scope/name@1.2.3`.
+pub fn package_of(arg: str) -> Option<Dependency> {
+    let parts = arg.split("@")
+    if parts.len() < 2 { return .None }
+    let version = parts[parts.len() - 1].clone()
+    let name = arg[..arg.len() - version.len() - 1].clone()
+    if !is_package_name(name) || !Ecosystem.Npm.reads(version) { return .None }
+    .Some(Dependency {
+        ecosystem: .Npm, name, version: .Some(version), pin: .None, pin_source: .None,
+        raw: arg.clone(), foreign: .None,
+    })
+}
+
+priv fn packument(name: str) -> Packument needs { Fetch } fails { SourceError } {
+    if !is_package_name(name) { fail .Unexpected("not a package name: $name") }
+    let url = "https://$NPM_HOST/${name.replace("/", "%2f")}"
+    let body = ask(Request { url, ttl: NPM_TTL }) catch {
+        e => {
+            // The limit on this host is not the usual one: say it.
+            if e == SourceError.Unexpected("$NPM_HOST: response larger than 32 MiB") {
+                fail .Unexpected("$NPM_HOST: response larger than 128 MiB")
+            }
+            fail e.clone()
+        }
+    }
+    decode_json<Packument>(NPM_HOST, body)?
+}
+
+/// An empty message lifts a deprecation.
+priv fn Listed.is_deprecated(l: Listed) -> bool {
+    match l.deprecated {
+        .None => false
+        .Some(.Str(message)) => !message.is_empty()
+        .Some(.Bool(yes)) => yes
+        .Some(_) => true
+    }
+}
+
+priv fn Packument.date(p: Packument, version: str) -> Signal<Dated> {
+    if p.time.get_cloned(version) is .Some(.Str(text)) {
+        let at: Option<std.time.Timestamp> = try std.time.parse_rfc3339(text)
+        if at is .Some(at) { return .Value(Dated { at, origin: .Registry }) }
+    }
+    .Unknown(NO_RELEASE_DATE)
+}
+
+/// Every version the registry lists, sorted as text.
+pub fn package_releases(name: str) -> Vec<Release> needs { Fetch } fails { SourceError } {
+    let document = packument(name)?
+    let found: Vec<Release> = []
+    document.versions.for_each { version, listed =>
+        found.push(Release {
+            version: version.clone(), pin: listed.dist.integrity.clone(),
+            date: .Some(document.date(version)), withdrawn: listed.is_deprecated(),
+        })
+    }
+    found
+}
+
+/// The date of a version that is not listed: the registry keeps that of an unpublished one. The
+/// document is read again, from the cache.
+pub fn package_date(name: str, version: str) -> Signal<Dated> needs { Fetch } {
+    let document = packument(name) catch { why => return .Unknown(why.text()) }
+    document.date(version)
+}
+
+// Where a project takes its packages from.
+
+/// Why the project at `root` takes `name` from elsewhere than the public registry, if so. A file
+/// that is there and cannot be read may say so.
+pub fn package_routed(root: str, name: str) -> Option<str> needs { std.sys.Fs } {
+    if routed_by_files(root, name) catch { Refused { .. } => true } { .Some(NOT_NPM) } else { .None }
+}
+
+priv fn routed_by_files(root: str, name: str) -> bool needs { std.sys.Fs } fails { Refused } {
+    // By `""` or a scope: whether every registry named for it is the public one.
+    let npmrc: std.BTreeMap<str, bool> = std.BTreeMap.new()
+    let workspace: std.BTreeMap<str, bool> = std.BTreeMap.new()
+    let project = ""
+    let catalog: Vec<(str, str)> = []
+    if project_file(root, ".npmrc")? is .Some(text) { project = read_npmrc(text, mut npmrc) }
+    if project_file(root, "pnpm-workspace.yaml")? is .Some(text) { read_workspace(text, mut workspace, mut catalog)? }
+    if project_file(root, "package.json")? is .Some(text) {
+        if package_json_routes(text, name)? { return true }
+    }
+    if (catalog.any { one => spec_routes(one.0, one.1, name) }) { return true }
+    let scope = if name.contains("/") { name.split("/")[0].clone() } else { "" }
+    // npm gives a name without a registry of its own that of the `scope` setting, pnpm the default one.
+    let shared = (npmrc.get_cloned("") ?? true) && (npmrc.get_cloned(project) ?? true)
+    let own: Option<bool> = if scope.is_empty() { .None } else { npmrc.get_cloned(scope) }
+    if !(own ?? shared) { return true }
+    (workspace.get_cloned(scope) ?? workspace.get_cloned("") ?? true) == false
+}
+
+/// `.None` when there is no such file.
+priv fn project_file(root: str, file: str) -> Option<str> needs { std.sys.Fs } fails { Refused } {
+    let text = read_text(std.path.join(root, file), MAX_BYTES) catch {
+        Refused { why } => fail Refused { why }
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound { return .None }
+            fail Refused { why: kind.message() }
+        }
+    }
+    .Some(text)
+}
+
+/// Whether `url` is on the public registry, strictly by host. Read by hand and strictly: a URL
+/// that parsers could disagree on is not.
+priv fn is_public(url: str) -> bool {
+    let rest: str = if url.starts_with("https://") {
+        url[8..].clone()
+    } else if url.starts_with("http://") {
+        url[7..].clone()
+    } else {
+        return false
+    }
+    if !made_of(rest, "-._~:/?#@!$&'()*+,;=%") { return false }
+    let end: u64 = 0
+    while end < rest.len() && rest.byte(end) != '/' && rest.byte(end) != '?' && rest.byte(end) != '#' { end += 1 }
+    let authority = rest[..end].clone()
+    let users = authority.split("@")
+    let parts = users[users.len() - 1].split(":")
+    // Whatever the port says, the host is the public one.
+    parts.len() <= 2 && std.text.eq_ignore_ascii_case(parts[0], NPM_HOST)
+}
+
+/// Adds the registries, and returns the `scope` setting, empty without one.
+priv fn read_npmrc(text: str, mut registries: std.BTreeMap<str, bool>) -> str {
+    let project = ""
+    for line in without_bom(text).replace("\r", "\n").split("\n") {
+        // What follows a section is in it, and npm reads none.
+        if trim_spaces(line).starts_with("[") { break }
+        let parts = line.split("=")
+        if parts.len() < 2 { continue }
+        let key = std.text.trim_matches(trim_spaces(parts[0]), "\"'")
+        let rest = line[parts[0].len() + 1..].clone()
+        let value = std.text.trim_matches(trim_spaces(rest), "\"'")
+        if key == "scope" {
+            project = if value.is_empty() || value.starts_with("@") { value } else { "@$value" }
+            continue
+        }
+        let scope = if key == "registry" {
+            ""
+        } else if key.starts_with("@") && key.ends_with(":registry") {
+            key[..key.len() - ":registry".len()].clone()
+        } else {
+            continue
+        }
+        registries.insert(scope, is_public(value))
+    }
+    project
+}
+
+/// What any of them routes elsewhere stays elsewhere.
+priv fn route(mut registries: std.BTreeMap<str, bool>, scope: str, url: str) {
+    let key = if scope == "@" || scope == "default" { "" } else { scope.clone() }
+    let public = (registries.get_cloned(key) ?? true) && is_public(url)
+    registries.insert(key, public)
+}
+
+/// The keys and values of a map, aliases followed. A merge key is refused: what it brings in
+/// would not be seen.
+priv fn yaml_pairs(doc: yaml.Doc, map: yaml.NodeId) -> Vec<(yaml.NodeId, yaml.NodeId)> fails { Refused } {
+    let out: Vec<(yaml.NodeId, yaml.NodeId)> = []
+    let at = doc.first_child(map)
+    while at is .Some(key) {
+        let .Some(value) = doc.next_child(map, key) else { break }
+        let .Some(name) = doc.resolve(key) else { fail Refused { why: "unknown alias" } }
+        let .Some(target) = doc.resolve(value) else { fail Refused { why: "unknown alias" } }
+        if doc.as_str(name) == .Some("<<") { fail Refused { why: "merge keys are not read" } }
+        out.push((name, target))
+        at = doc.next_child(map, value)
+    }
+    out
+}
+
+/// A URL or a scope. `.None` for an empty value; anything but a scalar is refused.
+priv fn yaml_text(doc: yaml.Doc, id: yaml.NodeId) -> Option<str> fails { Refused } {
+    if doc.is_null(id) { return .None }
+    let .Some(text) = doc.as_str(id) else { fail Refused { why: "not a text" } }
+    .Some(text)
+}
+
+/// The specs a `catalog:` dependency stands for.
+priv fn add_catalog(doc: yaml.Doc, map: yaml.NodeId, mut catalog: Vec<(str, str)>) fails { Refused } {
+    if doc.is_null(map) { return }
+    if !(doc.kind(map) is .Map) { fail Refused { why: "a catalog is not a map" } }
+    for (name, spec) in yaml_pairs(doc, map)? {
+        let .Some(name) = doc.as_str(name) else { fail Refused { why: "not a text" } }
+        if yaml_text(doc, spec)? is .Some(text) { catalog.push((name, text)) }
+    }
+}
+
+/// The `registry` and `registries` of a `pnpm-workspace.yaml`. The latter maps a scope or
+/// `default` to a URL, or a URL to the `scopes` it serves, `@` being the default.
+priv fn read_workspace(text: str, mut registries: std.BTreeMap<str, bool>, mut catalog: Vec<(str, str)>)
+    fails { Refused }
+{
+    let options = yaml.Options { allow_duplicate_keys: false, validate_aliases: true, documents: .Stream }
+    let doc = yaml.Doc.parse(text, options) catch { yaml.Error { msg, .. } => fail Refused { why: msg.clone() } }
+    expands(doc, text) catch { YamlError { message, .. } => fail Refused { why: message.clone() } }
+    for i in 0..doc.doc_count() {
+        let .Some(top) = doc.doc_root(i) else { continue }
+        let .Some(root) = doc.resolve(top) else { fail Refused { why: "unknown alias" } }
+        if doc.is_null(root) { continue }
+        if !(doc.kind(root) is .Map) { fail Refused { why: "not a map" } }
+        for (key, value) in yaml_pairs(doc, root)? {
+            let .Some(field) = doc.as_str(key) else { fail Refused { why: "not a text" } }
+            if field == "registry" && yaml_text(doc, value)? is .Some(url) {
+                route(mut registries, "", url)
+            }
+            if field == "catalog" { add_catalog(doc, value, mut catalog)? }
+            if field == "catalogs" && !doc.is_null(value) {
+                if !(doc.kind(value) is .Map) { fail Refused { why: "`catalogs` is not a map" } }
+                for (_, one) in yaml_pairs(doc, value)? { add_catalog(doc, one, mut catalog)? }
+            }
+            if field != "registries" || doc.is_null(value) { continue }
+            if !(doc.kind(value) is .Map) { fail Refused { why: "`registries` is not a map" } }
+            for (name, served) in yaml_pairs(doc, value)? {
+                let .Some(name) = doc.as_str(name) else { fail Refused { why: "not a text" } }
+                if doc.kind(served) is .Scalar {
+                    if yaml_text(doc, served)? is .Some(url) { route(mut registries, name, url) }
+                    continue
+                }
+                if !(doc.kind(served) is .Map) { continue }
+                for (field, scopes) in yaml_pairs(doc, served)? {
+                    if doc.as_str(field) != .Some("scopes") || !(doc.kind(scopes) is .Seq) { continue }
+                    let at = doc.first_child(scopes)
+                    while at is .Some(item) {
+                        let .Some(scope) = doc.resolve(item) else { fail Refused { why: "unknown alias" } }
+                        if doc.kind(scope) is .Scalar && yaml_text(doc, scope)? is .Some(scope) {
+                            route(mut registries, scope, name)
+                        }
+                        at = doc.next_child(scopes, item)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// `peerDependencies` are asked of the host, not installed.
+@derive(std.Json)
+struct PackageJson {
+    dependencies: std.BTreeMap<str, str> = std.BTreeMap.new()
+    @std.Json(rename: "devDependencies")
+    dev: std.BTreeMap<str, str> = std.BTreeMap.new()
+    @std.Json(rename: "optionalDependencies")
+    optional: std.BTreeMap<str, str> = std.BTreeMap.new()
+}
+
+/// Whether what is installed under `name` is not the registry package of that name: the project's
+/// own code, an alias of another, or from elsewhere.
+priv fn package_json_routes(text: str, name: str) -> bool fails { Refused } {
+    // npm accepts a byte order mark.
+    let manifest = std.json.decode<PackageJson>(without_bom(text)) catch {
+        std.json.Bad { .. } => fail Refused { why: "package.json cannot be read" }
+    }
+    for specs in [manifest.dependencies, manifest.dev, manifest.optional] {
+        for key in specs.keys_cloned() {
+            if spec_routes(key, specs.get_cloned(key) ?? "", name) { return true }
+        }
+    }
+    false
+}
+
+/// Whether the dependency `key: spec` does so for `name`.
+priv fn spec_routes(key: str, written: str, name: str) -> bool {
+    let target: str = key.clone()
+    let spec = trim_spaces(written)
+    if spec.starts_with("npm:") {
+        let alias = spec[4..].clone()
+        // The first `@` of a scoped name is its own.
+        let parts = alias.split("@")
+        let own: u64 = if alias.starts_with("@") { 2 } else { 1 }
+        if parts.len() > own {
+            let end = if own == 2 { parts[1].len() + 1 } else { parts[0].len() }
+            target = alias[..end].clone()
+            spec = alias[end + 1..].clone()
+        } else {
+            target = alias
+            spec = ""
+        }
+    }
+    // The project's own code is installed under its key, whatever it names.
+    if spec.starts_with("workspace:") { return key == name }
+    let path: Option<str> = if spec.starts_with("file:") || spec.starts_with("link:") {
+        .Some(spec[5..].clone())
+    } else if spec.starts_with("portal:") {
+        .Some(spec[7..].clone())
+    } else if spec.starts_with(".") || (!spec.contains(":") && !spec.contains("/") && is_archive(spec)) || spec.starts_with("/") || spec.starts_with("~/") {
+        .Some(spec.clone())
+    } else {
+        .None
+    }
+    if path is .Some(path) && stays_inside(path) { return key == name }
+    // Git, a URL, a `user/repository` shorthand or another protocol.
+    let elsewhere = path.is_some()
+        || (!spec.starts_with("catalog:") && (spec.contains(":") || spec.contains("/")))
+    if target == name { elsewhere } else { key == name }
+}
+
+/// npm takes `foo-1.0.0.tgz` for a file.
+priv fn is_archive(spec: str) -> bool {
+    let lower = std.text.ascii_lower_str(spec)
+    lower.ends_with(".tgz") || lower.ends_with(".tar.gz") || lower.ends_with(".tar")
+}
+
+/// Whether `path`, from the root of the project, stays inside it.
+priv fn stays_inside(path: str) -> bool {
+    if path.starts_with("/") { return false }
+    let depth: u64 = 0
+    for part in path.split("/") {
+        if part == "~" { return false }
+        if part == ".." {
+            if depth == 0 { return false }
+            depth -= 1
+        } else if !part.is_empty() && part != "." {
+            depth += 1
+        }
+    }
+    true
+}

@@ -1,0 +1,122 @@
+/// What every source shares: asking for JSON, and why there is no answer.
+namespace taka
+
+/// For an answer kept whole in memory as values. The largest known one, the CISA KEV catalogue,
+/// is about 2 MB.
+const MAX_JSON: u64 = 8_388_608
+
+/// Why a source could not answer.
+@derive(Eq, Show)
+pub enum SourceError {
+    Unreachable { text: str }
+    AuthRequired
+    NotFound
+    Throttled { text: str }
+    Unexpected { text: str }
+}
+
+/// As the report says it.
+pub fn SourceError.text(e: SourceError) -> str {
+    match e {
+        .AuthRequired => "authentication required"
+        .NotFound => "not found"
+        .Unreachable(text) | .Throttled(text) | .Unexpected(text) => text.clone()
+    }
+}
+
+pub fn host_of(url: str) -> str {
+    let parsed: Option<std.url.Url> = try std.url.parse(url)
+    match parsed {
+        .Some(u) => u.host.clone()
+        .None => url.clone()
+    }
+}
+
+pub fn transport_error(host: str, error: FetchError) -> SourceError {
+    match error {
+        .Offline => .Unreachable(OFFLINE_MISS)
+        .TooLarge => .Unexpected("$host: response larger than 32 MiB")
+        .Timeout => .Unreachable("$host unreachable: timed out")
+        .Transport(cause) => .Unreachable("$host unreachable: $cause")
+    }
+}
+
+/// The response itself when it succeeded.
+pub fn ok_status(host: str, move response: Response) -> Response fails { SourceError } {
+    match response.status {
+        401 | 403 => fail .AuthRequired
+        404 => fail .NotFound
+        429 => fail .Throttled("$host throttled the request")
+        status if status < 200 || status > 299 => fail .Unexpected("$host: unexpected status $status")
+        _ => {}
+    }
+    response
+}
+
+/// The body of a successful answer.
+pub fn ask(req: Request) -> Vec<u8> needs { Fetch } fails { SourceError } {
+    let host = host_of(req.url)
+    let response = Fetch.send(req) catch { e => fail transport_error(host, e) }
+    ok_status(host, move response)?.body.clone()
+}
+
+/// JSON in the shape of `T`. Any other shape is no answer.
+pub fn decode_json<T: std.Json>(host: str, body: [u8]) -> T fails { SourceError } {
+    std.json.decode_bytes<T>(body) catch {
+        std.json.Bad { at, field, expected, found } => {
+            let why = std.json.Bad { at, field, expected, found }.format()
+            fail .Unexpected("$host: invalid JSON: $why")
+        }
+    }
+}
+
+/// The JSON a successful answer holds, in the shape of `T`.
+pub fn ask_json<T: std.Json>(req: Request) -> T needs { Fetch } fails { SourceError } {
+    let body = ask(req)?
+    small_json<T>(host_of(req.url), body)?
+}
+
+/// `decode_json` for what is never large.
+pub fn small_json<T: std.Json>(host: str, body: [u8]) -> T fails { SourceError } {
+    if body.len() > MAX_JSON { fail .Unexpected("$host: response larger than 8 MiB") }
+    decode_json<T>(host, body)?
+}
+
+/// Whether one link of a `Link` header leads to the next page: `rel=next`, quoted or not, alone or not.
+pub fn is_next(link: str) -> bool {
+    for part in std.text.ascii_lower_str(link).split(";") {
+        let pair = part.split("=")
+        if pair.len() != 2 || pair[0].trim() != "rel" { continue }
+        if (std.text.trim_matches(pair[1], " \t\"").split(" ").any { one => one == "next" }) { return true }
+    }
+    false
+}
+
+/// The URL of the next page of a listing, refused when it leaves `base`.
+pub fn next_page(base: str, headers: [(str, str)]) -> Option<str> fails { SourceError } {
+    let .Some(link) = header(headers, "link") else { return .None }
+    for one in link.replace(", <", ",<").split(",<") {
+        if !is_next(one) { continue }
+        let target = one.clone()
+        while target.starts_with("<") { target = target[1..].clone() }
+        let end: Option<u64> = try target.find(">")
+        if end is .Some(i) {
+            let next = target[..i].clone()
+            if next.starts_with("/") { return .Some("$base$next") }
+            if next.starts_with("$base/") { return .Some(next) }
+        }
+        fail .Unexpected("${host_of(base)}: unusable next page link")
+    }
+    .None
+}
+
+/// Whether `s` is not empty and holds only ASCII letters, digits and `extra`: what comes from a
+/// file or a source and goes into a URL.
+pub fn made_of(s: str, extra: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let plain = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        if !plain && std.bytes.find_byte_opt(extra, b).is_none() { return false }
+    }
+    !s.is_empty()
+}

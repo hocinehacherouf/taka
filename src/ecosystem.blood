@@ -1,0 +1,228 @@
+/// What differs from one ecosystem to another.
+namespace taka
+
+/// The name OSV gives the ecosystem, for one whose packages have a name and an exact version. Its
+/// registry can withdraw a version.
+pub fn Ecosystem.osv_name(e: Ecosystem) -> Option<str> {
+    match e {
+        .Cargo => .Some("crates.io")
+        .Npm => .Some("npm")
+        .Pypi => .Some("PyPI")
+        .Docker | .GithubActions => .None
+    }
+}
+
+/// Whether two spellings name one package.
+pub fn Ecosystem.same_name(e: Ecosystem, a: str, b: str) -> bool {
+    match e {
+        .Cargo => crate_key(a) == crate_key(b)
+        .Pypi => python_key(a) == python_key(b)
+        .GithubActions => std.text.eq_ignore_ascii_case(a, b)
+        .Docker | .Npm => a == b
+    }
+}
+
+/// A dependency named on the command line. `.None` when `arg` is not one.
+pub fn Ecosystem.parse_arg(e: Ecosystem, arg: str) -> Option<Dependency> {
+    match e {
+        .Docker => image_of_arg(arg)
+        .GithubActions => action_of(arg)
+        .Cargo => crate_of(arg)
+        .Npm => package_of(arg)
+        .Pypi => python_of(arg)
+    }
+}
+
+/// What `parse_arg` expects.
+pub fn Ecosystem.form(e: Ecosystem) -> str {
+    match e {
+        .Docker => "an image such as `nginx:1.27`"
+        .GithubActions => "`owner/repo@ref`"
+        .Cargo => "a crate such as `serde@1.0.200`"
+        .Npm => "a package such as `@scope/name@1.2.3`"
+        .Pypi => "a package such as `requests==2.32.0`"
+    }
+}
+
+/// Why the settings of the project at `root` take `name` from elsewhere than the public registry.
+pub fn Ecosystem.routed(e: Ecosystem, root: str, name: str) -> Option<str> needs { std.sys.Fs } {
+    match e {
+        // An image names its registry itself. An action can be one of a private GitHub server, by
+        // `github.api_url`: its name still goes to OSV, as in the Rust version.
+        .Docker | .GithubActions => .None
+        .Cargo => crate_routed(root, name)
+        .Npm => package_routed(root, name)
+        .Pypi => python_routed(root, name)
+    }
+}
+
+/// Whether the ecosystem reads the file at `path`, relative to the scanned root.
+pub fn Ecosystem.reads_file(e: Ecosystem, path: str) -> bool {
+    match e {
+        .Docker => is_docker_file(path)
+        .GithubActions => is_actions_file(path)
+        .Cargo => is_cargo_file(path)
+        .Npm => is_npm_file(path)
+        .Pypi => is_pypi_file(path)
+    }
+}
+
+/// The largest size of the file at `path` that is read.
+pub fn Ecosystem.max_bytes(e: Ecosystem, path: str) -> u64 {
+    match e {
+        .Cargo => if file_name(path) == "Cargo.lock" { MAX_LOCKFILE_BYTES } else { MAX_BYTES }
+        .Npm => npm_file_bytes(path)
+        .Pypi => if file_name(path) == "uv.lock" { MAX_LOCKFILE_BYTES } else { MAX_BYTES }
+        .Docker | .GithubActions => MAX_BYTES
+    }
+}
+
+/// What `files` declare: every file of the repository that the ecosystem reads, in the order of their
+/// paths. It sees them all at once, as a lock file or settings speak for the manifests beside them.
+pub fn Ecosystem.dependencies_in(e: Ecosystem, files: [RepoFile]) -> Found {
+    match e {
+        .Docker => images_in(files)
+        .GithubActions => actions_in(files)
+        .Cargo => crates_in(files)
+        .Npm => npm_in(files)
+        .Pypi => python_in(files)
+    }
+}
+
+/// Why what is in use is not the package of its name that `releases` lists, if so.
+pub fn Ecosystem.listed_as_another(e: Ecosystem, dep: Dependency, releases: [Release]) -> Option<str> {
+    match e {
+        .Cargo => crate_listed_as_another(dep, releases)
+        .Docker | .GithubActions | .Npm | .Pypi => .None
+    }
+}
+
+/// Every known version.
+pub fn Ecosystem.releases(e: Ecosystem, dep: Dependency) -> Vec<Release>
+    needs { Access, Fetch }
+    fails { SourceError }
+{
+    match e {
+        .Docker => docker_releases(dep.name)?
+        .GithubActions => action_tags(dep.name)?
+        .Cargo => crate_releases(dep.name, if dep.locked is .Some(entry) { entry.rust.clone() } else { .None })?
+        .Npm => package_releases(dep.name)?
+        .Pypi => python_releases(dep.name)?
+    }
+}
+
+/// Whether the listing gives the dates. Then a version it lacks has none.
+pub fn Ecosystem.lists_dates(e: Ecosystem) -> bool {
+    e.osv_name().is_some()
+}
+
+/// Asks for the date of one version that the listing does not date, or does not hold.
+pub fn Ecosystem.ask_date(e: Ecosystem, dep: Dependency, version: str, now: std.time.Timestamp) -> Signal<Dated>
+    needs { Access, Fetch }
+{
+    match e {
+        .Docker => docker_date(dep.name, version, now)
+        .GithubActions => action_date(dep.name, version)
+        .Npm => package_date(dep.name, version)
+        .Cargo | .Pypi => .Unknown(NO_RELEASE_DATE)
+    }
+}
+
+/// The digest or commit `version` points to now.
+pub fn Ecosystem.pin_of(e: Ecosystem, dep: Dependency, version: str) -> Signal<str> needs { Access, Fetch } {
+    match e {
+        .Docker => docker_pin(dep.name, version)
+        .GithubActions => action_pin(dep.name, version)
+        .Cargo | .Npm | .Pypi => .NotApplicable
+    }
+}
+
+/// Whether the version in use can be proposed again with a first or a new pin.
+pub fn Ecosystem.repins(e: Ecosystem, dep: Dependency, releases: [Release]) -> bool {
+    match e {
+        // A tag can be pushed again. A digest that only a lock file holds is not rewritten.
+        .Docker => dep.pin.is_none() || (dep.pin_source == .Some(PinSource.Inline) && dep.version.is_some())
+        // A branch has no pin to propose, and a tag that left its pin is the `moved_tag` fact.
+        .GithubActions => dep.pin.is_none() && (releases.any { r => r.version == (dep.version ?? "") })
+        .Cargo | .Npm | .Pypi => false
+    }
+}
+
+/// `line` with the reference of `dep` replaced by `version` and, when given, `pin`.
+pub fn Ecosystem.rewrite(e: Ecosystem, dep: Dependency, line: str, version: str, pin: Option<str>) -> str fails { Refused } {
+    let unwritten = match e {
+        .Docker => return image_rewrite(dep.raw, line, version, pin)?
+        .GithubActions => return action_rewrite(dep.raw, line, version, pin)?
+        // An entry that declarations cover is written with its lock file.
+        .Cargo => if dep.pin_source == .Some(PinSource.Lockfile) {
+            "no manifest that was read declares it"
+        } else {
+            "no lockfile: taka changes a requirement only together with one"
+        }
+        .Npm => "taka does not write ${npm_file_of(dep)} yet"
+        .Pypi => "taka does not write ${if dep.pin_source == .Some(PinSource.Lockfile) {
+            "uv.lock"
+        } else if dep.location is .Some(at) {
+            file_name(at.path)
+        } else {
+            "this file"
+        }} yet"
+    }
+    fail Refused { why: unwritten }
+}
+
+/// Whether what the project declares for `dep` admits `version`.
+pub fn Ecosystem.admits(e: Ecosystem, dep: Dependency, version: str) -> bool {
+    match e {
+        .Cargo => crate_admits(dep, version)
+        .Docker | .GithubActions | .Npm | .Pypi => true
+    }
+}
+
+/// What the file at `path` declares by itself, without what the files beside it say of that.
+pub fn Ecosystem.declared_alone(e: Ecosystem, path: str, text: str) -> Vec<Dependency> fails { Refused } {
+    if e is .Cargo { return crates_alone(path, text)? }
+    let found = e.dependencies_in([RepoFile { path: path.clone(), text: .Ok(text.clone()) }])
+    if !found.errors.is_empty() { fail Refused { why: found.errors[0].message.clone() } }
+    found.dependencies.clone()
+}
+
+/// The version to match with advisories. `.None` when it is not known.
+pub fn Ecosystem.exact_version(e: Ecosystem, dep: Dependency, releases: [Release]) -> Option<str> {
+    if e is .GithubActions { return action_exact_version(dep, releases) }
+    let .Some(version) = dep.version else { return .None }
+    if e.reads(version) { .Some(version.clone()) } else { .None }
+}
+
+/// pinned, moved_tag, eol and archived.
+pub fn Ecosystem.current_facts(e: Ecosystem, dep: Dependency, releases: [Release], now: std.time.Timestamp)
+    -> Map<Key, Fact>
+    needs { Access, Fetch }
+{
+    let facts: Map<Key, Fact> = Map.new()
+    facts.insert(.Pinned, .Bool(dep.pin.is_some()))
+    for key in [Key.MovedTag, .Eol, .Archived] { facts.insert(key, .NotApplicable) }
+    if e is .Docker { facts.insert(.Eol, docker_eol(dep.name, dep.version, now)) }
+    if e is .GithubActions {
+        facts.insert(.MovedTag, action_moved_tag(dep, releases))
+        facts.insert(.Archived, action_archived(dep.name))
+    }
+    facts
+}
+
+/// Those of every version: the caller matches them.
+pub fn Ecosystem.advisories(e: Ecosystem, dep: Dependency) -> Signal<Vec<Advisory>>
+    needs { Access, Fetch, std.Log }
+{
+    match e {
+        .Docker => .NotAssessed
+        .GithubActions => {
+            let all = action_advisories(dep) catch { why => return .Unknown(why.text()) }
+            .Value(all)
+        }
+        _ => {
+            let all = advisories_of(e, dep.name) catch { why => return .Unknown(why.text()) }
+            .Value(all)
+        }
+    }
+}

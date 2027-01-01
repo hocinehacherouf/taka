@@ -1,0 +1,55 @@
+namespace taka
+
+priv layer Registry(move body: str): Fetch {
+    fn send(_req: Request) -> Response fails { FetchError } {
+        Response { status: 200, headers: [], body: std.bytes.of_str(body) }
+    }
+}
+
+priv fn listed(body: str) -> Option<u64> {
+    provide { Registry(body.clone()) } {
+        let found: Option<Vec<Release>> = try package_releases("a")
+        if found is .Some(all) { .Some(all.len()) } else { .None }
+    }
+}
+
+test "a document of another shape is no answer, not an empty or clean one" {
+    assert listed("{\"versions\": {}}") == .Some(0)
+    for body in [
+        "{}", "[]", "{\"versions\": null}", "{\"versions\": []}", "{\"versions\": {\"1.0.0\": null}}",
+        "{\"versions\": {}, \"time\": null}", "{\"versions\": {\"1.0.0\": {\"dist\": {\"integrity\": 1}}}}",
+    ] {
+        assert listed(body) == .None
+    }
+}
+
+// Rust applies a merge key. This one does not, so it must not read past it.
+test "a merge key in the workspace settings keeps every name at home" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/p")?
+        std.sys.write_text("/p/pnpm-workspace.yaml", "x: &x {registry: https://npm.acme.example/}\n<<: *x\n")?
+        assert package_routed("/p", "minimist").is_some()
+    }
+}
+
+test "each way npm and pnpm have to take a name elsewhere" {
+    for (file, text, name, routed) in [
+        (".npmrc", "scope=@acme\n@acme:registry=https://npm.acme.example/", "minimist", true),
+        (".npmrc", "scope=acme\n@acme:registry=https://registry.npmjs.org/", "minimist", false),
+        // pnpm does not read `scope`.
+        (".npmrc", "scope=@a\n@a:registry=https://registry.npmjs.org/\nregistry=https://npm.acme.example/", "minimist", true),
+        (".npmrc", "\"registry\"=https://npm.acme.example/", "minimist", true),
+        (".npmrc", "registry=https://npm.acme.example/\n[x]\nregistry=https://registry.npmjs.org/", "minimist", true),
+        (".npmrc", "a=b\rregistry=https://npm.acme.example/", "minimist", true),
+        ("pnpm-workspace.yaml", "catalog: { minimist: 'npm:@acme/m@1' }", "minimist", true),
+        ("pnpm-workspace.yaml", "catalogs: { old: { minimist: 'github:a/b' } }", "minimist", true),
+        ("pnpm-workspace.yaml", "catalogs: { old: { minimist: ^1 } }", "minimist", false),
+        ("package.json", "{\"dependencies\": {\"minimist\": \"m-1.0.0.tgz\"}}", "minimist", true),
+    ] {
+        provide { std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("/p")?
+            std.sys.write_text("/p/$file", text)?
+            assert package_routed("/p", name).is_some() == routed
+        }
+    }
+}

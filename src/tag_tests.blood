@@ -1,0 +1,44 @@
+namespace taka
+
+priv fn tag_reads(text: str, prefix: str, move parts: Vec<u64>, suffix: str) -> bool {
+    Tag.parse(text) == .Some(Tag { prefix: prefix.clone(), parts: move parts, suffix: suffix.clone() })
+}
+
+test "a tag is a number, then a suffix" {
+    assert tag_reads("v4.1.0", "v", [4, 1, 0], "")
+    assert tag_reads("1.27-alpine", "", [1, 27], "-alpine")
+    assert tag_reads("1.27.0-alpine3.19", "", [1, 27, 0], "-alpine3.19")
+    assert tag_reads("20240101", "", [20240101], "")
+    assert tag_reads("1.", "", [1], ".")
+    let none = ["latest", "stable", "99999999999999999999999", "1.99999999999999999999999", "", "v", "+1"]
+    for text in none { assert Tag.parse(text).is_none() }
+}
+
+/// Whether `to` can replace `from`.
+priv fn tag_follows(to: str, from: str) -> bool {
+    !Ecosystem.Docker.candidates(from, [Release { version: to.clone(), pin: .None, date: .None, withdrawn: false }]).is_empty()
+}
+
+test "a successor has the same format and is newer" {
+    assert tag_follows("2.0-alpine", "1.27-alpine")
+    assert tag_follows("1.28-alpine", "1.27-alpine")
+    let not = ["1.26-alpine", "1.27-alpine", "1.28", "1.28.1-alpine", "1.29-rc1", "1.28-alpine3.19"]
+    for to in not { assert !tag_follows(to, "1.27-alpine") }
+    assert tag_follows("v5", "v4")
+    assert !tag_follows("v4.2.0", "v4")
+    assert !tag_follows("20240807", "3")
+    assert !tag_follows("4", "20240101")
+    assert tag_follows("20240807", "20240101")
+    assert tag_follows("1.10", "1.9")
+    assert tag_follows("1.3.0", "v1.2.3")
+}
+
+test "parts order as a list, and three name a release" {
+    let .Some(short) = Tag.parse("1.2") else { assert false
+        return }
+    let .Some(long) = Tag.parse("1.2.0") else { assert false
+        return }
+    assert Ecosystem.Docker.compare("1.2.0", "1.2") is .Some(.Greater)
+    assert long.is_exact()
+    assert !short.is_exact()
+}

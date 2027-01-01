@@ -1,0 +1,196 @@
+/// Rust crates: the crates.io index, and where a project takes its crates from.
+namespace taka
+
+const INDEX_URL: str = "https://index.crates.io"
+const INDEX_TTL: u64 = 3600
+const NOT_CRATES_IO: str = "not from crates.io"
+
+/// One version of a crate, as its index file lists it.
+@derive(std.Json)
+struct IndexLine {
+    vers: str
+    cksum: str
+    yanked: bool = false
+    pubtime: Option<str>
+    rust_version: Option<str>
+}
+
+pub fn is_crate_name(name: str) -> bool {
+    made_of(name, "-_")
+}
+
+/// Cargo takes `a_b` for the crate `a-b`.
+pub fn crate_key(name: str) -> str {
+    name.replace("_", "-")
+}
+
+/// `serde@1.0.200`.
+pub fn crate_of(arg: str) -> Option<Dependency> {
+    let parts = arg.split("@")
+    if parts.len() != 2 || !is_crate_name(parts[0]) || !Ecosystem.Cargo.reads(parts[1]) { return .None }
+    .Some(Dependency {
+        ecosystem: .Cargo, name: parts[0].clone(), version: .Some(parts[1].clone()), pin: .None,
+        pin_source: .None, raw: arg.clone(), foreign: .None,
+    })
+}
+
+/// Every version of the crate `name`, from the sparse index: no rate limit, unlike the API. What the project's `rust` cannot take is marked.
+pub fn crate_releases(name: str, rust: Option<str>) -> Vec<Release> needs { Fetch } fails { SourceError } {
+    let declared: Option<semver.Version> = if rust is .Some(text) { try semver.Version.parse(text) } else { .None }
+    let found: Vec<Release> = []
+    for line in crate_index(name)? {
+        let (one, date) = index_line(line)?
+        let unusable = crate_too_new(one.rust_version, declared) catch { Refused { why } => .Some("cannot be read: $why") }
+        found.push(Release {
+            version: one.vers.clone(), pin: .Some(one.cksum.clone()), date: .Some(date),
+            withdrawn: one.yanked, unusable,
+        })
+    }
+    found
+}
+
+/// A line of the index file, and the date it gives.
+pub fn index_line(text: str) -> (IndexLine, Signal<Dated>) fails { SourceError } {
+    let one = std.json.decode<IndexLine>(text) catch { std.json.Bad { at, .. } => fail unreadable_line(at) }
+    let date = index_date(one.pubtime)?
+    (one, date)
+}
+
+pub fn unreadable_line(at: u64) -> SourceError { .Unexpected("index.crates.io: a line cannot be read, at byte $at") }
+
+/// The lines of the index file of the crate `name`, one per version.
+pub fn crate_index(name: str) -> Vec<str> needs { Fetch } fails { SourceError } {
+    // The name comes from a file of the scanned repository and goes into a URL.
+    if !is_crate_name(name) { fail .Unexpected("not a crate name") }
+    let name = std.text.ascii_lower_str(name)
+    let prefix = match name.len() {
+        1 | 2 => "${name.len()}"
+        3 => "3/${name[..1]}"
+        _ => "${name[..2]}/${name[2..4]}"
+    }
+    let body = ask(Request { url: "$INDEX_URL/$prefix/$name", ttl: INDEX_TTL })?
+    let text = body.to_str() catch { std.Malformed { .. } => fail .Unexpected("index.crates.io: not valid UTF-8") }
+    [line.clone() for line in text.split("\n") if !line.is_empty()]
+}
+
+/// Why a version with this `rust-version` is too new for the project, if so.
+pub fn crate_too_new(needs: Option<str>, declared: Option<semver.Version>) -> Option<str> fails { Refused } {
+    let .Some(text) = needs else { return .None }
+    let .Some(old) = declared else { return .None }
+    let new = crate_rust(text)?
+    if !(new > old) { return .None }
+    .Some("needs Rust ${short_rust(new)}, more than the ${short_rust(old)} a manifest declares")
+}
+
+priv fn short_rust(v: semver.Version) -> str { if v.patch == 0 { "${v.major}.${v.minor}" } else { v.to_str() } }
+
+priv fn index_date(pubtime: Option<str>) -> Signal<Dated> fails { SourceError } {
+    let .Some(text) = pubtime else { return .Unknown(NO_RELEASE_DATE) }
+    let at = std.time.parse_rfc3339(text) catch {
+        std.Malformed { .. } => fail .Unexpected("index.crates.io: a date cannot be read")
+    }
+    .Value(Dated { at, origin: .Registry })
+}
+
+/// Why what `Cargo.lock` holds is not the crate of its name that `releases` lists, if so.
+pub fn crate_listed_as_another(dep: Dependency, releases: [Release]) -> Option<str> {
+    if dep.pin_source != .Some(.Lockfile) { return .None }
+    let version = dep.version.clone()?
+    for release in releases {
+        if release.version != version { continue }
+        if release.pin == dep.pin { return .None }
+        return .Some("the checksum in Cargo.lock is not that of crates.io")
+    }
+    .None
+}
+
+/// Why the project at `root` takes the crate `name` from elsewhere than crates.io, if so. What
+/// cannot be read may say so.
+pub fn crate_routed(root: str, name: str) -> Option<str> needs { std.sys.Fs } {
+    for file in [".cargo/config.toml", ".cargo/config", "Cargo.toml"] {
+        let text = settings_text(root, file) catch {
+            NotFound {} => continue
+            Refused { .. } => return .Some(NOT_CRATES_IO)
+        }
+        let doc = toml.parse(text) catch { toml.Error { .. } => return .Some(NOT_CRATES_IO) }
+        let elsewhere = if file == "Cargo.toml" { manifest_routes(doc, name) } else { config_routes(doc, name) }
+        if elsewhere { return .Some(NOT_CRATES_IO) }
+    }
+    .None
+}
+
+priv fn settings_text(root: str, file: str) -> str needs { std.sys.Fs } fails { NotFound, Refused } {
+    let text = read_text(std.path.join(root, file), MAX_BYTES) catch {
+        Refused { why } => fail Refused { why }
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound { fail NotFound {} }
+            fail Refused { why: kind.message() }
+        }
+    }
+    if file.starts_with(".cargo/") {
+        let dir = std.sys.Fs.lstat(std.path.join(root, ".cargo")) catch {
+            std.sys.IoError { kind, .. } => fail Refused { why: kind.message() }
+        }
+        // A scan does not go through a linked directory.
+        if dir.kind is .Symlink { fail Refused { why: "symlinks are not followed" } }
+    }
+    text
+}
+
+priv fn config_routes(doc: toml.Value, name: str) -> bool {
+    // `paths` overrides crates, and an included file, which taka does not read, could do any of it.
+    if doc.get("paths").is_some() || doc.get("include").is_some() { return true }
+    // Any key: `registry`, `directory` or `local-registry` move it as `replace-with` does.
+    if doc.get("source") is .Some(source) && source.get("crates-io").is_some() { return true }
+    patches(doc, name)
+}
+
+priv fn manifest_routes(doc: toml.Value, name: str) -> bool {
+    if patches(doc, name) { return true }
+    let places: Vec<toml.Value> = [doc.clone()]
+    if doc.get("workspace") is .Some(workspace) { places.push(workspace) }
+    if doc.get("target") is .Some(targets) {
+        if !(targets is .Table(_)) { return true }
+        for target in entries_of(.Some(targets)) { places.push(target.value.clone()) }
+    }
+    for place in places {
+        if !(place is .Table(_)) { return true }
+        for kind in ["dependencies", "dev-dependencies", "dev_dependencies", "build-dependencies", "build_dependencies"] {
+            let table = place.get(kind)
+            // Cargo refuses a manifest of that shape: it says nothing taka can trust.
+            if table is .Some(t) && !(t is .Table(_)) { return true }
+            for entry in entries_of(table) {
+                if names(entry, name) && from_elsewhere(entry.value) { return true }
+            }
+        }
+    }
+    false
+}
+
+/// Whether a `[patch]`, whatever source it is of, or a `[replace]` names the crate.
+priv fn patches(doc: toml.Value, name: str) -> bool {
+    for source in entries_of(doc.get("patch")) {
+        if (entries_of(.Some(source.value.clone())).any { entry => names(entry, name) }) { return true }
+    }
+    entries_of(doc.get("replace")).any { entry => names(entry, name) }
+}
+
+priv fn entries_of(table: Option<toml.Value>) -> Vec<toml.Entry> {
+    if table is .Some(.Table(entries)) { entries.clone() } else { [] }
+}
+
+priv fn names(entry: toml.Entry, name: str) -> bool {
+    // A `[replace]` key is `name:version`, maybe after a `url#`.
+    let after = entry.key.split("#")
+    let key = after[after.len() - 1].split(":")[0].split("@")[0].clone()
+    let named = entry.value.get_str("package") ?? key
+    crate_key(named) == crate_key(name)
+}
+
+priv fn from_elsewhere(spec: toml.Value) -> bool {
+    for field in ["path", "git", "registry-index"] {
+        if spec.get(field).is_some() { return true }
+    }
+    // `crates-io` is the name cargo gives crates.io itself.
+    spec.get("registry").is_some() && spec.get_str("registry") != .Some("crates-io")
+}

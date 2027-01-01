@@ -1,0 +1,322 @@
+/// Writes the edits of a plan. The plan is not trusted.
+namespace taka
+
+const MAX_PLAN_BYTES: u64 = 33_554_432
+
+@derive(std.Json)
+struct PlanFile {
+    schema_version: u64
+    command: str
+    plan: Option<Plan>
+}
+
+/// The report of `apply`.
+@derive(std.Json)
+pub struct Applied {
+    pub schema_version: u64 = SCHEMA_VERSION
+    pub command: str = "apply"
+    /// RFC 3339.
+    pub generated_at: str
+    pub applied: Vec<Edit> = []
+    pub skipped: Vec<Skipped> = []
+    /// The files written when a failure left the others as they were.
+    @std.Json(omit_empty)
+    pub written: Vec<str> = []
+    pub errors: Vec<ReportError> = []
+}
+
+/// A rename that failed after others.
+struct HalfWritten {
+    why: str
+    written: Vec<str>
+}
+
+/// The plan in the file at `path`, which `plan --out` wrote.
+pub fn read_plan(path: str) -> Plan needs { std.sys.Fs } fails { Refused } {
+    let named = "cannot read the plan $path"
+    let text = read_text(path, MAX_PLAN_BYTES) catch {
+        Refused { why } => fail Refused { why: "$named: $why" }
+        std.sys.IoError { kind, .. } => fail Refused { why: "$named: ${kind.message()}" }
+    }
+    let file = std.json.decode<PlanFile>(text) catch {
+        std.json.Bad { at, .. } => fail Refused { why: "$named: invalid JSON: not a plan, at byte $at" }
+    }
+    if file.schema_version != SCHEMA_VERSION {
+        fail Refused { why: "$named: schema_version ${file.schema_version} is not $SCHEMA_VERSION" }
+    }
+    if file.command == "plan" && file.plan is .Some(plan) { return plan.clone() }
+    fail Refused { why: "$named: not the report of `taka plan`" }
+}
+
+/// Writes the edits of the plan in `file` under `root`, or nothing: only a rename that fails after another
+/// leaves files written.
+pub fn apply(root: str, file: str, config: Config, now: std.time.Timestamp) -> Applied needs { std.sys.Fs } {
+    let report = Applied { generated_at: std.time.format_rfc3339(now) }
+    let plan = read_plan(file) catch {
+        e => {
+            report.errors.push(ReportError { scope: "plan", message: e.why.clone() })
+            return report
+        }
+    }
+    report.skipped = plan.skipped.clone()
+    try {
+        let changes = plan.changes(root, config, now)?
+        write_all(root, plan.files, enabled_in(config), changes)?
+        report.applied = plan.edits.clone()
+    } catch {
+        Refused { why } => report.errors.push(ReportError { scope: "plan", message: why })
+        HalfWritten { why, written } => {
+            report.errors.push(ReportError { scope: "plan", message: why })
+            for edit in plan.edits {
+                if (edit.files().all { path => written.contains(path) }) { report.applied.push(edit.clone()) }
+            }
+            report.written = written
+        }
+    }
+    report
+}
+
+pub fn Applied.json(a: Applied) -> str {
+    "${escape_hidden(pretty_json(a))}\n"
+}
+
+/// The files that the plan changes and their new text, once every check has passed.
+priv fn Plan.changes(plan: Plan, root: str, config: Config, now: std.time.Timestamp) -> Vec<(str, str)>
+    needs { std.sys.Fs }
+    fails { Refused }
+{
+    let expires = std.time.parse_rfc3339(plan.expires_at) catch {
+        std.Malformed { .. } => fail Refused { why: "the plan has no readable `expires_at`" }
+    }
+    let shown = std.time.format_rfc3339(expires)
+    if now.ns > expires.ns { fail Refused { why: "the plan expired on $shown; run taka plan again" } }
+    // `expires_at` comes from the file: a later one would stretch the life of the plan.
+    if expires.ns > hours_after(now, PLAN_TTL_HOURS).ns {
+        fail Refused {
+            why: "the plan expires on $shown, more than $PLAN_TTL_HOURS hours from now; run taka plan again",
+        }
+    }
+    let ecosystems = enabled_in(config)
+    let faults: Vec<ReportError> = []
+    let ignored = ignored_globs(config, mut faults)
+    if !faults.is_empty() { fail Refused { why: "${faults[0].scope}: ${faults[0].message}" } }
+    let listed = [f.path.clone() for f in plan.files]
+    let edited: Vec<str> = []
+    for edit in plan.edits { edited.append_cloned(edit.files()) }
+    let all = listed.clone()
+    all.append_cloned(edited)
+    for path in all {
+        check_path(root, path)?
+        // What a scan leaves out is not a file that taka reads.
+        let is_read = ecosystems.any { e => e.reads_file(path) }
+        if path.split("/").contains(".git") || !is_read || is_ignored(ignored, path) {
+            fail Refused { why: "$path: not a file taka reads" }
+        }
+    }
+    for path in edited {
+        if !listed.contains(path) { fail Refused { why: "$path: edited but not listed in `files`" } }
+    }
+    for edit in plan.edits {
+        if edit.verdict == Action.Allow || (edit.verdict == Action.Review && edit.accepted) { continue }
+        fail Refused { why: "${edit.path}:${edit.line}: verdict ${edit.verdict.name()} cannot be applied" }
+    }
+    let on_action = plan.edits.find { edit => edit.ecosystem is .GithubActions }
+    if on_action is .Some(edit) && actions_locked(root) {
+        fail Refused { why: "${edit.path}: ${edit.name} cannot be edited while $ACTIONS_LOCK exists" }
+    }
+
+    let changes: Vec<(str, str)> = []
+    let texts = unchanged(root, plan.files, ecosystems)?
+    // What the files that the plan lists say of its lock files, those alone.
+    let locked = Found {}
+    if (plan.edits.any { edit => edit.lock.is_some() }) && (ecosystems.any { e => e is .Cargo }) {
+        let files: Vec<RepoFile> = []
+        for path in texts.keys_cloned() {
+            if is_cargo_file(path) { files.push(RepoFile { path: path.clone(), text: .Ok(texts.get_cloned(path) ?? "") }) }
+        }
+        files.sort_by { a, b => by_path(a.path, b.path) }
+        locked = crates_in(files)
+    }
+    // The files as the earlier edits leave them.
+    let updated = texts.clone()
+    let paths = texts.keys_cloned()
+    for path in paths {
+        let text = texts.get_cloned(path) ?? ""
+        let found = declared_in(ecosystems, path, text) catch { e => fail Refused { why: "$path: ${e.why}" } }
+        let here = [edit.clone() for edit in plan.edits if edit.path == path]
+        let taken: Set<u64> = Set.new()
+        for edit in here {
+            try {
+                let dep = edit.check(found, text, config, ecosystems)?
+                if !taken.insert(edit.line) { fail Refused { why: "two edits on one line" } }
+                if edit.lock is .Some(change) { edit.relock(dep, change, locked, mut updated)? }
+            } catch { Refused { why } => fail Refused { why: "$path:${edit.line}: $why" } }
+        }
+        if (here.all { edit => edit.lock.is_some() }) { continue }
+        if (here.any { edit => edit.lock.is_some() }) {
+            fail Refused { why: "$path: line edits and lock file updates in one file" }
+        }
+        let new = rewritten(ecosystems, path, updated.get_cloned(path) ?? "", here) catch {
+            e => fail Refused { why: "$path: ${e.why}" }
+        }
+        updated.insert(path.clone(), new)
+    }
+    for path in paths {
+        let new = updated.get_cloned(path) ?? ""
+        if texts.get_cloned(path) != .Some(new.clone()) { changes.push((path.clone(), new)) }
+    }
+    changes
+}
+
+/// Updates in `updated` the lock file of the edit, and the manifests that change with it, once both are
+/// what `plan` would write. `locked` is what the files of the plan declare together.
+priv fn Edit.relock(edit: Edit, dep: Dependency, change: LockChange, locked: Found, mut updated: std.BTreeMap<str, str>) fails { Refused } {
+    let here = Location { path: edit.path.clone(), line: edit.line }
+    let holder = locked.dependencies.find { one => one.locked is .Some(entry) && entry.at == here }
+    let declared: Option<LockEntry> = if holder is .Some(one) { one.locked.clone() } else { .None }
+    let .Some(entry) = declared else { fail Refused { why: "no manifest the plan lists declares it" } }
+    if entry.declared is .Err(why) { fail Refused { why: why.clone() } }
+    let manifests: Vec<(str, str)> = []
+    for path in locked.manifests.get_cloned(edit.path) ?? [] {
+        manifests.push((path.clone(), updated.get_cloned(path) ?? ""))
+    }
+    if requirements_of(dep, edit.version, manifests)? != edit.requirements {
+        fail Refused { why: "the requirement changes are not those of this update" }
+    }
+    let old = updated.get_cloned(edit.path) ?? ""
+    let new = crate_relocked(dep, old, edit.version, edit.pin, change)?
+    edit.reads_back(old, new)?
+    updated.insert(edit.path.clone(), new)
+    for one in edit.requirements {
+        let text = updated.get_cloned(one.path) ?? ""
+        updated.insert(one.path.clone(), with_lines(text, [(one.line, one.before.clone(), one.after.clone())])?)
+    }
+}
+
+/// What the edit is about, when it says what `plan` would of the file it is in, which declares `found`.
+priv fn Edit.check(edit: Edit, found: [Dependency], text: str, config: Config, ecosystems: [Ecosystem]) -> Dependency
+    fails { Refused }
+{
+    let about = [d.clone() for d in found if edit.is_about(d)]
+    if about.is_empty() { fail Refused { why: "the file has no such dependency" } }
+    let dep = about[0].clone()
+    if !(ecosystems.any { e => e == edit.ecosystem }) { fail Refused { why: "its ecosystem is not enabled" } }
+    // What any tag, digest or commit is made of; the rewriting has the exact rules.
+    if !made_of(edit.version, "._:+-/") || !made_of(edit.pin ?? "x", "._:+-/") {
+        fail Refused { why: "not a version or a pin" }
+    }
+    if edit.pin.is_none() && must_pin(dep, config) { fail Refused { why: "the edit drops the pin" } }
+    let lines = text_lines(text)
+    let body = if edit.line >= 1 && edit.line <= lines.len() { lines[edit.line - 1].clone() } else { "" }
+    let matches = if dep.pin_source == .Some(PinSource.Lockfile) {
+        edit.lock.is_some() && body == edit.after
+    } else {
+        if edit.lock.is_some() || !edit.requirements.is_empty() {
+            fail Refused { why: "only a lock file update changes other packages or requirements" }
+        }
+        edit.ecosystem.rewrite(dep, body, edit.version, edit.pin)? == edit.after
+    }
+    if !matches || body != edit.before || dep.in_use() != edit.from {
+        fail Refused { why: "the edit does not match the file" }
+    }
+    dep
+}
+
+/// The texts of `files` by path, when they are those the plan was made from.
+priv fn unchanged(root: str, files: [PlannedFile], ecosystems: [Ecosystem]) -> std.BTreeMap<str, str>
+    needs { std.sys.Fs }
+    fails { Refused }
+{
+    let texts: std.BTreeMap<str, str> = std.BTreeMap.new()
+    for file in files {
+        check_path(root, file.path)?
+        let source = read_source(root, file.path, ecosystems) catch { e => fail Refused { why: "${file.path}: ${e.why}" } }
+        if source.sha256 != file.sha256 {
+            fail Refused { why: "${file.path} changed since the plan was made; run taka plan again" }
+        }
+        texts.insert(file.path.clone(), source.text.clone())
+    }
+    texts
+}
+
+/// Relative, written one way only, spelt as on disk and through no symbolic link.
+priv fn check_path(root: str, path: str) needs { std.sys.Fs } fails { Refused } {
+    let at = root.clone()
+    for part in path.split("/") {
+        if part.is_empty() || part == "." || part == ".." { fail Refused { why: "$path: not a path under the root" } }
+    }
+    for part in path.split("/") {
+        let entries = std.sys.Fs.list(at) catch { e => fail Refused { why: "$path: ${e.kind.message()}" } }
+        // A file system that ignores case would take another spelling, past the checks on names.
+        if !(entries.any { e => e.name == part }) { fail Refused { why: "$path: no such file" } }
+        at = std.path.join(at, part)
+        let meta = std.sys.Fs.lstat(at) catch { e => fail Refused { why: "$path: ${e.kind.message()}" } }
+        if meta.kind is .Symlink { fail Refused { why: "$path: symbolic links are not followed" } }
+    }
+}
+
+/// Every new text goes to a temporary file first, so that the likely failures (permissions, full disk)
+/// happen while nothing has changed. Then each one is renamed over its original, if the files of the plan
+/// are still those it was made from: one may have been edited, or a directory replaced by a link, since.
+///
+/// shortcut: a change between that look and the renames, a few milliseconds later, is not seen. Rename from
+/// an open directory once Blood can.
+priv fn write_all(root: str, files: [PlannedFile], ecosystems: [Ecosystem], changes: [(str, str)])
+    needs { std.sys.Fs }
+    fails { Refused, HalfWritten }
+{
+    let staged: Vec<(str, str)> = []
+    for (path, text) in changes {
+        let target = std.path.join(root, path)
+        let (process, nonce) = std.sys.Fs.temp_seed(file_name(path))
+        let beside = target[..target.len() - file_name(path).len()].clone()
+        let temporary = "$beside.taka-$process-$nonce-${staged.len()}.tmp"
+        stage(target, temporary, text) catch {
+            e => {
+                discard(staged)
+                fail Refused { why: "cannot write $path: ${e.kind.message()}" }
+            }
+        }
+        staged.push((temporary, target))
+    }
+    unchanged(root, files, ecosystems) catch {
+        e => {
+            discard(staged)
+            fail e
+        }
+    }
+    for i in 0..staged.len() {
+        std.sys.Fs.rename(staged[i].0, staged[i].1) catch {
+            e => {
+                discard(staged[i..])
+                let why = "cannot write ${changes[i].0}: ${e.kind.message()}"
+                if i == 0 { fail Refused { why } }
+                let left = [path.clone() for (path, _) in changes[i..]]
+                let written = [path.clone() for (path, _) in changes[..i]]
+                fail HalfWritten { why: "$why; not written: ${std.text.join(left, ", ")}", written }
+            }
+        }
+    }
+}
+
+/// A new file with the permissions of `target`. Nothing is left behind on failure.
+priv fn stage(target: str, temporary: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let mode = std.sys.Fs.stat(target)?.mode.to_u32() & 0o7777
+    // It follows no link and overwrites nothing.
+    let fd = std.sys.Fs.open(temporary, .CreateNew)?
+    let written: Result<(), std.sys.IoError> = try {
+        // Before the text: the file may be for its owner alone.
+        std.sys.set_file_mode(fd, mode)?
+        std.sys.Fs.write_all(fd, text)?
+        std.sys.Fs.sync(fd, .Stable)?
+    }
+    let closed: Result<(), std.sys.IoError> = try std.sys.Fs.close(move fd)
+    if written.is_err() || closed.is_err() { discard([(temporary.clone(), "")]) }
+    written?
+    closed?
+}
+
+/// Removes what was staged and not renamed; the error being reported matters more.
+priv fn discard(staged: [(str, str)]) needs { std.sys.Fs } {
+    for (temporary, _) in staged { let _: Option<()> = try std.sys.Fs.remove(temporary) }
+}

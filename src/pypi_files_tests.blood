@@ -1,0 +1,22 @@
+namespace taka
+
+test "a scan takes an abbreviated option as pip does" {
+    let file = RepoFile { path: "requirements.txt", text: .Ok("a==1\n--extra-ind https://x\n--edit git+https://x/b\n") }
+    let found = python_in([file])
+    assert found.dependencies.len() == 2 && (found.dependencies.all { d => d.foreign.is_some() })
+}
+
+test "a lock file is read over the size of other files" {
+    assert Ecosystem.Pypi.max_bytes("a/uv.lock") == MAX_LOCKFILE_BYTES
+    assert Ecosystem.Pypi.max_bytes("a/pyproject.toml") == MAX_BYTES
+}
+
+test "what uv alone declares is read, and a name it takes from elsewhere is not sent for another file" {
+    let uv = "[tool.uv]\ndev-dependencies = [\"b==1\"]\noverride-dependencies = [\"c @ https://h/c.whl\"]\n"
+    let found = python_in([
+        RepoFile { path: "pyproject.toml", text: .Ok("$uv[tool.uv.sources]\nd = {git = \"https://h/d\"}\n") },
+        RepoFile { path: "requirements.txt", text: .Ok("b==1\nc==1\nd==1\n") },
+    ])
+    assert [(d.name.clone(), d.foreign.is_some()) for d in found.dependencies]
+        == [("b", false), ("b", false), ("c", true), ("d", true)]
+}

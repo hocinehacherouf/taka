@@ -1,0 +1,594 @@
+/// Whether the files of a project say that a Python package comes from elsewhere than pypi.org:
+/// `uv.toml`, `pip.conf`, `pip.ini`, `pyproject.toml`, `requirements.txt` and what it installs.
+namespace taka
+
+const NOT_PYPI: str = "not from pypi.org"
+const PY_MANIFEST: str = "pyproject.toml"
+const PY_REQUIREMENTS: str = "requirements.txt"
+const MAX_LEVELS: u64 = 100
+const MAX_PATH: u64 = 4096
+const PY_ROOT_FILES: [str; 5] = ["uv.toml", "pip.conf", "pip.ini", "pyproject.toml", "requirements.txt"]
+
+/// A file that was found. One that cannot be read has no content, and may say anything.
+struct PyFile {
+    path: str
+    content: str
+    unread: bool
+}
+
+/// What is read of a `pyproject.toml`.
+struct PyManifest {
+    own: Option<str>
+    requirements: Vec<str>
+    /// The names `[tool.uv.sources]` speaks of.
+    sources: Vec<str>
+    names_index: bool
+    workspace: bool
+}
+
+/// A TOML value of another shape than the expected one, and the path of keys to it.
+struct PyShape {
+    at: str = ""
+}
+
+/// Why the project at `root` takes the package `name`, normalised, from elsewhere than pypi.org, if
+/// so. What cannot be read may say so.
+pub fn python_routed(root: str, name: str) -> Option<str> needs { std.sys.Fs } {
+    let files = py_read(root)
+    let manifests: Vec<(str, Option<PyManifest>)> = []
+    // The directories whose settings name an index, and whether a `pyproject.toml` says so.
+    let held: Vec<(str, bool)> = []
+    for f in files {
+        let file = file_name(f.path)
+        if file == PY_MANIFEST {
+            let read: Option<PyManifest> = if f.unread { .None } else { py_manifest(f.content) }
+            let holds = if read is .Some(m) { m.names_index } else { true }
+            if holds { held.push((py_dir(f.path), true)) }
+            manifests.push((py_dir(f.path), move read))
+        } else if !file.ends_with(".txt") {
+            if f.unread || py_names_index(file, f.content) { held.push((py_dir(f.path), false)) }
+        }
+    }
+    let places: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    for i in 0..files.len() { places.insert(files[i].path.clone(), i) }
+    // For each requirements file: whether it may name an index, and what it installs.
+    let bad: Vec<bool> = []
+    let installs: Vec<Vec<u64>> = []
+    for f in files {
+        let next: Vec<u64> = []
+        let (other, included) = py_options(f.content)
+        let may = f.unread || other
+        if !f.path.ends_with(".txt") {
+            bad.push(false)
+            installs.push(next)
+            continue
+        }
+        for path in included {
+            let at: Option<u64> = match py_inside(py_dir(f.path), path) {
+                .Some(path) => places.get_cloned(path)
+                .None => .None
+            }
+            match at {
+                .Some(i) => next.push(i)
+                // Missing, outside the root or not a file taka reads.
+                .None => may = true
+            }
+        }
+        bad.push(may)
+        installs.push(next)
+    }
+
+    // The checked package itself, installed at the root with the project's own requirements.
+    if (held.any { h => h.0.is_empty() }) { return .Some(NOT_PYPI) }
+    if places.get_cloned(PY_REQUIREMENTS) is .Some(at) && (py_closure(installs, at).any { i => bad[i] }) {
+        return .Some(NOT_PYPI)
+    }
+    // pip takes the options of a file for everything it installs, the files it includes too.
+    let marked: Set<u64> = Set.new()
+    for start in 0..files.len() {
+        if !files[start].path.ends_with(".txt") { continue }
+        let installed = py_closure(installs, start)
+        if (held.any { h => py_under(files[start].path, h.0) }) || (installed.any { i => bad[i] }) {
+            for i in installed { let _ = marked.insert(i) }
+        }
+    }
+    // What the files themselves declare of this package.
+    for i in 0..files.len() {
+        let path = files[i].path.clone()
+        let file = file_name(path)
+        if files[i].unread || !path.ends_with(".txt") { continue }
+        // A constraints file outside `requirements/` is read for its options alone.
+        if file.starts_with("constraints") && file_name(py_dir(path)) != "requirements" { continue }
+        let all = marked.contains(i) || (held.any { h => py_under(path, h.0) })
+        for (found, url) in py_requirements(files[i].content) {
+            if found == name && (url || all) { return .Some(NOT_PYPI) }
+        }
+    }
+    // A workspace root holds for the manifests below it. One that cannot be read may be one.
+    let roots: std.BTreeMap<str, bool> = std.BTreeMap.new()
+    for (dir, read) in manifests {
+        match read {
+            .Some(m) => if m.workspace { roots.insert(dir.clone(), m.names_index) }
+            .None => roots.insert(dir.clone(), true)
+        }
+    }
+    for (dir, read) in manifests {
+        let .Some(m) = read else { continue }
+        // A source of the project's own is not on PyPI either.
+        if (m.sources.any { s => python_key(s) == name }) { return .Some(NOT_PYPI) }
+        let other = m.names_index
+        let above = dir.clone()
+        while !above.is_empty() {
+            above = py_dir(above)
+            if roots.get_cloned(above) is .Some(names) {
+                if names { other = true }
+                break
+            }
+        }
+        let all = other || (held.any { h => !h.1 && py_under(dir, h.0) })
+        let own: Option<str> = match m.own {
+            .Some(n) => .Some(python_key(n))
+            .None => .None
+        }
+        for text in m.requirements {
+            let (found, url) = py_declared(trim_spaces(text))
+            if found == name && own != .Some(name.clone()) && (url || all) { return .Some(NOT_PYPI) }
+        }
+    }
+    .None
+}
+
+/// The settings of the root, and what `-r` and `-c` lead to from there.
+priv fn py_read(root: str) -> Vec<PyFile> needs { std.sys.Fs } {
+    let files: Vec<PyFile> = []
+    let pending: Vec<str> = []
+    let seen: std.BTreeSet<str> = std.BTreeSet.new()
+    for file in PY_ROOT_FILES {
+        pending.push(file.clone())
+        let _ = seen.insert(file.clone())
+    }
+    while !pending.is_empty() {
+        let path = pending[pending.len() - 1].clone()
+        pending.truncate(pending.len() - 1)
+        let (content, unread) = try {
+            (read_text(std.path.join(root, path), MAX_BYTES)?, false)
+        } catch {
+            Refused { .. } => ("", true)
+            std.sys.IoError { kind, .. } => {
+                if kind is .NotFound { continue }
+                ("", true)
+            }
+        }
+        // A scan does not go through a linked directory: such a file stays not read.
+        if py_linked(root, path) {
+            content = ""
+            unread = true
+        }
+        if path.ends_with(".txt") {
+            let dir = py_dir(path)
+            for included in py_options(content).1 {
+                let .Some(next) = py_inside(dir, included) else { continue }
+                // A scan also reads the settings beside and above an included file.
+                let wanted: Vec<str> = []
+                let above = next.clone()
+                while !above.is_empty() {
+                    above = py_dir(above)
+                    for file in PY_ROOT_FILES { wanted.push(if above.is_empty() { file.clone() } else { "$above/$file" }) }
+                }
+                wanted.push(next)
+                for one in wanted {
+                    if py_read_by_scan(one) && seen.insert(one.clone()) { pending.push(one.clone()) }
+                }
+            }
+        }
+        files.push(PyFile { path, content, unread })
+    }
+    files
+}
+
+priv fn py_linked(root: str, path: str) -> bool needs { std.sys.Fs } {
+    let above = py_dir(path)
+    while !above.is_empty() {
+        let linked = try {
+            std.sys.Fs.lstat(std.path.join(root, above))?.kind is .Symlink
+        } catch {
+            // What cannot be looked at is not known to be a plain directory.
+            std.sys.IoError { .. } => true
+        }
+        if linked { return true }
+        above = py_dir(above)
+    }
+    false
+}
+
+/// `uv.lock` is left out: an include that names one counts as not read.
+priv fn py_read_by_scan(path: str) -> bool {
+    let file = file_name(path)
+    if (PY_ROOT_FILES.any { one => one == file }) { return true }
+    let listed = file.starts_with("requirements") || file.starts_with("constraints")
+    file.ends_with(".txt") && (listed || file_name(py_dir(path)) == "requirements")
+}
+
+/// Empty for the root.
+priv fn py_dir(path: str) -> str {
+    let parts = path.split("/")
+    parts.truncate(parts.len() - 1)
+    std.text.join(parts, "/")
+}
+
+priv fn py_under(path: str, dir: str) -> bool {
+    dir.is_empty() || path == dir || path.starts_with("$dir/")
+}
+
+/// `relative` from `dir`, when it stays under the root.
+priv fn py_inside(dir: str, relative: str) -> Option<str> {
+    if relative.starts_with("/") { return .None }
+    let at: Vec<str> = []
+    for part in "$dir/$relative".split("/") {
+        match part {
+            "" | "." => {}
+            ".." => {
+                if at.is_empty() { return .None }
+                at.truncate(at.len() - 1)
+            }
+            "~" => return .None
+            _ => at.push(part.clone())
+        }
+    }
+    let path = std.text.join(at, "/")
+    // No real path is that long, and every level of it is looked at.
+    if at.len() > MAX_LEVELS || path.len() > MAX_PATH { .None } else { .Some(path) }
+}
+
+/// The file at `start` and all it installs.
+priv fn py_closure(installs: [Vec<u64>], start: u64) -> Vec<u64> {
+    let found: Vec<u64> = [start]
+    let seen: Set<u64> = Set.new()
+    let _ = seen.insert(start)
+    let at: u64 = 0
+    while at < found.len() {
+        for next in installs[found[at]] {
+            if seen.insert(next) { found.push(next) }
+        }
+        at += 1
+    }
+    found
+}
+
+// Settings.
+
+/// Whether the settings file `file` makes pip or uv look somewhere else than PyPI.
+priv fn py_names_index(file: str, content: str) -> bool {
+    if file == "uv.toml" {
+        let named: Option<bool> = try {
+            let doc = toml.parse(content)?
+            // A URL there takes one name elsewhere: all of them are left alone, as for an index.
+            py_uv(.Some(doc.clone()), "")?.0 || (py_uv_requirements(.Some(doc))?.any { text => py_declared(trim_spaces(text)).1 })
+        }
+        return named ?? true
+    }
+    // pip takes `_` for `-`, and `:` for `=`, in any section.
+    for line in text_lines(content) {
+        let key = std.text.ascii_lower_str(trim_spaces(line.split("=")[0].split(":")[0]).replace("_", "-"))
+        let from: u64 = 0
+        while key[from..].starts_with("--") { from += 2 }
+        key = key[from..].clone()
+        if key == "index-url" || key == "extra-index-url" || key == "find-links" { return true }
+    }
+    false
+}
+
+priv fn py_entries(value: Option<toml.Value>, at: str) -> Vec<toml.Entry> fails { PyShape } {
+    match value {
+        .None => []
+        .Some(.Table(entries)) => entries.clone()
+        _ => fail PyShape { at: at.clone() }
+    }
+}
+
+priv fn py_items(value: Option<toml.Value>, at: str) -> Vec<toml.Value> fails { PyShape } {
+    match value {
+        .None => []
+        .Some(.Array(items)) => items.clone()
+        _ => fail PyShape { at: at.clone() }
+    }
+}
+
+priv fn py_field(table: Option<toml.Value>, key: str) -> Option<toml.Value> {
+    match table {
+        .Some(t) => t.get(key)
+        .None => .None
+    }
+}
+
+/// The lists of requirements uv reads in its own settings.
+priv fn py_uv_requirements(uv: Option<toml.Value>) -> Vec<str> fails { PyShape } {
+    let found: Vec<str> = []
+    for key in ["dev-dependencies", "override-dependencies", "constraint-dependencies", "build-constraint-dependencies"] {
+        for item in py_items(py_field(uv, key), key)? {
+            if item is .Str(text) { found.push(text.clone()) }
+        }
+    }
+    found
+}
+
+/// What a `uv.toml` or `[tool.uv]` says: whether it names an index, and the names of its sources.
+priv fn py_uv(uv: Option<toml.Value>, at: str) -> (bool, Vec<str>) fails { PyShape } {
+    let _ = py_entries(uv, at)?
+    let named = (["index", "index-url", "extra-index-url", "find-links"].any { key => py_field(uv, key).is_some() })
+    let sources: Vec<str> = []
+    for entry in py_entries(py_field(uv, "sources"), "$at\0sources")? { sources.push(entry.key.clone()) }
+    // The options of `uv pip` can be set apart.
+    let pip = py_field(uv, "pip")
+    if pip.is_some() && py_uv(pip, "$at\0pip")?.0 { named = true }
+    (named, sources)
+}
+
+/// `.None` for a manifest that is not TOML or not of the expected shape.
+priv fn py_manifest(content: str) -> Option<PyManifest> {
+    try {
+        let doc: Option<toml.Value> = .Some(toml.parse(content)?)
+        let project = py_field(doc, "project")
+        let _ = py_entries(project, "project")?
+        let own: Option<str> = match py_field(project, "name") {
+            .None => .None
+            .Some(.Str(name)) => .Some(name.clone())
+            _ => fail PyShape {}
+        }
+        let requirements: Vec<str> = []
+        for (_, list) in py_lists(doc)? {
+            for item in list {
+                // A table, such as `include-group`, names no package.
+                if item is .Str(text) { requirements.push(text.clone()) }
+            }
+        }
+        let tool = py_field(doc, "tool")
+        let _ = py_entries(tool, "tool")?
+        let uv = py_field(tool, "uv")
+        let (names_index, sources) = py_uv(uv, "tool\0uv")?
+        requirements.append_cloned(py_uv_requirements(uv)?)
+        .Some(PyManifest { own, requirements, sources, names_index, workspace: py_field(uv, "workspace").is_some() })
+    } catch {
+        toml.Error { .. } => .None
+        PyShape {} => .None
+    }
+}
+
+// Requirements, as far as pip's own reading of them matters here.
+
+/// `text` without the leading bytes of `first` and the trailing ones of `last`, all ASCII.
+priv fn py_strip(text: str, first: str, last: str) -> str {
+    let (from, to) = (0u64, text.len())
+    while from < to && std.bytes.find_byte_opt(first, text.byte(from)).is_some() { from += 1 }
+    while to > from && std.bytes.find_byte_opt(last, text.byte(to - 1)).is_some() { to -= 1 }
+    text[from..to].clone()
+}
+
+/// The lines of the file, those a backslash continues joined, each under the number of its first.
+priv fn py_logical_lines(content: str) -> Vec<(u64, str)> {
+    let text = without_bom(content)
+    let found: Vec<(u64, str)> = []
+    let parts: Vec<str> = []
+    let open = false
+    let number: u64 = 0
+    let first: u64 = 0
+    for line in text_lines(text) {
+        number += 1
+        if parts.is_empty() { first = number }
+        let comment = trim_spaces(line).starts_with("#")
+        // As pip joins them: a comment line ends a continuation, after a space of its own.
+        if open && comment { parts.push(" ") }
+        open = !comment && line.ends_with("\\")
+        if open {
+            parts.push(line[..line.len() - 1].clone())
+        } else {
+            parts.push(line.clone())
+            found.push((first, std.text.join(parts, "")))
+            parts = []
+        }
+    }
+    if !parts.is_empty() { found.push((first, std.text.join(parts, ""))) }
+    found
+}
+
+/// What is before the `#` that starts a comment.
+priv fn py_code(line: str) -> str {
+    let at: u64 = 0
+    let space = true
+    while at < line.len() {
+        let next = std.text.decode_char(line, at)
+        let c: u32 = next.c
+        if c == 0x23 && space { return line[..at].clone() }
+        space = std.text.is_whitespace(next.c)
+        at += next.len
+    }
+    line.clone()
+}
+
+/// The words of a line, split as pip does with a POSIX shell's quoting.
+priv fn py_words(code: str) -> Vec<str> {
+    let found: Vec<str> = []
+    let word = ""
+    // 0 outside quotes, else the quote that is open.
+    let quote: u32 = 0
+    let escaped = false
+    for c in code.chars() {
+        let n: u32 = c
+        if escaped {
+            escaped = false
+            // Between double quotes only `"` and `\` are escaped.
+            if quote == '"' && n != '"' && n != '\\' { word.push("\\") }
+            word.push_char(c)
+        } else if n == '\\' && (quote == 0 || quote == '"') {
+            escaped = true
+        } else if (n == '"' || n == '\'') && quote == 0 {
+            quote = n
+        } else if n == quote {
+            quote = 0
+        } else if (n == ' ' || n == '\t') && quote == 0 {
+            if !word.is_empty() { found.push(word.clone()) }
+            word = ""
+        } else {
+            word.push_char(c)
+        }
+    }
+    if escaped && quote == '"' { word.push("\\") }
+    if !word.is_empty() { found.push(word) }
+    found
+}
+
+/// Whether pip reads `word` as the option `full`, with its value or not: it takes any beginning that is
+/// not another option's. One that is, pip refuses: what it is taken for here does not matter.
+priv fn py_is_option(word: str, full: str) -> bool {
+    let option = word.split("=")[0].clone()
+    option.len() > 2 && option.starts_with("--") && full.starts_with(option)
+}
+
+/// Whether an option of the line makes pip look somewhere else than PyPI.
+priv fn py_option_names_index(words: [str]) -> bool {
+    words.any { word =>
+        // A short option can carry its value without a space.
+        (["--index-url", "--extra-index-url", "--pypi-url", "--find-links"].any { full => py_is_option(word, full) })
+            || word.starts_with("-i") || word.starts_with("-f")
+    }
+}
+
+/// Whether the file names another index, and the files it installs with `-r` and `-c`.
+priv fn py_options(content: str) -> (bool, Vec<str>) {
+    let other = false
+    let included: Vec<str> = []
+    for (_, line) in py_logical_lines(content) {
+        let words = py_words(py_code(line))
+        if py_option_names_index(words) { other = true }
+        let i: u64 = 0
+        while i < words.len() {
+            let word = words[i].clone()
+            i += 1
+            let long = py_is_option(word, "--requirement") || py_is_option(word, "--constraint")
+            let pair = word.split("=")
+            if long && pair.len() > 1 {
+                included.push(word[pair[0].len() + 1..].clone())
+            } else if long || word == "-r" || word == "-c" {
+                if i < words.len() {
+                    included.push(words[i].clone())
+                    i += 1
+                }
+            } else if word.starts_with("-r") || word.starts_with("-c") {
+                included.push(word[2..].clone())
+            }
+        }
+    }
+    (other, included)
+}
+
+/// The packages the lines of a requirements file name, and whether each comes from a URL.
+priv fn py_requirements(content: str) -> Vec<(str, bool)> {
+    let found: Vec<(str, bool)> = []
+    for (_, line) in py_logical_lines(content) {
+        let code = trim_spaces(py_code(line))
+        if py_line_requirement(code) is .Some(read) { found.push(py_declared(read.1)) }
+    }
+    found
+}
+
+/// The requirement of a line without its comment: the line from where it starts, the requirement without
+/// its options, and whether it is a URL that names no package. `.None` for an option or a line that is
+/// skipped, such as a local path.
+priv fn py_line_requirement(line: str) -> Option<(str, str, bool)> {
+    let code = line.clone()
+    if code.starts_with("-") {
+        let word = words_of(code)[0].split("=")[0].clone()
+        if py_is_option(word, "--editable") {
+            code = code[word.len()..].clone()
+        } else if code.starts_with("-e") {
+            code = code[2..].clone()
+        } else {
+            return .None
+        }
+        code = py_strip(code, " \t=", "")
+    }
+    let requirement = trim_spaces(code.split(" --")[0].split("\t--")[0])
+    // A marker can hold a slash.
+    let words = words_of(requirement.split(";")[0])
+    if words.is_empty() { return .None }
+    let first = words[0].clone()
+    let named_url = if py_requirement(requirement) is .Some(r) { r.1 } else { false }
+    let by_url = false
+    if !named_url {
+        if first.contains("://") || py_is_vcs(first) {
+            if first.starts_with("file:") { return .None }
+            by_url = true
+        } else if first.starts_with(".") || first.starts_with("/") || first.starts_with("~")
+            || first.contains("/") || first.contains("\\") || first.ends_with(".whl")
+            || first.ends_with(".tar.gz") || first.ends_with(".zip") {
+            return .None
+        }
+    }
+    .Some((code, requirement, by_url))
+}
+
+priv fn py_is_vcs(word: str) -> bool {
+    word.starts_with("git+") || word.starts_with("hg+") || word.starts_with("svn+") || word.starts_with("bzr+")
+}
+
+/// The name, whether it is `name @ url`, and the version specifier, of a PEP 508 requirement. `.None` when
+/// it is not one.
+priv fn py_requirement(text: str) -> Option<(str, bool, str)> {
+    let spec = trim_spaces(text.split(";")[0])
+    let end: u64 = 0
+    while end < spec.len() {
+        let b = spec.byte(end)
+        let named = std.text.is_ascii_lower(b) || std.text.is_ascii_upper(b) || std.text.is_ascii_digit(b)
+            || b == '-' || b == '_' || b == '.'
+        if !named { break }
+        end += 1
+    }
+    let name = spec[..end].clone()
+    let rest = trim_spaces(spec[end..])
+    if rest.starts_with("[") {
+        let close: Option<u64> = try rest.find("]")
+        rest = trim_spaces(rest[close? + 1..])
+    }
+    let url = rest.starts_with("@")
+    let specifier = trim_spaces(py_strip(rest, "()", "()"))
+    let known = url || specifier.is_empty()
+        || (["<", ">", "=", "!", "~"].any { op => specifier.starts_with(op) })
+    if is_python_name(name) && known { .Some((name, url, specifier)) } else { .None }
+}
+
+/// The normalised name a requirement is about, and whether it comes from a URL.
+priv fn py_declared(text: str) -> (str, bool) {
+    if py_requirement(text) is .Some(found) { return (python_key(found.0), found.1) }
+    let words = words_of(text)
+    let first = if words.is_empty() { text.clone() } else { words[0].clone() }
+    // The SCP form of a repository has no `://`.
+    if text.contains("://") || py_is_vcs(first) { return (python_key(py_url_name(first)), true) }
+    (python_key(first), false)
+}
+
+/// What to call a URL that names no package: its `#egg=`, else its last part. Never the user or
+/// password before the host, nor the query.
+priv fn py_url_name(text: str) -> str {
+    let hash: Option<u64> = try text.find("#")
+    let (url, fragment) = match hash {
+        .Some(i) => (text[..i].clone(), text[i + 1..].clone())
+        .None => (text.clone(), "")
+    }
+    for part in fragment.split("&") {
+        if part.starts_with("egg=") {
+            let egg = part[4..].clone()
+            return egg.split("[")[0].clone()
+        }
+    }
+    let scheme: Option<u64> = try url.find("://")
+    let rest = match scheme {
+        .Some(i) => url[i + 3..].clone()
+        .None => url.clone()
+    }
+    rest = rest.split("?")[0].clone()
+    rest = py_strip(rest, "", "/")
+    let parts = rest.split("/")
+    if parts.len() > 1 { return parts[parts.len() - 1].clone() }
+    let hosts = rest.split("@")
+    hosts[hosts.len() - 1].clone()
+}

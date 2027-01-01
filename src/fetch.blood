@@ -1,0 +1,221 @@
+/// The only door to the network: every source goes through `Fetch`.
+namespace taka
+
+/// That of `package.blood`, which the code cannot read: CI compares the two.
+pub const VERSION: str = "0.1.0"
+/// `gcr.io/distroless/base` lists 14.5 MB of tags at once.
+const MAX_BODY: u64 = 33_554_432
+/// The document of an npm package holds every version: that of `vite` is 39 MB.
+pub const MAX_NPM_DOCUMENT: u64 = 134_217_728
+/// The longest a 404 is believed, in seconds: what is missing may be published later.
+const MISSING_TTL: u64 = 3600
+pub const OFFLINE_MISS: str = "offline and not in cache"
+
+@derive(Copy, Eq, Show)
+pub enum Method {
+    Get
+    Head
+    Post
+}
+
+pub fn Method.name(m: Method) -> str {
+    match m {
+        .Get => "GET"
+        .Head => "HEAD"
+        .Post => "POST"
+    }
+}
+
+/// No `Show`: the headers carry tokens.
+pub struct Request {
+    pub method: Method = .Get
+    pub url: str
+    pub headers: Vec<(str, str)> = []
+    pub body: str = ""
+    /// For how many seconds a cached answer stays valid. 0 means never written to disk.
+    pub ttl: u64
+}
+
+pub struct Response {
+    pub status: u16
+    pub headers: Vec<(str, str)>
+    pub body: Vec<u8>
+    /// Who answered, after redirects. Empty when it is the URL that was asked for.
+    pub url: str = ""
+}
+
+@derive(Eq, Show)
+pub enum FetchError {
+    Offline
+    TooLarge
+    Timeout
+    Transport { cause: str }
+}
+
+pub shareable service Fetch {
+    fn send(req: Request) -> Response fails { FetchError };
+}
+
+/// The value of header `name`, whatever its case.
+pub fn header(headers: [(str, str)], name: str) -> Option<str> {
+    for (key, value) in headers {
+        if std.text.eq_ignore_ascii_case(key, name) { return .Some(value.clone()) }
+    }
+    .None
+}
+
+/// HTTPS only: the client below refuses `http://` and a redirect to it, and a redirect to another
+/// host loses the token.
+pub layer Fetch.Live: Fetch needs { http.Client, std.sys.Clock } {
+    /// PyPI asks for one request at a time.
+    let pypi: std.sync.Semaphore = std.sync.Semaphore.new(1)
+    fn send(req: Request) -> Response fails { FetchError } {
+        if req.url.starts_with("https://pypi.org/") {
+            pypi.with_permit(1) { send_patiently(req)? }
+        } else {
+            send_patiently(req)?
+        }
+    }
+}
+
+priv fn send_patiently(req: Request) -> Response needs { http.Client, std.sys.Clock } fails { FetchError } {
+    for wait in [1i64, 2, 4] {
+        let response = send_once(req)?
+        if response.status != 429 && response.status < 500 { return response }
+        std.sys.Clock.sleep(std.time.seconds(wait))
+    }
+    send_once(req)?
+}
+
+priv fn send_once(req: Request) -> Response needs { http.Client } fails { FetchError } {
+    let method: http.Method = match req.method {
+        .Get => .Get
+        .Head => .Head
+        .Post => .Post
+    }
+    let max = if req.url.starts_with("https://registry.npmjs.org/") { MAX_NPM_DOCUMENT } else { MAX_BODY }
+    try {
+        let out = http.ClientRequest.new(method, req.url)
+            .with_header("User-Agent", "taka/$VERSION")?
+            .with_max_response_bytes(max)
+            .with_timeout(http.ClientTimeout {
+                connect_ms: 10_000, headers_ms: 30_000, total_ms: 30_000, idle_ms: 30_000,
+            })
+        for (name, value) in req.headers { out = (move out).with_header(name, value)? }
+        if !req.body.is_empty() { out = (move out).with_bytes_body(std.bytes.of_str(req.body)) }
+        // It drops the token on another origin, and says who answered in the end.
+        let got = http.execute_with_redirects(out, http.RedirectConfig { max_redirects: 5 })?
+        // The limit of the request is that of the compressed answer.
+        if got.bytes().len() > max { fail .TooLarge }
+        let headers: Vec<(str, str)> = []
+        for h in got.headers.entries() {
+            // A header that is not text is none taka reads.
+            let value: Option<str> = try h.value.to_str()
+            if value is .Some(text) { headers.push((h.name.clone(), text.clone())) }
+        }
+        Response { status: got.status, headers, body: got.bytes().to_vec(), url: got.url.clone() }
+    } catch {
+        http.InvalidHeader.EmptyName | http.InvalidHeader.EmptyBearerToken | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } => fail .Transport("a header cannot be sent")
+        http.ClientError.Request { kind, .. } => match kind {
+            .Timeout { .. } => fail .Timeout
+            // Never the whole error: it may quote the request.
+            .Connect { detail } => fail .Transport("connection failed: $detail")
+            .Dns { host, detail } => fail .Transport("$host not found: $detail")
+            .Tls { detail, .. } => fail .Transport("TLS: $detail")
+            .PrivateAddress { host, .. } => fail .Transport("$host is a private address")
+            .Insecure => fail .Transport("not an https URL")
+            .Downgrade { .. } => fail .Transport("redirected to plain HTTP")
+            .TooManyRedirects { .. } => fail .Transport("too many redirects")
+            .Transport { detail } => fail .Transport("the request failed: $detail")
+            .BodyRead { detail } => fail .Transport("the answer cannot be read: $detail")
+            _ => fail .Transport("the request failed")
+        }
+        http.ClientError.Response { kind, .. } => match kind {
+            .BodyTooLarge { .. } => fail .TooLarge
+            _ => fail .Transport("the answer cannot be read")
+        }
+        _ => ?
+    }
+}
+
+/// What is kept of an answer before its body, on the first line of a cache file.
+@derive(std.Json)
+struct Stored {
+    /// Seconds since 1970.
+    at: i64
+    status: u16
+    headers: Vec<(str, str)>
+}
+
+/// A disk cache in front of another `Fetch`. Request headers are never stored: only the `Accept`
+/// values and whether there is an `Authorization` are part of the key.
+pub layer Fetch.Cached(move dir: str, offline: bool): Fetch needs { Fetch, std.Log, std.sys.Fs, std.sys.Clock } {
+    fn send(req: Request) -> Response fails { FetchError } { cached(dir, offline, req)? }
+}
+
+priv fn cached(dir: str, offline: bool, req: Request) -> Response
+    needs { Fetch, std.Log, std.sys.Fs, std.sys.Clock }
+    fails { FetchError }
+{
+    std.Log.debug("${req.method.name()} ${req.url}")
+    let path = std.path.join(dir, cache_name(req))
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    if read_cached(path) is .Some((at, kept)) {
+        let ttl = if kept.status == 404 { std.num.min(req.ttl, MISSING_TTL) } else { req.ttl }
+        // Offline, an old answer beats none. One from the future is not believed.
+        if offline || (at >= 0 && at <= now && (now - at).to_u64() < ttl) { return kept }
+    }
+    if offline { fail .Offline }
+    let response = Fetch.send(req)?
+    let storable = (response.status >= 200 && response.status < 300) || response.status == 404
+    if storable && req.ttl > 0 { write_cached(dir, path, now, response) }
+    response
+}
+
+priv fn cache_name(req: Request) -> str {
+    let key = std.bytes.Bytes.new()
+    // No method, URL or header value holds a NUL, so the parts cannot run together.
+    key.push_str("${req.method.name()}\0${req.url}\0")
+    for (name, value) in req.headers {
+        if std.text.eq_ignore_ascii_case(name, "accept") { key.push_str("$value,") }
+    }
+    // Whether there is a token, never the token itself.
+    key.push_byte(0)
+    key.push_byte(if header(req.headers, "authorization").is_some() { 1 } else { 0 })
+    key.push_str(req.body)
+    std.enc.hex_str(std.crypto.sha256(key))
+}
+
+/// `.None` too for a file that is not a whole entry: it only costs another request.
+priv fn read_cached(path: str) -> Option<(i64, Response)> needs { std.sys.Fs } {
+    try {
+        let bytes = std.sys.Fs.read(path)?
+        let end = std.bytes.find_byte_opt(bytes, '\n') ?? bytes.len()
+        let kept = std.json.decode_bytes<Stored>(bytes[..end])?
+        let body = bytes[std.num.min(end + 1, bytes.len())..].to_vec()
+        .Some((kept.at, Response { status: kept.status, headers: kept.headers.clone(), body }))
+    } catch {
+        std.sys.IoError { .. } => .None
+        std.json.Bad { .. } => .None
+    }
+}
+
+/// Best effort: a cache that cannot be written only costs another request.
+priv fn write_cached(dir: str, path: str, at: i64, response: Response) needs { std.sys.Fs } {
+    try {
+        if !std.sys.Fs.exists(dir)? {
+            std.sys.Fs.make_dir_all(std.path.parent(dir) ?? "/")?
+            // It holds metadata of private repositories.
+            std.sys.Fs.create_dir_mode(dir, 0o700)?
+        }
+        let head = Stored { at, status: response.status, headers: response.headers.clone() }
+        let bytes = std.bytes.Bytes.new()
+        bytes.push_str(std.json.encode(head))
+        bytes.push_byte('\n')
+        bytes.push_bytes(response.body)
+        // Whole or not at all: another taka may be reading it.
+        std.sys.Fs.write_atomic(path, std.bytes.Bytes.into_vec(move bytes))?
+    } catch {
+        std.sys.IoError { .. } => {}
+    }
+}

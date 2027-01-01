@@ -1,0 +1,324 @@
+/// What an update of `Cargo.lock` changes beside its own entry, with as few changes as this search finds.
+namespace taka
+
+/// The most versions that enter a lock file beside the one updated.
+///
+/// shortcut: 20 is enough for 95% of 3,881 real updates. Raise it if a real project needs more.
+const MAX_ENTERING: u64 = 20
+
+/// Why one version cannot enter: the next one is tried.
+struct CrateKeptOut { why: str }
+
+/// A version that enters, and the entry it replaces.
+struct EnteringCrate {
+    from: Option<CrateId>
+    to: CrateId
+    package: CratePackage
+}
+
+struct CrateSearch {
+    /// Of the lock file.
+    path: str
+    /// As it was before the update.
+    lock: CrateGraph
+    patches: std.BTreeMap<str, Vec<CrateOrigin>>
+    old: CrateId
+    /// Whether `old` leaves its range: it may then stay, as it is.
+    apart: bool
+    /// See `KnownCrates.cone`: nothing of it changes.
+    cone: std.BTreeSet<CrateId>
+    /// The lowest Rust that a member declares.
+    rust: Option<semver.Version>
+    entered: u64 = 0
+    /// How many versions were judged for the dependency at hand.
+    judged: u64 = 0
+}
+
+/// The first fixed package that reaches `id`, by halves: a crafted lock file can have 2,000.
+priv fn KnownCrates.holder(k: KnownCrates, lock: CrateGraph, id: CrateId) -> CrateId {
+    let fixed = [one.clone() for one in lock.packages.keys_cloned() if k.fixed(one)]
+    let low: u64 = 0
+    let high = fixed.len()
+    while low < high {
+        let mid = low + (high - low) / 2
+        if lock.reach(fixed[..mid + 1]).contains(id) { high = mid } else { low = mid + 1 }
+    }
+    if low < fixed.len() { fixed[low].clone() } else { id.clone() }
+}
+
+/// What `old` at `new` changes. `was` has the members as they are, `known` those of the manifests as the
+/// update leaves them.
+pub fn solve_lock(
+    path: str, lock: CrateGraph, was: KnownCrates, known: KnownCrates, old: CrateId, new: CrateId, checksum: str,
+    rust: Option<semver.Version>, mut run: LockRun,
+) -> LockChange
+    needs { Access, Fetch, std.Log }
+    fails { Refused, ReportError }
+{
+    let s = CrateSearch {
+        path: path.clone(), lock: lock.clone(), patches: known.patches.clone(), old: old.clone(),
+        apart: !new.shares_range(old), cone: known.cone(lock), rust: rust.clone(),
+    }
+    if known.patches.contains(old.name) { fail Refused { why: "`${old.name}` is patched" } }
+    if s.cone.contains(old) {
+        let by = known.holder(lock, old).label()
+        fail Refused { why: "$by, whose requirements taka does not know, may need ${old.label()}" }
+    }
+    let before = was.check(lock) catch {
+        Refused { why } => fail Refused { why: "taka does not resolve this lock file as cargo does: $why" }
+    }
+    let version = new.version.to_str()
+    let (after, moves) = lock.applied(old, version, .Some(checksum.clone()), LockChange {})?
+    let now = known.clone()
+    // Each round meets one dependency.
+    for _ in 0..400u64 {
+        let walked = now.walk(after)?
+        let .Some(unmet) = walked.unmet else {
+            after.packages = s.kept(after, walked.found)
+            let moved: std.BTreeMap<CrateId, CrateId> = std.BTreeMap.new()
+            moves.for_each { from, to => if from == old || after.packages.contains(to) { moved.insert(from.clone(), to.clone()) } }
+            let found = now.check(after)?
+            now.leaves(lock, before, after, found)?
+            let change = lock.changes(after, old, moved)
+            // What is written is what was proven.
+            if lock.updated(old, version, .Some(checksum.clone()), change)?.packages != after.packages {
+                fail Refused { why: "the change does not give the lock file checked" }
+            }
+            return change
+        }
+        let by = unmet.by.clone()
+        let need = unmet.need.clone()
+        if s.cone.contains(by) { fail need.unmet(by, "which a package $NOT_CRATES_IO may not ask of it") }
+        let wants_new = need.wants is .Some(wants) && wants.matches(new.version)
+        if s.apart && by.listed() && need.origin is .CratesIo && need.fits(old, s.patches) && !after.packages.contains(old)
+            && !wants_new
+        {
+            after.keep(lock, old, moves)
+            continue
+        }
+        let locked = need.fitting(after.packages.keys_cloned(), s.patches)?
+        let enters: Vec<EnteringCrate> = []
+        let to = old.clone()
+        if locked.is_empty() {
+            enters = s.meet(after, now, walked.found, unmet, mut run)?
+            to = enters[0].from.clone() ?? enters[0].to.clone()
+        } else {
+            to = locked[locked.len() - 1].clone()
+        }
+        s.entered += enters.len()
+        // Before the moves, which it follows.
+        if after.packages.remove(by) is .Some(entry) {
+            let needs = entry.needs.clone()
+            let _ = needs.insert(to)
+            after.packages.insert(by, LockedCrate { checksum: entry.checksum.clone(), needs })
+        }
+        for one in enters {
+            let needs: std.BTreeSet<CrateId> = std.BTreeSet.new()
+            if one.from is .Some(from) && after.packages.remove(from) is .Some(entry) { needs = entry.needs.clone() }
+            after.packages.insert(one.to.clone(), LockedCrate { checksum: one.package.checksum.clone(), needs })
+            now.packages.insert(one.to.clone(), one.package.clone())
+            if one.from is .Some(from) {
+                after.rename(from, one.to)
+                moves.insert(from.clone(), one.to.clone())
+            }
+        }
+    }
+    fail Refused { why: "no answer after 400 steps" }
+}
+
+/// What names `from` names `to`.
+priv fn CrateGraph.rename(mut g: CrateGraph, from: CrateId, to: CrateId) {
+    for id in g.packages.keys_cloned() {
+        let .Some(entry) = g.packages.get_view(id) else { continue }
+        if !entry.needs.contains(from) { continue }
+        let needs = entry.needs.clone()
+        let checksum = entry.checksum.clone()
+        let _ = needs.remove(from)
+        let _ = needs.insert(to.clone())
+        g.packages.insert(id.clone(), LockedCrate { checksum, needs })
+    }
+}
+
+/// Puts `old` back in `g`, with those from crates.io that named it in `lock`.
+priv fn CrateGraph.keep(mut g: CrateGraph, lock: CrateGraph, old: CrateId, moves: std.BTreeMap<CrateId, CrateId>) {
+    for id in lock.packages.keys_cloned() {
+        let .Some(entry) = lock.packages.get_view(id) else { continue }
+        if id == old {
+            let needs: std.BTreeSet<CrateId> = std.BTreeSet.new()
+            entry.needs.for_each { to => let _ = needs.insert(moves.get_cloned(to) ?? to.clone()) }
+            g.packages.insert(old.clone(), LockedCrate { checksum: entry.checksum.clone(), needs })
+        } else if id.listed() && entry.needs.contains(old) {
+            let under = moves.get_cloned(id) ?? id.clone()
+            let .Some(now) = g.packages.get_cloned(under) else { continue }
+            let _ = now.needs.insert(old.clone())
+            g.packages.insert(under, now)
+        }
+    }
+}
+
+/// What the walk found of `g` and no more, but for the cone.
+priv fn CrateSearch.kept(s: CrateSearch, g: CrateGraph, found: std.BTreeMap<CrateId, ReachedCrate>) -> std.BTreeMap<CrateId, LockedCrate> {
+    let packages: std.BTreeMap<CrateId, LockedCrate> = std.BTreeMap.new()
+    for id in g.packages.keys_cloned() {
+        let .Some(entry) = g.packages.get_cloned(id) else { continue }
+        if !s.cone.contains(id) {
+            let .Some(one) = found.get_view(id) else { continue }
+            let needs: std.BTreeSet<CrateId> = std.BTreeSet.new()
+            for to in one.takes.keys_cloned() { let _ = needs.insert(to.clone()) }
+            entry.needs = needs
+        }
+        packages.insert(id.clone(), entry)
+    }
+    packages
+}
+
+/// Refuses `id`, which would enter with `beside` others, in place of `from` if it moves one.
+priv fn CrateSearch.judge(mut s: CrateSearch, from: Option<CrateId>, id: CrateId, beside: u64, mut run: LockRun)
+    needs { Access, Fetch, std.Log }
+    fails { CrateKeptOut, Refused, ReportError }
+{
+    if s.entered + beside >= MAX_ENTERING {
+        fail Refused { why: "more than $MAX_ENTERING other packages would have to move or be added" }
+    }
+    // Asked first: it takes no request, so such a version does not count among those judged.
+    if run.crate_too_new(id, s.rust) is .Some(why) { fail CrateKeptOut { why } }
+    s.judged += 1
+    let was: Option<str> = if from is .Some(one) { .Some(one.version.to_str()) } else { .None }
+    let verdict = run.judge_entering(s.path, id.name, was, id.version.to_str())?
+    if verdict.action != Action.Allow { fail CrateKeptOut { why: "is ${verdict.action.name()} (${verdict.rule})" } }
+}
+
+/// The newest version that meets `unmet` and may enter, and those that have to with it.
+priv fn CrateSearch.meet(
+    mut s: CrateSearch, g: CrateGraph, now: KnownCrates, found: std.BTreeMap<CrateId, ReachedCrate>, unmet: UnmetNeed, mut run: LockRun,
+) -> Vec<EnteringCrate>
+    needs { Access, Fetch, std.Log }
+    fails { Refused, ReportError }
+{
+    let need = unmet.need.clone()
+    // The name of what is not on crates.io is not sent there.
+    if !(need.origin is .CratesIo) || s.patches.contains(need.name) {
+        fail need.unmet(unmet.by, "which no package locked fits, and it is patched or $NOT_CRATES_IO")
+    }
+    s.judged = 0
+    let newest: Option<str> = .None
+    for id in run.crate_versions(need.name)? {
+        if !need.fits(id, s.patches) { continue }
+        if s.judged == CANDIDATE_CAP { break }
+        let enters = s.enter(g, now, found, unmet.features, id, mut run) catch {
+            CrateKeptOut { why } => {
+                if newest.is_none() { newest = .Some("${id.label()} $why") }
+                continue
+            }
+            Refused { why } => fail Refused { why }
+            ReportError { scope, message } => fail ReportError { scope, message }
+        }
+        return enters
+    }
+    let why = if newest is .Some(why) { "and none of the versions that fit can enter: $why" } else { "which no version fits" }
+    fail need.unmet(unmet.by, why)
+}
+
+/// What enters with `new`. Judged last: only what could enter.
+priv fn CrateSearch.enter(
+    mut s: CrateSearch, g: CrateGraph, now: KnownCrates, found: std.BTreeMap<CrateId, ReachedCrate>, asked: [str], new: CrateId,
+    mut run: LockRun,
+) -> Vec<EnteringCrate>
+    needs { Access, Fetch, std.Log }
+    fails { CrateKeptOut, Refused, ReportError }
+{
+    if s.apart && new.shares_range(s.old) {
+        fail CrateKeptOut { why: "is in the range of the ${s.old.label()} this update replaces" }
+    }
+    // The one updated, or one that this search moved: no longer locked, or it would do.
+    if s.lock.packages.contains(new) { fail CrateKeptOut { why: "is the version this update replaces" } }
+    let in_range = [id.clone() for id in g.packages.keys_cloned() if id.shares_range(new)]
+    for other in in_range {
+        if !other.listed() { fail CrateKeptOut { why: "is in the range of ${other.label()}, $NOT_CRATES_IO" } }
+    }
+    let from: Option<CrateId> = if in_range.is_empty() { .None } else { .Some(in_range[0].clone()) }
+    if from is .Some(was) {
+        if s.cone.contains(was) {
+            fail CrateKeptOut { why: "would replace ${was.label()}, which a package $NOT_CRATES_IO may need" }
+        }
+        // The one updated, or one that this search moved or added.
+        if !s.lock.packages.contains(was) { fail CrateKeptOut { why: "would move twice" } }
+        if !(new.version.cmp_precedence(was.version) is .Greater) {
+            fail CrateKeptOut { why: "is older than the ${was.version.to_str()} locked" }
+        }
+    }
+    // Before it is read and any holder lifted: such versions do not count among the 20, so nothing else
+    // bounds them. `judge` still asks for those that lift a holder.
+    if run.crate_too_new(new, s.rust) is .Some(why) { fail CrateKeptOut { why } }
+    let package = run.crate_package_of(new) catch { Refused { why } => fail CrateKeptOut { why: "cannot be read: $why" } }
+    let wanted: Vec<str> = if from is .Some(was) && found.get_view(was) is .Some(one) { one.asked.names.to_vec_cloned() } else { [] }
+    for name in asked { wanted.push(name.clone()) }
+    if package.lacks(wanted) is .Some(feature) { fail CrateKeptOut { why: "has no feature `$feature`" } }
+    let holders: Vec<(CrateId, Vec<(CrateId, CratePackage)>)> = []
+    if from is .Some(was) {
+        for by in g.packages.keys_cloned() {
+            let places = taken_for(found, by, was) ?? []
+            let .Some(holder) = now.packages.get_view(by) else { continue }
+            if (places.all { i => holder.needs[i].fits(new, s.patches) }) { continue }
+            let newer = s.lifts(now, found, by, new, mut run)?
+            if newer.is_empty() { fail CrateKeptOut { why: "is not admitted by ${by.label()}" } }
+            holders.push((by.clone(), newer))
+        }
+    }
+
+    s.judge(from, new, 0, mut run)?
+    let enters: Vec<EnteringCrate> = [EnteringCrate { from, to: new.clone(), package }]
+    for (by, newer) in holders {
+        let lifted: Option<EnteringCrate> = .None
+        for (to, package) in newer {
+            if s.judged == CANDIDATE_CAP { break }
+            let held: Option<CrateId> = .Some(by.clone())
+            s.judge(held, to, enters.len(), mut run) catch {
+                CrateKeptOut { .. } => continue
+                Refused { why } => fail Refused { why }
+                ReportError { scope, message } => fail ReportError { scope, message }
+            }
+            lifted = .Some(EnteringCrate { from: held, to: to.clone(), package: package.clone() })
+            break
+        }
+        let .Some(one) = lifted else { fail CrateKeptOut { why: "is not admitted by ${by.label()}" } }
+        enters.push(one)
+    }
+    enters
+}
+
+/// The versions `holder` could move to, newest first, that admit `new`.
+///
+/// shortcut: each holder is lifted alone, against what the lock file has of the others, so two that pin
+/// each other do not move. Choose them together if real updates are left out for it.
+priv fn CrateSearch.lifts(
+    s: CrateSearch, now: KnownCrates, found: std.BTreeMap<CrateId, ReachedCrate>, holder: CrateId, new: CrateId, mut run: LockRun,
+) -> Vec<(CrateId, CratePackage)>
+    needs { Fetch }
+    fails { Refused, ReportError }
+{
+    let lifted: Vec<(CrateId, CratePackage)> = []
+    // The one updated when it stays, not from crates.io, what a fixed package may need, or what already moved.
+    if holder == s.old || !holder.listed() || s.patches.contains(holder.name) || s.cone.contains(holder)
+        || !s.lock.packages.contains(holder)
+    {
+        return lifted
+    }
+    let takers: Vec<CrateNeed> = []
+    for by in found.keys_cloned() {
+        let places = taken_for(found, by, holder) ?? []
+        if places.is_empty() { continue }
+        if now.packages.get_view(by) is .Some(p) {
+            for i in places { takers.push(p.needs[i].clone()) }
+        }
+    }
+    let asked: Vec<str> = if found.get_view(holder) is .Some(one) { one.asked.names.to_vec_cloned() } else { [] }
+    for to in run.crate_versions(holder.name)? {
+        let newer = to.shares_range(holder) && to.version.cmp_precedence(holder.version) is .Greater
+        if !newer || !(takers.all { n => n.fits(to, s.patches) }) { continue }
+        let package = run.crate_package_of(to) catch { Refused { .. } => continue }
+        let admits = package.needs.all { n => n.name != new.name || n.optional || n.fits(new, s.patches) }
+        if admits && package.lacks(asked).is_none() { lifted.push((to.clone(), package)) }
+    }
+    lifted
+}

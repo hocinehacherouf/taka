@@ -239,6 +239,7 @@ fn apply(cli: &Cli, file: &Path, path: &Path) -> Result<u8, Box<dyn Error>> {
         generated_at: now,
         applied: Vec::new(),
         skipped: Vec::new(),
+        written: Vec::new(),
         errors: Vec::new(),
     };
     let refused = |message| ReportError {
@@ -250,10 +251,8 @@ fn apply(cli: &Cli, file: &Path, path: &Path) -> Result<u8, Box<dyn Error>> {
             match plan::apply(path, &planned, &config, &ecosystems, now) {
                 Ok(edits) => report.applied = edits,
                 Err(refusal) => {
-                    // A written file holds all of its edits.
-                    let written = &refusal.written;
-                    let edits = planned.edits.into_iter();
-                    report.applied = edits.filter(|edit| written.contains(&edit.path)).collect();
+                    report.applied = refusal.done(planned.edits);
+                    report.written = refusal.written;
                     report.errors.push(refused(refusal.message));
                 }
             }

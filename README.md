@@ -15,7 +15,7 @@ Only `apply` changes files, and only the dependency references a plan lists.
 | --- | --- | --- | --- | --- |
 | Docker | `Dockerfile`, Compose files, images named in workflows and actions | the registry of each image | yes | yes |
 | GitHub Actions | workflows, `action.yml`, `actions.lock` | GitHub | yes | yes, not while there is an `actions.lock` |
-| Cargo | `Cargo.toml`, `Cargo.lock` (versions 3 and 4), `.cargo/config.toml` | crates.io | yes | `Cargo.lock` only, for [updates that `Cargo.toml` already allows](#writing-cargolock) |
+| Cargo | `Cargo.toml`, `Cargo.lock` (versions 3 and 4), `.cargo/config.toml` | crates.io | yes | `Cargo.lock`, and the requirement in `Cargo.toml` when [an update needs it](#writing-cargolock) |
 | npm | `package.json`, `package-lock.json` and `npm-shrinkwrap.json` (lockfileVersion 2 and 3), `.npmrc` | registry.npmjs.org | yes | not yet |
 | pnpm | `package.json`, `pnpm-lock.yaml` (lockfileVersion 6.x, 9.x and 13.0), `pnpm-workspace.yaml`, `.npmrc` | registry.npmjs.org | yes | not yet |
 | pip | `requirements*.txt`, `requirements/*.txt`, `constraints*.txt`, `pip.conf` and `pip.ini` (these three for their index options only) | pypi.org | yes | not yet |
@@ -37,17 +37,61 @@ private registries.
 
 ### Writing `Cargo.lock`
 
-taka writes `Cargo.lock`, without running cargo, for updates that the requirement in
-`Cargo.toml` already allows. It writes the version, the checksum, the list of what the updated
-package depends on and the lines that name it, and removes the packages that nothing needs any
-more. It also moves the packages that have to move with the update, each within its own range
-(the same major version; under 1.0, the same minor or patch) and never to an older version, and
-adds those the update needs: at most 20 in all for one update. Before writing, taka checks the
-whole lock file, before and after the update, against the manifests and the crates.io index.
-About 9 in 10 of the updates whose own version the policy allows are written, in a project with no
-package from git, from another registry or from a path outside the workspace.
+taka writes `Cargo.lock`, without running cargo, and the requirement in `Cargo.toml` when the
+new version needs another one. In `Cargo.lock` it writes the version, the checksum, the list of
+what the updated package depends on and the lines that name it, and removes the packages that
+nothing needs any more. It also moves the packages that have to move with the update, each within
+its own range (the same major version; under 1.0, the same minor or patch) and never to an older
+version, and adds those the update needs: at most 20 in all for one update. Before writing, taka
+checks the whole lock file, before and after the update, against the manifests and the crates.io
+index. About 9 in 10 of the updates that `Cargo.toml` already allows, and whose own version the
+policy allows, are written, in a project with no package from git, from another registry or from a
+path outside the workspace.
 
-The promise is this: if cargo accepts the lock file before the update, it accepts it after. taka
+#### Requirements in `Cargo.toml`
+
+taka rewrites a requirement on a crates.io crate that is one version, bare or with `^`. It keeps
+the operator and the number of parts, and changes only what is between the quotes:
+
+```toml
+itoa = "0.4"                                                # becomes "1.0"
+clap = { version = "^3.2.1", features = ["derive"] }        # becomes "^4.5.3"
+```
+
+Every declaration that admits the old version and not the new one changes, in the manifests of the
+members or in the root `[workspace.dependencies]`, and the requirements and the lock file are one
+edit. The old version can stay in the lock file beside the new one, when another package still
+needs it: `plan` says so, and what was wrong with that version, a vulnerability too, stays with it.
+
+An update is left out, with the reason and no cargo command, when:
+
+- a requirement that keeps the version out uses `=`, `~`, `<` or `>`, is a list or a wildcard
+  (it holds the version on purpose), or is not written between two plain double quotes;
+- the new version lacks a feature that the project enables, or conflicts on a `links` library;
+- more than 20 packages would have to move or be added;
+- a version of the new range is already in the lock file;
+- there is no lock file;
+- another `Cargo.lock` in the scanned directory takes a package of this project by its path (as
+  `fuzz/Cargo.lock` often does): it would no longer match that manifest. taka compares package
+  names. A lock file it cannot read (format 1 or 2), or that `ignore.paths` hides, is not seen and
+  can still go stale.
+
+The newest allowed version that the requirements admit is proposed; when there is none, the newest
+allowed one, with its requirement. An update to another semver range (`0.12` to `0.13`, `0.0.5`
+to `0.0.7`, `1.x` to `2.x`) is major. A lock file that cargo accepts does not mean that the code
+compiles with the new major, so the presets send these updates to `review`: they are written only
+with `--accept <name>`, or by a policy that allows major updates. One exception: a fix of an
+exploited vulnerability that the preset allows is written, unless the exploited version would stay
+in the lock file beside the new one; it then needs `--accept <name>`. taka does not see that a
+crate was renamed between two majors, that some crates must move together, or a comment such as
+"do not update".
+
+Measured on 224 projects with every version allowed: 3,864 edits, against 3,216 before taka wrote
+requirements, and real cargo refused none of the lock files. Under the default policy the count does
+not change (3,210 against 3,211: one `0.x` update now waits for `--accept`).
+
+The promise is this: if cargo accepts the manifests and the lock file before the update, it accepts
+them after (the other lock files of a repository are covered only as said above). taka
 does not fetch git: it does not know what a package from git, from another registry or from a path
 outside the workspace requires. So it changes nothing that such a package may need, that is the
 package and all it reaches in the lock file, and skips an update that would. It does not move a
@@ -71,9 +115,7 @@ no preset and has no `on: current` rule that allows them lets nothing enter.
 An update is skipped, with the reason, when no allowed version fits, when more than 20 packages
 would have to move or be added, or when a package that does not move holds another back. The
 reason then comes without a cargo command: most would fail, and the others would lock versions
-taka has not judged. When a requirement in `Cargo.toml` is what keeps the version out, change it
-first: `Cargo.toml` is never written, and the newest allowed version that its requirement admits
-is proposed. When there is none, the newest allowed one is reported and left out.
+taka has not judged.
 
 No `Cargo.lock` is written, for any of its packages, when:
 
@@ -99,7 +141,8 @@ No `Cargo.lock` is written, for any of its packages, when:
 An update is also left out when the new version is yanked, or needs a newer Rust than the
 `rust-version` the project declares.
 
-`plan` prints under each lock edit the dependencies the package gains or loses, the packages that
+`plan` prints under each lock edit the requirements it changes, whether the old version stays, the
+dependencies the package gains or loses, the packages that
 move, are added or are removed, and lists each entering version with its verdict. To prove an
 update it reads the index file of every crates.io package in the lock file, and of those that
 would enter: their names go to index.crates.io and to OSV, as those of the locked packages already
@@ -108,15 +151,18 @@ from a path. Nothing is downloaded. Entering versions are judged one after the o
 the largest lock file measured, of 877 packages, `plan` takes up to about a minute on a first run and
 about 7 from the cache.
 
-`apply` uses no network and recomputes the lock file only, so trust a plan file as you would a
-pull request. It has no manifest to read, so it refuses a plan that touches what a package from git
-or another registry reaches, but not what a path package outside the workspace reaches: the lock
-file does not tell it from a member. Read the packages that move, are added and are removed, which `apply`
-prints. A
-hand-edited plan can pick another version in range, which `apply` cannot judge offline (cargo
-refuses a wrong checksum and drops a package that nothing needs), and one that wrongly removes a
-package makes cargo add it again at its newest version, which nobody judged. `apply` also cannot
-know that a new version was yanked after the plan was made.
+`apply` uses no network. It recomputes the text of each requirement from the files of the plan and
+refuses any other, then recomputes the lock file. It sees only the files the plan lists, so trust a
+plan file as you would a pull request: a hand-edited plan that leaves out a lock file or a manifest,
+or that drops the old version while a package still needs it, can leave a lock file that cargo then
+refuses with `--locked`. It does not repeat the check of the other lock files. It refuses a plan
+that touches what a package from git or another registry reaches, but not what a path package
+outside the workspace reaches: the lock file does not tell it from a member. Read the requirements
+and the packages that move, are added and are removed, which `apply` prints. A hand-edited plan
+can pick another version, in the same range or in another one, which `apply` cannot judge offline
+(cargo refuses a wrong checksum and drops a package that nothing needs), and one that wrongly
+removes a package makes cargo add it again at its newest version, which nobody judged. `apply`
+also cannot know that a new version was yanked after the plan was made.
 
 ### Limits of the package managers
 

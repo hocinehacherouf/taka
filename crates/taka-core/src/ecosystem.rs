@@ -42,6 +42,10 @@ impl Net<'_> {
 /// Each package is "name version"; each list is sorted.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct LockChange {
+    /// The version updated stays beside the new one: a package from crates.io still needs it. Only the
+    /// project's own packages then name the new one; another that does says so in `entries`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub kept: bool,
     /// What the entry names from now on, and no longer.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub added: Vec<String>,
@@ -56,7 +60,8 @@ pub struct LockChange {
 }
 
 /// An entry that moves, is added, or only gains or loses dependencies.
-/// What names a package that moves follows it: `added` and `dropped` are what changes after that.
+/// What names a package that moves follows it, but see [`LockChange::kept`]: `added` and `dropped`
+/// are what changes after that.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct EntryChange {
     pub name: String,
@@ -71,6 +76,17 @@ pub struct EntryChange {
     pub added: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dropped: Vec<String>,
+}
+
+/// A line of a manifest that an update changes together with the lock file.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RequirementChange {
+    /// Relative to the scanned root, with `/`.
+    pub path: String,
+    pub line: u32,
+    /// The whole line, without its ending.
+    pub before: String,
+    pub after: String,
 }
 
 /// The verdict on a version that would enter a lock file: its name, the version it takes the place
@@ -191,6 +207,16 @@ pub trait Ecosystem: Sync {
     fn admits(&self, _dep: &Dependency, _version: &str) -> bool {
         true
     }
+    /// The lines of `manifests`, each a path and its text, that keep `dep`, an entry of their lock file,
+    /// from `version`, in the order given then by line. Pure text. `Err` says why one is not rewritten.
+    fn requirements(
+        &self,
+        _dep: &Dependency,
+        _version: &str,
+        _manifests: &[(&Path, &str)],
+    ) -> Result<Vec<RequirementChange>, String> {
+        Ok(Vec::new())
+    }
     /// `lock` with `dep`, an entry as the lock file alone reads, at `version`, changed as
     /// `change` says and no further. Pure text.
     fn relock(
@@ -204,7 +230,7 @@ pub trait Ecosystem: Sync {
         Err("taka does not write this lock file yet".into())
     }
     /// What `relock` has to change for that update, from what the registry says and `manifests`,
-    /// each a path and its text, those of the whole lock file.
+    /// those of the whole lock file: each a path, its text, and its text as the update leaves it.
     /// `judge` says what may enter beside `dep`: only what it allows does.
     /// `Err` says why it cannot be written and, when a source failed to answer, that failure.
     fn relocks(
@@ -212,7 +238,7 @@ pub trait Ecosystem: Sync {
         _dep: &Dependency,
         _lock: &str,
         _version: &str,
-        _manifests: &[(&Path, &str)],
+        _manifests: &[(&Path, &str, &str)],
         _judge: &MayEnter,
         _net: &Net,
     ) -> Result<LockChange, (String, Option<ReportError>)> {

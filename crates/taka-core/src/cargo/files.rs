@@ -1,17 +1,20 @@
 //! `Cargo.toml`, `Cargo.lock` and `.cargo/config.toml`, and how they speak for each other.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use globset::GlobSet;
 use serde::Deserialize;
+use toml::de::{DeTable, DeValue};
 use toml::{Spanned, Value};
 
+use super::requirement;
 use crate::discovery::ignore_set;
-use crate::ecosystem::{ByName, ExtractedFile, by_name, lock_not_read};
+use crate::ecosystem::{ByName, ExtractedFile, RequirementChange, by_name, lock_not_read};
 use crate::model::{Declared, Dependency, EcosystemId, Location, LockEntry, PinSource, Reference};
-use crate::parse::{Lines, inside, toml_document};
+use crate::parse::{Lines, inside, slashed, toml_document};
 
 pub(super) const MANIFEST: &str = "Cargo.toml";
 pub(super) const LOCK: &str = "Cargo.lock";
@@ -22,6 +25,7 @@ pub(super) const CRATES_IO: [&str; 2] = [
 pub(super) const FOREIGN: &str = "not from crates.io";
 const NO_LOCK: &str = "no lockfile: the version in use is not known";
 const NOT_LOCKED: &str = "not in Cargo.lock";
+const ON_PURPOSE: &str = "which holds the version on purpose; change it by hand";
 
 pub(super) fn is_config(path: &Path) -> bool {
     path.parent().is_some_and(|p| p.ends_with(".cargo"))
@@ -330,6 +334,138 @@ pub(super) fn manifest(path: &Path, content: &str) -> Result<Vec<Dependency>, St
     Ok(found.collect())
 }
 
+/// What `requirement`, which keeps `version` out, becomes.
+fn renewed(requirement: &str, version: &semver::Version) -> Result<String, String> {
+    let parsed = super::requirement(requirement)?;
+    let [one] = &parsed.comparators[..] else {
+        return Err(ON_PURPOSE.into());
+    };
+    // A pre-release may hold an `x`.
+    let numbers = requirement.split(['-', '+']).next().unwrap_or_default();
+    if one.op != semver::Op::Caret || numbers.contains(['*', 'x', 'X']) {
+        return Err(ON_PURPOSE.into());
+    }
+    let full = !one.pre.is_empty() || !version.pre.is_empty();
+    let parts = match (one.minor, one.patch) {
+        _ if full => 3,
+        (None, _) => 1,
+        (_, None) => 2,
+        _ => 3,
+    };
+    let numbers = [version.major, version.minor, version.patch];
+    let numbers: Vec<String> = numbers[..parts].iter().map(u64::to_string).collect();
+    let mut text = numbers.join(".");
+    if !version.pre.is_empty() {
+        text = format!("{text}-{}", version.pre);
+    }
+    let start = requirement.find(|c: char| c.is_ascii_digit());
+    let start = &requirement[..start.unwrap_or_default()];
+    let end = &requirement[requirement.trim_end().len()..];
+    Ok(format!("{start}{text}{end}"))
+}
+
+/// The requirement of `spec`, with its place, if it declares the crate `name` from crates.io.
+fn required<'a>(
+    key: &str,
+    spec: &'a Spanned<DeValue>,
+    name: &str,
+) -> Option<(&'a str, Range<usize>)> {
+    let (mut package, mut version) = (key, spec);
+    if let Some(table) = spec.get_ref().as_table() {
+        let text = |field: &str| table.get(field).and_then(|value| value.get_ref().as_str());
+        // `crates-io` is the name cargo gives crates.io itself.
+        let registry = table.get("registry").is_some() && text("registry") != Some("crates-io");
+        let elsewhere = ["workspace", "path", "git", "registry-index"];
+        if registry || elsewhere.iter().any(|field| table.get(*field).is_some()) {
+            return None;
+        }
+        package = text("package").unwrap_or(key);
+        // Without a version it admits all.
+        version = table.get("version")?;
+    }
+    let text = version.get_ref().as_str()?;
+    (crate_key(package) == crate_key(name)).then(|| (text, version.span()))
+}
+
+/// The table under `key`, when there is one.
+fn under<'a, 'i>(table: &'a DeTable<'i>, key: &str) -> Option<&'a DeTable<'i>> {
+    table.get(key).and_then(|value| value.get_ref().as_table())
+}
+
+/// The lines of the manifest at `path` that change for `name` to go from `old` to `new`.
+pub(super) fn requirements(
+    path: &Path,
+    content: &str,
+    name: &str,
+    old: &semver::Version,
+    new: &semver::Version,
+) -> Result<Vec<RequirementChange>, String> {
+    let shown = path.display();
+    let lines = Lines::new(content);
+    let root = DeTable::parse(content).map_err(|error| format!("{shown}: {}", error.message()))?;
+    let root = root.get_ref();
+    let targets = under(root, "target").into_iter().flat_map(|t| t.values());
+    let targets = targets.filter_map(|target| target.get_ref().as_table());
+    let tables = targets.chain(under(root, "workspace")).chain([root]);
+    let entries = tables.flat_map(|of| {
+        let kinds = [
+            "dependencies",
+            "dev-dependencies",
+            "dev_dependencies",
+            "build-dependencies",
+            "build_dependencies",
+        ];
+        let found = kinds.into_iter().filter_map(|kind| under(of, kind));
+        found.flat_map(|entries| entries.iter())
+    });
+    // By line, then by place: what the quotes hold and its new text.
+    let mut edits: BTreeMap<u32, BTreeMap<usize, (usize, String)>> = BTreeMap::new();
+    for (key, spec) in entries {
+        let Some((text, at)) = required(key.get_ref(), spec, name) else {
+            continue;
+        };
+        let wanted = requirement(text).map_err(|_| {
+            format!(
+                "{shown} requires `{text}`, which does not parse; change that requirement first"
+            )
+        })?;
+        if !wanted.matches(old) || wanted.matches(new) {
+            continue;
+        }
+        let refused = |why| format!("{shown} requires `{text}`, {why}");
+        let after = renewed(text, new).map_err(refused)?;
+        let line = lines.at(at.start);
+        let checked = requirement(&after).is_ok_and(|r| r.matches(new) && !r.matches(old));
+        // Only a text written as it reads can be replaced in place.
+        if !checked || content.get(at.clone()) != Some(format!("\"{text}\"").as_str()) {
+            return Err(format!("{shown}:{line}: taka does not rewrite this text"));
+        }
+        let of_line = edits.entry(line).or_default();
+        of_line.insert(at.start + 1, (at.end - 1, after));
+    }
+    if edits.is_empty() {
+        return Ok(Vec::new());
+    }
+    let path = slashed(path).ok_or_else(|| format!("{shown}: the path is not UTF-8"))?;
+    let changed = edits.into_iter().map(|(line, edits)| {
+        let first = *edits.keys().next().unwrap_or(&0);
+        let start = content[..first].rfind('\n').map_or(0, |at| at + 1);
+        let before = content[start..].lines().next().unwrap_or_default();
+        let mut after = before.to_string();
+        // From the right, so that the places before stay.
+        for (at, (end, text)) in edits.into_iter().rev() {
+            after.replace_range(at - start..end - start, &text);
+        }
+        RequirementChange {
+            path: path.clone(),
+            line,
+            before: before.into(),
+            after,
+        }
+    });
+    Ok(changed.collect())
+}
+
 /// Whether a configuration may build other code than the locked one: it overrides paths, or
 /// includes a file, which taka does not read and which could.
 fn may_override(content: &str) -> bool {
@@ -346,7 +482,7 @@ pub(super) fn replaces_crates_io(content: &str) -> Result<bool, String> {
     Ok(source.is_some() || may_override(content))
 }
 
-fn package_name(content: &str) -> Option<String> {
+pub(super) fn package_name(content: &str) -> Option<String> {
     let manifest: toml::Table = toml_document(content).ok()?;
     let name = manifest.get("package")?.get("name")?;
     name.as_str().map(String::from)
@@ -417,7 +553,7 @@ impl Listed {
 
 /// The names of the packages a lock file has no source for, its workspace, and whether it
 /// lists a patch it does not use.
-fn members(content: &str) -> (BTreeSet<String>, bool) {
+pub(super) fn members(content: &str) -> (BTreeSet<String>, bool) {
     let Ok(lock) = toml_document::<Lock>(content) else {
         return Default::default();
     };
@@ -684,12 +820,17 @@ pub(super) fn pair(files: &mut [ExtractedFile]) {
         let skipped = roots
             .get(dir)
             .is_some_and(|listed| listed.misses(&manifest_dirs));
-        let incomplete = if unread.iter().any(near) || skipped {
+        let incomplete = if unread.iter().any(near) {
             Some("a manifest could not be read".into())
+        } else if !manifest_dirs.contains(dir) {
+            // That of a workspace without a package: no name in the lock file tells of it.
+            Some(format!("{} was not read", dir.join(MANIFEST).display()))
         } else if let Some(member) = missing {
             Some(format!(
                 "the manifest of `{member}` was not read for this lock file"
             ))
+        } else if skipped {
+            Some("a manifest could not be read".into())
         } else if let Some(added) = added {
             Some(format!("`{added}` is not in the lock file"))
         } else {

@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use serde::Deserialize;
 
-use crate::ecosystem::{Ecosystem, ExtractedFile, LockChange, MayEnter, Net};
+use crate::ecosystem::{Ecosystem, ExtractedFile, LockChange, MayEnter, Net, RequirementChange};
 use crate::engine::in_parallel;
 use crate::fetch::{Method, Request, SourceError, check_status, transport_error};
 use crate::model::{
@@ -21,7 +21,7 @@ use crate::model::{
 use crate::parse::{MAX_BYTES, MAX_LOCKFILE_BYTES, made_of};
 use crate::policy::Action;
 use crate::report::ReportError;
-use crate::version::VersionOrder;
+use crate::version::{VersionOrder, range};
 
 const INDEX_HOST: &str = "index.crates.io";
 const INDEX_TTL: Duration = Duration::from_secs(3600);
@@ -146,29 +146,20 @@ fn requirement(text: &str) -> Result<semver::VersionReq, String> {
     semver::VersionReq::parse(text).map_err(|_| format!("`{text}`, which does not parse"))
 }
 
-/// The requirement of a manifest that keeps `dep` from `version`: no cargo command changes that.
-fn held_back_by(dep: &Dependency, version: &str) -> Option<String> {
-    let declared = dep.locked.as_ref()?.declared.as_ref().ok()?;
-    let old = semver::Version::parse(dep.reference.version.as_deref()?).ok()?;
-    let new = semver::Version::parse(version).ok()?;
-    let change = |declared: &Declared, why: &str| {
-        let (path, text) = (declared.path.display(), &declared.requirement);
-        format!("{path} requires `{text}`, which {why}; change that requirement first")
-    };
-    let outside = format!("does not admit {new}");
+/// Whether a requirement among `declared` keeps the package at `old` from `new`.
+fn held_back_by(declared: &[Declared], old: &semver::Version, new: &semver::Version) -> bool {
     // A declaration that admits neither version is another entry's, unless all of them do.
-    let mut ours = false;
+    let mut ours = declared.is_empty();
     for one in declared {
         let Ok(wanted) = requirement(&one.requirement) else {
-            return Some(change(one, "does not parse"));
+            return true;
         };
-        match (wanted.matches(&old), wanted.matches(&new)) {
-            (true, false) => return Some(change(one, &outside)),
+        match (wanted.matches(old), wanted.matches(new)) {
+            (true, false) => return true,
             (old, new) => ours |= old || new,
         }
     }
-    let first = declared.first().filter(|_| !ours);
-    first.map(|one| change(one, &outside))
+    !ours
 }
 
 /// Whether `lock` is small enough to be written.
@@ -182,12 +173,25 @@ pub(crate) fn writable(dep: &Dependency, version: &str, lock: &str) -> Result<()
     Ok(())
 }
 
-/// `why` taka does not write the update, and the command that does it.
+pub(crate) fn is_lock(path: &str) -> bool {
+    Path::new(path).ends_with(files::LOCK)
+}
+
+/// The first package of `manifests` that the lock file `other` takes from a path, by its name.
+pub(crate) fn also_locked(manifests: &[(&Path, &str)], other: &str) -> Option<String> {
+    let (taken, _) = files::members(other);
+    let names = manifests.iter();
+    let mut names = names.filter_map(|(_, content)| files::package_name(content));
+    names.find(|name| taken.contains(name))
+}
+
+/// `why` taka does not write the update, and the command that does it if its range stays.
 fn with_command(dep: &Dependency, version: &str, why: String) -> String {
     let old = dep.reference.version.as_deref().unwrap_or_default();
     // No command from a name or version that could be more than that in a shell.
-    let is_version = |v: &str| semver::Version::parse(v).is_ok();
-    if !is_crate_name(&dep.name) || !is_version(old) || !is_version(version) {
+    let range_of = |v: &str| semver::Version::parse(v).ok().map(|v| range(&v));
+    let same = range_of(old).is_some_and(|old| range_of(version) == Some(old));
+    if !is_crate_name(&dep.name) || !same {
         return why;
     }
     let name = &dep.name;
@@ -380,12 +384,36 @@ impl Ecosystem for Cargo {
         match dep.reference.pin_source {
             // An entry that declarations cover is written through `relock`.
             Some(PinSource::Lockfile) => Err("no manifest that was read declares it".into()),
-            _ => Err(format!("taka does not write {} yet", files::MANIFEST)),
+            _ => Err("no lockfile: taka changes a requirement only together with one".into()),
         }
     }
 
     fn admits(&self, dep: &Dependency, version: &str) -> bool {
-        held_back_by(dep, version).is_none()
+        let declared = dep
+            .locked
+            .as_ref()
+            .and_then(|entry| entry.declared.as_ref().ok());
+        let old = dep.reference.version.as_deref().unwrap_or_default();
+        match (declared, lock::version_of(old), lock::version_of(version)) {
+            (Some(declared), Ok(old), Ok(new)) => !held_back_by(declared, &old, &new),
+            _ => true,
+        }
+    }
+
+    fn requirements(
+        &self,
+        dep: &Dependency,
+        version: &str,
+        manifests: &[(&Path, &str)],
+    ) -> Result<Vec<RequirementChange>, String> {
+        let old = dep.reference.version.as_deref().unwrap_or_default();
+        let (old, new) = (lock::version_of(old)?, lock::version_of(version)?);
+        let mut changes = Vec::new();
+        for &(path, content) in manifests {
+            let found = files::requirements(path, content, &dep.name, &old, &new)?;
+            changes.extend(found);
+        }
+        Ok(changes)
     }
 
     fn relock(
@@ -410,13 +438,10 @@ impl Ecosystem for Cargo {
         dep: &Dependency,
         lock: &str,
         version: &str,
-        manifests: &[(&Path, &str)],
+        manifests: &[(&Path, &str, &str)],
         judge: &MayEnter,
         net: &Net,
     ) -> Result<LockChange, (String, Option<ReportError>)> {
-        if let Some(why) = held_back_by(dep, version) {
-            return Err((why, None));
-        }
         let cargo = |why| (with_command(dep, version, why), None);
         let entry = dep.locked.as_ref();
         let entry = entry.ok_or_else(|| cargo("what declares the entry is not known".into()))?;
@@ -431,21 +456,39 @@ impl Ecosystem for Cargo {
         let old = dep.reference.version.as_deref().unwrap_or_default();
         let old = lock.entry(&dep.name, old).map_err(cargo)?;
         let root = entry.at.path.parent().unwrap_or(Path::new(""));
-        let members = graph::members(root, manifests).map_err(cargo)?;
+        // The lock file is that of the manifests as they are, the new one of those the update leaves.
+        let was: Vec<_> = manifests
+            .iter()
+            .map(|&(path, was, _)| (path, was))
+            .collect();
+        let now: Vec<_> = manifests
+            .iter()
+            .map(|&(path, _, now)| (path, now))
+            .collect();
+        let was = graph::members(root, &was).map_err(cargo)?;
+        let members = graph::members(root, &now).map_err(cargo)?;
         // What is neither a member nor from crates.io is left out: the graph takes it as fixed.
-        let mut own = BTreeMap::new();
-        for ((name, version), package) in members.packages {
-            let id = lock::Id {
-                name,
-                version,
-                source: None,
-            };
-            if !lock.packages.contains_key(&id) {
-                let why = format!("{} is a member, and is not locked", id.label());
-                return Err(cargo(why));
+        let known = |members: graph::Members| {
+            let mut packages = BTreeMap::new();
+            for ((name, version), package) in members.packages {
+                let id = lock::Id {
+                    name,
+                    version,
+                    source: None,
+                };
+                if !lock.packages.contains_key(&id) {
+                    let why = format!("{} is a member, and is not locked", id.label());
+                    return Err(cargo(why));
+                }
+                packages.insert(id, package);
             }
-            own.insert(id, package);
-        }
+            Ok(graph::Known {
+                packages,
+                patches: members.patches,
+            })
+        };
+        let rust = members.rust.clone();
+        let (mut was, mut known) = (known(was)?, known(members)?);
 
         let new = lock::Id {
             version: lock::version_of(version).map_err(cargo)?,
@@ -472,13 +515,10 @@ impl Ecosystem for Cargo {
                 _ => return Err(cargo(format!("{} is not in the index", id.label()))),
             }
         }
-        let mut known = graph::Known {
-            packages: own,
-            patches: members.patches,
-        };
         for &(id, one) in &said {
             let package = one.package.as_ref();
             let package = package.map_err(|why| cargo(format!("{}: {why}", id.label())))?;
+            was.packages.insert(id.clone(), package.clone());
             known.packages.insert(id.clone(), package.clone());
         }
 
@@ -489,7 +529,7 @@ impl Ecosystem for Cargo {
         if next.yanked {
             return Err(cargo(format!("{} is yanked", new.label())));
         }
-        let rust = members.rust.as_ref();
+        let rust = rust.as_ref();
         if let Some(why) = too_new(next.rust_version.as_deref(), rust).map_err(cargo)? {
             // No command: cargo would lock it too.
             return Err((format!("{} {version} {why}", dep.name), None));
@@ -532,7 +572,7 @@ impl Ecosystem for Cargo {
                 })
             },
         };
-        let found = graph::solve(&lock, &known, &old, version, &next.cksum, &offers);
+        let found = graph::solve(&lock, &was, &known, &old, version, &next.cksum, &offers);
         // No command: most would fail, and the others would lock versions nobody judged.
         found.map_err(|stop| (stop.why, stop.failed))
     }

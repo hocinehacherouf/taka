@@ -165,23 +165,33 @@ impl VersionOrder {
 
     /// Between two versions that `compare` reads.
     pub fn update_type(self, from: &str, to: &str) -> UpdateType {
+        // Beside the parts, what makes an update major whatever they say.
         let parts = |version: &str| {
             let parts = match self {
-                VersionOrder::Tag => TagVersion::parse(version).map(|v| (0, v.parts)),
+                VersionOrder::Tag => TagVersion::parse(version).map(|v| ((0, 0, 0), v.parts)),
                 VersionOrder::Semver => {
-                    semver(version).map(|v| (0, vec![v.major, v.minor, v.patch]))
+                    semver(version).map(|v| (range(&v), vec![v.major, v.minor, v.patch]))
                 }
                 VersionOrder::Pep440 => {
-                    pep440::Version::parse(version).map(|v| (v.epoch, v.release))
+                    pep440::Version::parse(version).map(|v| ((v.epoch, 0, 0), v.release))
                 }
             };
             parts.expect("a candidate is a version")
         };
-        let ((from_epoch, from), (to_epoch, to)) = (parts(from), parts(to));
-        if from_epoch != to_epoch {
+        let ((from_range, from), (to_range, to)) = (parts(from), parts(to));
+        if from_range != to_range {
             return UpdateType::Major;
         }
         first_difference(&from, &to)
+    }
+}
+
+/// Cargo locks one version of a crate per range: a major, or under 0 a minor or a patch. npm's `^` is the same.
+pub(crate) fn range(version: &semver::Version) -> (u64, u64, u64) {
+    match (version.major, version.minor) {
+        (0, 0) => (0, 0, version.patch),
+        (0, minor) => (0, minor, 0),
+        (major, _) => (major, 0, 0),
     }
 }
 
@@ -331,6 +341,20 @@ mod tests {
         assert_eq!(Pep440.update_type("1.0", "1.0.1"), UpdateType::Patch);
         assert_eq!(Pep440.update_type("1", "1.2"), UpdateType::Minor);
         assert_eq!(Pep440.update_type("1.0", "1!1.0"), UpdateType::Major);
+        for (from, to, want) in [
+            ("0.12.1", "0.13.0", UpdateType::Major),
+            ("0.0.5", "0.0.7", UpdateType::Major),
+            ("0.12.1", "0.12.4", UpdateType::Patch),
+            ("1.2.0", "1.3.0", UpdateType::Minor),
+            ("1.0.0-rc.1", "1.0.0", UpdateType::Patch),
+        ] {
+            assert_eq!(Semver.update_type(from, to), want, "{from} {to}");
+        }
+        assert_eq!(Pep440.update_type("0.1", "0.2"), UpdateType::Minor);
+        assert_eq!(
+            VersionOrder::Tag.update_type("v0.1.0", "v0.2.0"),
+            UpdateType::Minor
+        );
     }
 
     #[test]

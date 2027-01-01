@@ -1,6 +1,18 @@
 [
   {
     "method": "GET",
+    "url": "https://index.crates.io/bi/tf/bitflags",
+    "status": 200,
+    "body_file": "bitflags.jsonl"
+  },
+  {
+    "method": "GET",
+    "url": "https://index.crates.io/re/do/redox_syscall",
+    "status": 200,
+    "body_file": "redox_syscall.jsonl"
+  },
+  {
+    "method": "GET",
     "url": "https://index.crates.io/ti/me/time",
     "status": 200,
     "body_file": "time.jsonl"

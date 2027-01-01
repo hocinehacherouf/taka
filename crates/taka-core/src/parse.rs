@@ -95,6 +95,12 @@ pub(crate) fn inside(base: &Path, relative: &str) -> Option<PathBuf> {
     Some(at)
 }
 
+/// `path` written with `/`; None when it is not UTF-8.
+pub(crate) fn slashed(path: &Path) -> Option<String> {
+    let parts: Option<Vec<_>> = path.iter().map(|part| part.to_str()).collect();
+    parts.map(|parts| parts.join("/"))
+}
+
 /// Whether `s` is not empty and holds only ASCII letters, digits and `extra`.
 pub(crate) fn made_of(s: &str, extra: &str) -> bool {
     !s.is_empty()

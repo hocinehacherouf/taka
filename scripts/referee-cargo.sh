@@ -33,6 +33,24 @@ referee() {
   jq -r --arg of "$1" '"referee: \($of): \(.plan.edits | length) lock edits applied, \(.plan.skipped | length) skipped"' "$work/$1.json"
 }
 
+# A new major beside the old one: cargo must accept the requirement and the lock file together.
+referee cargo-major
+if grep -A1 '^name = "itoa"$' Cargo.lock | grep -q '^version = "0.4.8"$'; then
+  echo "referee: itoa is still 0.4.8" >&2
+  exit 1
+fi
+# redox_syscall, held by its `=`, still needs bitflags 1, which stays beside the new one.
+if [ "$(grep -c '^name = "bitflags"$' Cargo.lock)" != 2 ] ||
+  ! grep -A1 '^name = "bitflags"$' Cargo.lock | grep -q '^version = "1.3.2"$'; then
+  echo "referee: Cargo.lock does not have bitflags 1.3.2 and a newer one" >&2
+  exit 1
+fi
+if grep -q '"0\.4"' Cargo.toml || ! grep -q 'default-features = false' Cargo.toml ||
+  ! grep -qx 'redox_syscall = "=0.2.16"' Cargo.toml; then
+  echo "referee: Cargo.toml is not as it should be" >&2
+  exit 1
+fi
+
 referee cargo
 # tokio-util 0.7.11 no longer needs tracing: the update has to take it out.
 if grep -q '^name = "tracing"' Cargo.lock; then

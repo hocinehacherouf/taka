@@ -109,10 +109,16 @@ fn many(n: usize, noun: &str) -> String {
     format!("{n} {noun}{s}")
 }
 
+/// How many files `edits` write.
+fn files(edits: &[Edit]) -> usize {
+    let all: BTreeSet<&str> = edits.iter().flat_map(Edit::files).collect();
+    all.len()
+}
+
 /// What `apply` would write, and what the plan leaves out.
 fn planned(out: &mut String, plan: &Plan) {
     let edits = many(plan.edits.len(), "edit");
-    let files = many(plan.files.len(), "file");
+    let files = many(files(&plan.edits), "file");
     let left = plan.skipped.len();
     line(out, &format!("Plan: {edits} in {files}, {left} left out."));
     for edit in &plan.edits {
@@ -133,9 +139,18 @@ fn edit_line(out: &mut String, edit: &Edit) {
     let accepted = if edit.accepted { " (accepted)" } else { "" };
     let change = format!("{} {} -> {}", edit.name, edit.from, edit.version);
     line(out, &format!("  {at:<28}  {change}{pinned}{accepted}"));
+    for one in &edit.requirements {
+        let (before, after) = (one.before.trim(), one.after.trim());
+        let at = format!("{}:{}", one.path, one.line);
+        line(out, &format!("      {at}: {before} -> {after}"));
+    }
     let Some(lock) = &edit.lock else {
         return;
     };
+    if lock.kept {
+        let stays = "stays in the lock file, other packages need it";
+        line(out, &format!("      {stays}: {} {}", edit.name, edit.from));
+    }
     let entries = &lock.entries;
     let moves = entries.iter().filter_map(|one| {
         let from = one.from.as_ref().filter(|&from| *from != one.version)?;
@@ -168,23 +183,22 @@ fn edit_line(out: &mut String, edit: &Edit) {
 /// The report of `apply`, done or refused.
 pub fn applied(report: &Applied) -> String {
     let mut out = String::new();
-    let files: BTreeSet<&str> = report.applied.iter().map(|e| e.path.as_str()).collect();
     if !report.errors.is_empty() {
         for error in &report.errors {
             line(&mut out, &format!("error: {}", error.message));
         }
         // Only a failure between two files leaves some written.
-        if files.is_empty() {
+        if report.written.is_empty() {
             line(&mut out, "Nothing was written.");
         } else {
-            let files = Vec::from_iter(files).join(", ");
+            let files = report.written.join(", ");
             line(&mut out, &format!("Written: {files}"));
             line(&mut out, "The directory is partly updated.");
         }
         return out;
     }
     let updates = many(report.applied.len(), "update");
-    let files = many(files.len(), "file");
+    let files = many(files(&report.applied), "file");
     line(&mut out, &format!("Applied {updates} in {files}."));
     for edit in &report.applied {
         edit_line(&mut out, edit);
@@ -367,8 +381,9 @@ mod tests {
     use std::path::Path;
 
     use taka_core::actions::GithubActions;
-    use taka_core::ecosystem::{Ecosystem, EntryChange, LockChange};
+    use taka_core::ecosystem::{Ecosystem, EntryChange, LockChange, RequirementChange};
     use taka_core::model::{DateOrigin, Dated, Facts, Location};
+    use taka_core::plan::Refusal;
     use taka_core::report::{ReportError, SCHEMA_VERSION, Summary};
 
     use super::*;
@@ -487,6 +502,7 @@ mod tests {
             before: String::new(),
             after: String::new(),
             lock: Some(LockChange {
+                kept: true,
                 added: names(&["a 1.0.0", "b 2.0.0"]),
                 dropped: names(&["c\u{1b} 1.0.0"]),
                 entries: vec![
@@ -505,9 +521,34 @@ mod tests {
                 ],
                 removed: names(&["d 1.0.0"]),
             }),
+            requirements: vec![RequirementChange {
+                path: "A/Cargo.toml".into(),
+                line: 7,
+                before: "  p = \"1\" #\u{1b}".into(),
+                after: "  p = \"2\" #\u{1b}".into(),
+            }],
             verdict: Action::Allow,
             accepted: false,
         };
+        // A manifest that sorts before the lock file is written before it: the edit is not done.
+        let refusal = |written: &[&str]| Refusal {
+            message: "cannot write".into(),
+            written: names(written),
+        };
+        let done = |written: &[&str]| refusal(written).done(vec![edit.clone()]).len();
+        assert_eq!(done(&["A/Cargo.toml", "Cargo.lock"]), 1);
+        assert_eq!((done(&["A/Cargo.toml"]), done(&["Cargo.lock"])), (0, 0));
+        let shown = applied(&Applied {
+            schema_version: SCHEMA_VERSION,
+            command: "apply".into(),
+            generated_at: jiff::Timestamp::UNIX_EPOCH,
+            applied: Vec::new(),
+            skipped: Vec::new(),
+            written: names(&["A/Cargo.toml"]),
+            errors: report.errors.clone(),
+        });
+        assert!(shown.contains("\nWritten: A/Cargo.toml\n"), "{shown}");
+        assert!(!shown.contains("Nothing was written."), "{shown}");
         let plan = Plan {
             expires_at: jiff::Timestamp::UNIX_EPOCH,
             files: Vec::new(),
@@ -518,7 +559,9 @@ mod tests {
             plan: Some(plan),
             ..report
         });
-        let want = "\n      now depends on: a 1.0.0, b 2.0.0\n      \
+        let want = "\n      A/Cargo.toml:7: p = \"1\" #\u{fffd} -> p = \"2\" #\u{fffd}\n      \
+                    stays in the lock file, other packages need it: p 1.0.0\n      \
+                    now depends on: a 1.0.0, b 2.0.0\n      \
                     no longer depends on: c\u{fffd} 1.0.0\n      \
                     also moves: d\u{fffd} 1.0.0 -> 1.1.0\n      \
                     added to the lock file: e 1.0.0\n      \

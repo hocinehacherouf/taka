@@ -8,6 +8,7 @@ use std::sync::Arc;
 use super::files::{CRATES_IO, FOREIGN, dangling, named, parsed, without_commit};
 use super::is_crate_name;
 use crate::ecosystem::{EntryChange, LockChange};
+use crate::version::range;
 
 /// Ordered as cargo orders packages.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,6 +63,15 @@ fn ranked(source: &str) -> (usize, &str) {
     (kind.unwrap_or(kinds.len()), source)
 }
 
+/// What `by` names once `moves` are done, where it named `named`. `stays` is the version kept beside
+/// its new one: only the project's own packages, which have no source, leave it.
+fn followed(by: &Id, named: &Id, moves: &BTreeMap<Id, Id>, stays: Option<&Id>) -> Id {
+    let moved = moves
+        .get(named)
+        .filter(|_| stays != Some(named) || by.source.is_none());
+    moved.unwrap_or(named).clone()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Entry {
     pub checksum: Option<String>,
@@ -98,15 +108,6 @@ fn checksum<'a>(pin: Option<&'a str>, of: &str) -> Result<&'a str, String> {
     let hex = |b: u8| matches!(b, b'0'..=b'9' | b'a'..=b'f');
     pin.filter(|pin| pin.len() == 64 && pin.bytes().all(hex))
         .ok_or_else(|| format!("{of} is not 64 lowercase hexadecimal characters"))
-}
-
-/// Cargo locks one version of a crate per range: a major, or under 0 a minor or a patch.
-pub(super) fn range(version: &semver::Version) -> (u64, u64, u64) {
-    match (version.major, version.minor) {
-        (0, 0) => (0, 0, version.patch),
-        (0, minor) => (0, minor, 0),
-        (major, _) => (major, 0, 0),
-    }
 }
 
 impl Lock {
@@ -279,6 +280,7 @@ impl Lock {
     }
 
     /// [`Lock::updated`] with what moves, and without comparing: `change.removed` is not read.
+    /// With `change.kept`, `old` is there beside the new version.
     pub fn applied(
         &self,
         old: &Id,
@@ -309,6 +311,7 @@ impl Lock {
             false => Ok(()),
         };
         keep(old)?;
+        let stays = change.kept.then_some(old);
         let mut others = self
             .packages
             .keys()
@@ -339,6 +342,12 @@ impl Lock {
                 Some(from) => {
                     let was = self.entry(name, from)?;
                     keep(&was)?;
+                    if stays == Some(&was) && *from != text {
+                        return Err(format!(
+                            "`{}` stays: it may only change its dependencies",
+                            was.label()
+                        ));
+                    }
                     let id = Id {
                         version: to,
                         ..was.clone()
@@ -381,20 +390,21 @@ impl Lock {
 
         // The entries that move, what names them following, then those that are added.
         let mut lock = self.clone();
-        let moved: Vec<(Id, Entry)> = moves
+        let mut moved: Vec<(Id, Entry)> = moves
             .iter()
             .filter_map(|(was, to)| Some((to.clone(), lock.packages.remove(was)?)))
             .collect();
+        if let Some(old) = stays {
+            moved.push((old.clone(), entry.clone()));
+        }
         for (id, entry) in moved {
             if lock.packages.insert(id.clone(), entry).is_some() {
                 return Err(format!("`{}` is already locked", id.label()));
             }
         }
-        for entry in lock.packages.values_mut() {
+        for (by, entry) in &mut lock.packages {
             let named = std::mem::take(&mut entry.dependencies).into_iter();
-            entry.dependencies = named
-                .map(|id| moves.get(&id).cloned().unwrap_or(id))
-                .collect();
+            entry.dependencies = named.map(|id| followed(by, &id, &moves, stays)).collect();
         }
         for id in &adds {
             let entry = Entry {
@@ -457,7 +467,7 @@ impl Lock {
 
         let reached = lock.reach(lock.packages.keys().filter(|id| id.source.is_none()));
         let before = self.reach(self.packages.keys().filter(|id| id.source.is_none()));
-        let needless = adds.iter().find(|&id| !reached.contains(id));
+        let needless = adds.iter().chain(stays).find(|&id| !reached.contains(id));
         let lost = (before.contains(old) && !reached.contains(&new)).then_some(&new);
         if let Some(id) = needless.or(lost) {
             return Err(format!("nothing needs {}", id.label()));
@@ -477,12 +487,16 @@ impl Lock {
     /// to.
     pub fn changes(&self, new: &Lock, old: &Id, moves: &BTreeMap<Id, Id>) -> LockChange {
         let moved = |id: &Id| moves.get(id).unwrap_or(id).clone();
+        let stays = Some(old).filter(|old| new.packages.contains_key(old));
         let labels = |of: &BTreeSet<Id>, but: &BTreeSet<Id>| {
             let mut labels: Vec<String> = of.difference(but).map(Id::label).collect();
             labels.sort();
             labels
         };
-        let mut change = LockChange::default();
+        let mut change = LockChange {
+            kept: stays.is_some(),
+            ..LockChange::default()
+        };
         let mut were = BTreeMap::new();
         for (id, entry) in &self.packages {
             let to = moved(id);
@@ -493,11 +507,17 @@ impl Lock {
             }
         }
         change.removed.sort();
+        if let Some(was) = stays.and_then(|old| self.packages.get_key_value(old)) {
+            were.insert(was.0.clone(), was);
+        }
         let p = moved(old);
         for (id, entry) in &new.packages {
             let was = were.get(id);
-            let before = was.map(|(_, entry)| entry.dependencies.iter().map(moved).collect());
-            let before: BTreeSet<Id> = before.unwrap_or_default();
+            let before = was.map(|(_, entry)| entry.dependencies.iter());
+            let before = before.into_iter().flatten();
+            let before: BTreeSet<Id> = before
+                .map(|named| followed(id, named, moves, stays))
+                .collect();
             let added = labels(&entry.dependencies, &before);
             let dropped = labels(&before, &entry.dependencies);
             if *id == p {

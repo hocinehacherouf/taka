@@ -1776,6 +1776,43 @@ fn what_enters_is_judged() {
     }
 }
 
+/// `a` 1.0.1 needs `d` ~1.0.1, which is blocked: accepting `d` 1.1.0 must not let it in.
+#[test]
+fn accept_lets_in_the_accepted_version_alone() {
+    let repo = hand_made(&["a", "d"], &[("a", &["d"]), ("d", &[])]);
+    let rules = "extends: [balanced]\nrules:\n  \
+                 - { name: patch, match: { name: d, update_type: patch }, action: block }\n  \
+                 - { name: minor, match: { name: d, update_type: minor }, action: review }\n";
+    fs::write(repo.path().join(".taka.yaml"), rules).unwrap();
+    let on_d = |req: &str| json!([{"name": "d", "req": req, "kind": "normal"}]);
+    let lines = [
+        ("a", "1.0.0", on_d("^1")),
+        ("a", "1.0.1", on_d("~1.0.1")),
+        ("d", "1.0.0", json!([])),
+        ("d", "1.0.1", json!([])),
+        ("d", "1.1.0", json!([])),
+    ];
+    let fetch = hand_index(&lines, &[]);
+    let config = config::load(repo.path(), None).unwrap();
+    let env = Env::new();
+    let net = Net {
+        fetch: &fetch,
+        github_api_url: &config.github_api_url,
+        now: "2026-12-31T00:00:00Z".parse().unwrap(),
+        env: &env,
+    };
+    let mut report = scanned(repo.path(), &fetch);
+    let (cargo, accept) = (Cargo::default(), ["d".to_string()]);
+    let plan = plan::build(repo.path(), &mut report, &config, &[&cargo], &accept, &net).unwrap();
+    let edits = plan.edits.iter().map(|e| (&*e.name, &*e.version));
+    assert_eq!(
+        edits.collect::<Vec<_>>(),
+        [("d", "1.1.0")],
+        "{:?}",
+        plan.skipped
+    );
+}
+
 /// `a` 1.0.1 needs `b` ^1.0.1: its update does that of `b` too.
 #[test]
 fn an_update_an_earlier_one_did_is_left_out() {

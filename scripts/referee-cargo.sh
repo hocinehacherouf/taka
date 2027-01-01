@@ -50,6 +50,12 @@ if grep -q '"0\.4"' Cargo.toml || ! grep -q 'default-features = false' Cargo.tom
   echo "referee: Cargo.toml is not as it should be" >&2
   exit 1
 fi
+# roff 1.1 and later need a newer Rust than the fixture declares: 1.0 is the newest that fits.
+if ! grep -A1 '^name = "roff"$' Cargo.lock | grep -q '^version = "1\.0\.' ||
+  ! grep -qx 'roff = "1.0"' Cargo.toml; then
+  echo "referee: roff is not at 1.0" >&2
+  exit 1
+fi
 
 referee cargo
 # tokio-util 0.7.11 no longer needs tracing: the update has to take it out.

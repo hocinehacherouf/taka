@@ -3,6 +3,7 @@ name = "referee"
 version = "0.0.0"
 edition = "2021"
 publish = false
+rust-version = "1.70"
 
 # Its own root: not a member of the taka workspace.
 [workspace]
@@ -11,3 +12,4 @@ publish = false
 bitflags = "1"
 itoa = { version = "0.4", default-features = false }
 redox_syscall = "=0.2.16"
+roff = "0.2"

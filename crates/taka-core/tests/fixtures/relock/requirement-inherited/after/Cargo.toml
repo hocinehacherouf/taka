@@ -1,0 +1,6 @@
+[workspace]
+members = ["a", "b", "c"]
+resolver = "2"
+
+[workspace.dependencies]
+itoa = { version = "1.0", default-features = false }

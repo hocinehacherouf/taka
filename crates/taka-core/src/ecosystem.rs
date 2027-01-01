@@ -42,6 +42,10 @@ impl Net<'_> {
 /// Each package is "name version"; each list is sorted.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct LockChange {
+    /// The version updated stays beside the new one: a package from crates.io still needs it. Only the
+    /// project's own packages then name the new one; another that does says so in `entries`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub kept: bool,
     /// What the entry names from now on, and no longer.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub added: Vec<String>,
@@ -56,7 +60,8 @@ pub struct LockChange {
 }
 
 /// An entry that moves, is added, or only gains or loses dependencies.
-/// What names a package that moves follows it: `added` and `dropped` are what changes after that.
+/// What names a package that moves follows it, but see [`LockChange::kept`]: `added` and `dropped`
+/// are what changes after that.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct EntryChange {
     pub name: String,

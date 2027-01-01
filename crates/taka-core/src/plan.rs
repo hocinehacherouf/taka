@@ -177,7 +177,7 @@ fn rewritten(
 }
 
 /// Whether the lock file `new` holds the packages of `old`, less those `edit` removes, with those
-/// it moves at their version and pin and those it adds.
+/// it moves at their version and pin and those it adds, and the one it updates if that stays.
 fn reads_back(
     ecosystems: &[&dyn Ecosystem],
     old: &str,
@@ -192,6 +192,12 @@ fn reads_back(
         !removed.contains(format!("{} {version}", dep.name).as_str())
     });
     let entries = || edit.lock.iter().flat_map(|change| &change.entries);
+    // The version that stays is still wanted, now that only packages from crates.io name it.
+    let is_updated = |dep: &&Dependency| {
+        dep.name == edit.name && dep.reference.version.as_ref() == Some(&edit.from)
+    };
+    let stays = edit.lock.as_ref().is_some_and(|change| change.kept);
+    let stays = want.iter().find(|dep| stays && is_updated(dep)).cloned();
     for dep in &mut want {
         let old = dep.reference.version.as_deref();
         let moved = if dep.name == edit.name && old == Some(&edit.from) {
@@ -229,6 +235,10 @@ fn reads_back(
                 locked: None,
             }),
     );
+    want.extend(stays.map(|dep| Dependency {
+        transitive: true,
+        ..dep
+    }));
     let mut got = extracted(ecosystems, &edit.path, new)?;
     // Lines move, and so may the updated entry among those of its name.
     for all in [&mut want, &mut got] {

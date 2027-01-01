@@ -487,6 +487,7 @@ mod tests {
             before: String::new(),
             after: String::new(),
             lock: Some(LockChange {
+                kept: false,
                 added: names(&["a 1.0.0", "b 2.0.0"]),
                 dropped: names(&["c\u{1b} 1.0.0"]),
                 entries: vec![

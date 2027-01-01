@@ -337,6 +337,10 @@ fn golden_change(case: &str) -> LockChange {
             entries: vec![golden_entry(case, "rustversion", None, "1.0.23")],
             ..LockChange::default()
         },
+        "requirement-kept" => LockChange {
+            kept: true,
+            ..LockChange::default()
+        },
         _ => LockChange::default(),
     }
 }
@@ -356,6 +360,13 @@ fn relock_writes_what_cargo_writes() {
         // `update -p quote --precise 1.0.33` (before), `update -p quote@1.0.33 --precise 1.0.34`
         // (after), then `update --workspace --locked` and `metadata --locked`.
         "patched",
+        // A manifest changed with the lock file, made by cargo 1.100.1: `generate-lockfile`
+        // (before), the manifests of `after/`, `update --workspace`, then the precise update
+        // (after): `update -p bitflags@2 --precise 2.9.1`, where `redox_syscall` keeps 1.3.2,
+        // or `update -p itoa --precise 1.0.15`. Then `update --workspace --locked` and
+        // `metadata --locked`.
+        "requirement-kept",
+        "requirement-inherited",
     ] {
         let dir = fixtures("relock").join(case);
         let read = |path: &str| fs::read_to_string(dir.join(path)).unwrap();
@@ -677,6 +688,68 @@ fn relock_changes_other_entries() {
         let error = relock(&forged).expect_err(why);
         assert!(error.contains(why), "{error}, not {why}");
     }
+}
+
+/// `p` goes to 2.0.0 and stays at 1.0.0 for `q`; neither needs `o` any more.
+#[test]
+fn relock_keeps_the_old_version() {
+    let app = |p: &str| block("app", "0.1.0", "", &[p, "q"]);
+    let q = |p: &str| block("q", "1.0.0", "a", &[p]);
+    let p = |version: &str, deps: &[&str]| block("p", version, "a", deps);
+    let o = block("o", "1.0.0", "a", &[]);
+    let lock = lock_file(&[app("p"), o, p("1.0.0", &["o"]), q("p")]);
+    let after = lock_file(&[
+        app("p 2.0.0"),
+        p("1.0.0", &[]),
+        block("p", "2.0.0", "b", &[]),
+        q("p 1.0.0"),
+    ]);
+    let names = |all: &[&str]| all.iter().map(|&one| one.to_string()).collect::<Vec<_>>();
+    let change = LockChange {
+        kept: true,
+        dropped: names(&["o 1.0.0"]),
+        removed: names(&["o 1.0.0"]),
+        entries: vec![EntryChange {
+            name: "p".into(),
+            from: Some("1.0.0".into()),
+            version: "1.0.0".into(),
+            dropped: names(&["o 1.0.0"]),
+            ..EntryChange::default()
+        }],
+        ..LockChange::default()
+    };
+    let pin = "b".repeat(64);
+    let relock = |lock: &str, version: &str, change: &LockChange| {
+        let dep = locked(lock, "p", "1.0.0");
+        Cargo::default().relock(&dep, lock, version, Some(&pin), change)
+    };
+    assert_eq!(relock(&lock, "2.0.0", &change), Ok(after));
+
+    let refused = |result: Result<String, String>, why: &str| {
+        let error = result.expect_err(why);
+        assert!(error.contains(why), "{error}, not {why}");
+    };
+    // Without `kept`, the entry it lists is gone.
+    let mut forged = change.clone();
+    forged.kept = false;
+    refused(relock(&lock, "2.0.0", &forged), "`p 1.0.0` is not locked");
+    let mut forged = change.clone();
+    forged.entries[0].version = "1.0.1".into();
+    forged.entries[0].checksum = Some(pin.clone());
+    refused(
+        relock(&lock, "2.0.0", &forged),
+        "may only change its dependencies",
+    );
+    let kept = LockChange {
+        kept: true,
+        ..LockChange::default()
+    };
+    refused(relock(&lock, "1.1.0", &kept), "in the range of");
+    let alone = lock_file(&[
+        block("app", "0.1.0", "", &["p"]),
+        block("p", "1.0.0", "a", &[]),
+    ]);
+    refused(relock(&alone, "2.0.0", &kept), "nothing needs p 1.0.0");
 }
 
 /// What `relocks` says about `dep`, to `version`, with the answers of `fetch`.

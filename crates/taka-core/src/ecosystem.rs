@@ -73,6 +73,17 @@ pub struct EntryChange {
     pub dropped: Vec<String>,
 }
 
+/// A line of a manifest that an update changes together with the lock file.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RequirementChange {
+    /// Relative to the scanned root, with `/`.
+    pub path: String,
+    pub line: u32,
+    /// The whole line, without its ending.
+    pub before: String,
+    pub after: String,
+}
+
 /// The verdict on a version that would enter a lock file: its name, the version it takes the place
 /// of if it moves one, and the version.
 pub type MayEnter<'a> = dyn Fn(&str, Option<&str>, &str) -> Result<Verdict, ReportError> + 'a;
@@ -190,6 +201,16 @@ pub trait Ecosystem: Sync {
     /// Whether what the project declares for `dep` admits `version`.
     fn admits(&self, _dep: &Dependency, _version: &str) -> bool {
         true
+    }
+    /// The lines of `manifests`, each a path and its text, that keep `dep`, an entry of their lock file,
+    /// from `version`, in the order given then by line. Pure text. `Err` says why one is not rewritten.
+    fn requirements(
+        &self,
+        _dep: &Dependency,
+        _version: &str,
+        _manifests: &[(&Path, &str)],
+    ) -> Result<Vec<RequirementChange>, String> {
+        Ok(Vec::new())
     }
     /// `lock` with `dep`, an entry as the lock file alone reads, at `version`, changed as
     /// `change` says and no further. Pure text.

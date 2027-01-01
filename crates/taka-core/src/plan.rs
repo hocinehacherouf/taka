@@ -19,7 +19,7 @@ use crate::discovery::ignore_set;
 use crate::ecosystem::{Ecosystem, EntryChange, LockChange, Net, max_bytes};
 use crate::engine;
 use crate::model::{Dependency, EcosystemId, Location, PinSource, Reference, Signal};
-use crate::parse::{made_of, read_text_up_to};
+use crate::parse::{made_of, read_text_up_to, slashed};
 use crate::policy::{Action, Verdict};
 use crate::report::{DependencyReport, Proposal, Report, ReportError, SCHEMA_VERSION};
 
@@ -97,11 +97,6 @@ fn read_source(root: &Path, path: &Path, ecosystems: &[&dyn Ecosystem]) -> Sourc
     let hash = Sha256::digest(text.as_bytes());
     let sha256 = hash.iter().map(|byte| format!("{byte:02x}")).collect();
     Ok((text, sha256))
-}
-
-fn slashed(path: &Path) -> Option<String> {
-    let parts: Option<Vec<_>> = path.iter().map(|part| part.to_str()).collect();
-    parts.map(|parts| parts.join("/"))
 }
 
 /// Under `root` or above it: the scanned folder may be a part of a locked repository.

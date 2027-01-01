@@ -2216,3 +2216,120 @@ fn a_transitive_entry_paired_with_a_manifest_line_is_left_out() {
     assert_eq!(skipped, [("itoa", "a transitive package is not updated")]);
     assert_eq!(written(repo.path(), &plan).unwrap().len(), 1);
 }
+
+#[test]
+fn a_requirement_is_rewritten() {
+    let ask = |manifest: &str, old: &str, new: &str| {
+        let lock = lock_file(&[block("p", old, "c", &[])]);
+        let manifests = [(Path::new("app/Cargo.toml"), manifest)];
+        Cargo::default().requirements(&locked(&lock, "p", old), new, &manifests)
+    };
+    // The requirement, the version in use, the new one, the new text; None for nothing to change.
+    let renewed = [
+        ("1", "1.2.3", "2.3.1", "2"),
+        ("1.2", "1.2.3", "2.3.1", "2.3"),
+        ("1.2.3", "1.2.3", "2.3.1+b", "2.3.1"),
+        ("^1.2.3", "1.2.3", "2.3.1", "^2.3.1"),
+        (" ^ 1.2 ", "1.2.3", "2.3.1", " ^ 2.3 "),
+        ("0.8", "0.8.1", "0.10.5", "0.10"),
+        ("0.0.5", "0.0.5", "0.0.7", "0.0.7"),
+        ("0", "0.9.0", "1.4.2", "1"),
+        ("1.0.0-rc.1", "1.0.0-rc.1", "2.3.1", "2.3.1"),
+        ("1.2", "1.2.3", "2.0.0-rc.1", "2.0.0-rc.1"),
+    ];
+    let renewed = renewed.map(|(text, old, new, after)| (text, old, new, Ok(Some(after))));
+    let refused = ["=1.2.3", "~1.2", ">=1, <2", "<2", "1.*"]
+        .map(|text| (text, "1.2.3", "2.3.1", Err("on purpose")));
+    let others = [
+        ("one", "1.2.3", "2.3.1", Err("does not parse")),
+        // It admits both, or not the old one.
+        (">=1", "1.2.3", "2.3.1", Ok(None)),
+        ("2", "1.2.3", "2.3.1", Ok(None)),
+    ];
+    for (text, old, new, want) in renewed.into_iter().chain(refused).chain(others) {
+        let found = ask(&format!("[dependencies]\np = \"{text}\"\n"), old, new);
+        match want {
+            Ok(after) => {
+                let after = after.map(|after| format!("p = \"{after}\""));
+                let found: Vec<_> = found.unwrap().into_iter().map(|c| c.after).collect();
+                assert_eq!(found, Vec::from_iter(after), "{text}");
+            }
+            Err(why) => assert!(found.unwrap_err().contains(why), "{text}"),
+        }
+    }
+
+    let manifest = r#"# "1" is the old requirement
+[dependencies]
+p = "1" # not this "1"
+renamed = { package = "p", version = "1", features = ["a"] }
+split = { package = "p",
+    version = "1" }
+p2 = { package = "p", version = "2" }
+local = { package = "p", path = "p", version = "1" }
+git = { package = "p", git = "https://example.com/p", version = "1" }
+corp = { package = "p", registry = "corp", version = "1" }
+io = { package = "p", registry = "crates-io", version = "1" }
+inherited = { workspace = true }
+q = "1"
+
+[dev-dependencies]
+p.version = "1"
+
+[build_dependencies.p]
+optional = false
+default-features = false
+version = "1"
+
+[target.'cfg(unix)'.dev-dependencies]
+p = "1"
+
+[workspace]
+dependencies = { p = "1", p1 = { package = "p", version = "1" } }
+"#;
+    let want = r#"# "1" is the old requirement
+[dependencies]
+p = "2" # not this "1"
+renamed = { package = "p", version = "2", features = ["a"] }
+split = { package = "p",
+    version = "2" }
+p2 = { package = "p", version = "2" }
+local = { package = "p", path = "p", version = "1" }
+git = { package = "p", git = "https://example.com/p", version = "1" }
+corp = { package = "p", registry = "corp", version = "1" }
+io = { package = "p", registry = "crates-io", version = "2" }
+inherited = { workspace = true }
+q = "1"
+
+[dev-dependencies]
+p.version = "2"
+
+[build_dependencies.p]
+optional = false
+default-features = false
+version = "2"
+
+[target.'cfg(unix)'.dev-dependencies]
+p = "2"
+
+[workspace]
+dependencies = { p = "2", p1 = { package = "p", version = "2" } }
+"#;
+    let mut lines: Vec<String> = manifest.lines().map(Into::into).collect();
+    let changes = ask(manifest, "1.2.3", "2.3.1").unwrap();
+    assert!(changes.is_sorted_by(|a, b| a.line < b.line), "{changes:?}");
+    for change in changes {
+        let line = &mut lines[change.line as usize - 1];
+        assert_eq!(
+            (&change.path[..], &change.before),
+            ("app/Cargo.toml", &*line)
+        );
+        *line = change.after;
+    }
+    assert_eq!(lines.join("\n") + "\n", want);
+
+    for text in ["'1'", r#""\u0031""#, r#""""1""""#] {
+        let found = ask(&format!("[dependencies]\np = {text}\n"), "1.2.3", "2.3.1");
+        let why = "app/Cargo.toml:2: taka does not rewrite this text";
+        assert_eq!(found.unwrap_err(), why, "{text}");
+    }
+}

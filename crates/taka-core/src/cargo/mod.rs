@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use serde::Deserialize;
 
-use crate::ecosystem::{Ecosystem, ExtractedFile, LockChange, MayEnter, Net};
+use crate::ecosystem::{Ecosystem, ExtractedFile, LockChange, MayEnter, Net, RequirementChange};
 use crate::engine::in_parallel;
 use crate::fetch::{Method, Request, SourceError, check_status, transport_error};
 use crate::model::{
@@ -146,15 +146,18 @@ fn requirement(text: &str) -> Result<semver::VersionReq, String> {
     semver::VersionReq::parse(text).map_err(|_| format!("`{text}`, which does not parse"))
 }
 
+fn keeps_out(path: &Path, text: &str, why: &str) -> String {
+    let path = path.display();
+    format!("{path} requires `{text}`, which {why}; change that requirement first")
+}
+
 /// The requirement of a manifest that keeps `dep` from `version`: no cargo command changes that.
 fn held_back_by(dep: &Dependency, version: &str) -> Option<String> {
     let declared = dep.locked.as_ref()?.declared.as_ref().ok()?;
     let old = semver::Version::parse(dep.reference.version.as_deref()?).ok()?;
     let new = semver::Version::parse(version).ok()?;
-    let change = |declared: &Declared, why: &str| {
-        let (path, text) = (declared.path.display(), &declared.requirement);
-        format!("{path} requires `{text}`, which {why}; change that requirement first")
-    };
+    let change =
+        |declared: &Declared, why: &str| keeps_out(&declared.path, &declared.requirement, why);
     let outside = format!("does not admit {new}");
     // A declaration that admits neither version is another entry's, unless all of them do.
     let mut ours = false;
@@ -386,6 +389,22 @@ impl Ecosystem for Cargo {
 
     fn admits(&self, dep: &Dependency, version: &str) -> bool {
         held_back_by(dep, version).is_none()
+    }
+
+    fn requirements(
+        &self,
+        dep: &Dependency,
+        version: &str,
+        manifests: &[(&Path, &str)],
+    ) -> Result<Vec<RequirementChange>, String> {
+        let old = dep.reference.version.as_deref().unwrap_or_default();
+        let (old, new) = (lock::version_of(old)?, lock::version_of(version)?);
+        let mut changes = Vec::new();
+        for &(path, content) in manifests {
+            let found = files::requirements(path, content, &dep.name, &old, &new)?;
+            changes.extend(found);
+        }
+        Ok(changes)
     }
 
     fn relock(

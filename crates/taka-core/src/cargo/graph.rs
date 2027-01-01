@@ -1155,7 +1155,8 @@ pub(super) fn solve(
             && by.listed()
             && unmet.1.origin == Origin::CratesIo
             && now.fits(unmet.1, old)
-            && !after.packages.contains_key(old);
+            && !after.packages.contains_key(old)
+            && !unmet.1.wants.as_ref().is_some_and(|w| w.matches(&new));
         if stays {
             stay(lock, &now, old, &moves, &mut after);
             continue;
@@ -1958,6 +1959,17 @@ mod tests {
                     r#"{"features":{"f":[]}}"#
                 ),
                 Ok("-o 1.0.0 | p 1.0.0>1.0.0 -o 1.0.0 | gone o 1.0.0 | kept"),
+            ),
+            // `z`, moved along, newly asks a `p` that admits the new one: nothing needs the old.
+            (
+                with("r = \"1\"\nz = \"1\""),
+                "*app 0.1.0:p,r,z\nd 1.0.0:\np 1.0.0:\nr 1.0.0:p\nz 1.0.0:d",
+                format!(
+                    "p 1.0.0\np 2.0.0 {}\n{r}\nz 1.0.0 {pinned}\nz 1.1.0 {}\nd 1.0.0\nd 1.1.0",
+                    needs("d", "^1.1"),
+                    r#"{"deps":[{"name":"d","req":"^1.1"},{"name":"p","req":">=1"}]}"#
+                ),
+                Ok("+d 1.1.0 | d 1.0.0>1.1.0 | z 1.0.0>1.1.0 +p 2.0.0"),
             ),
             // No other version of its range enters.
             (

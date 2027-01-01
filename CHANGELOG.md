@@ -3,7 +3,10 @@
 Until 1.0, configuration keys and the JSON schema may break between versions.
 Each breaking change is listed here.
 
-## Unreleased
+## 0.1.0 - 2027-01-01
+
+Scan and plan without changing any file, then apply a plan. The first release: the entries below
+follow the order the work was done in, the latest first.
 
 - `plan` proposes, and `plan` and `apply` write, the fix of a vulnerable transitive crates.io
   package of a Cargo lock file: a version of its own semver range that leaves fewer advisories, the
@@ -22,7 +25,7 @@ Each breaking change is listed here.
   newest version that it allows, instead of proposing a newer one and leaving it out. The newer one
   is in the report as `newer_rust`, with the advisories it fixes, and `--accept` does not take it.
   `summary.proposals` no longer counts it.
-- **Breaking:** for Cargo and npm, an update to another semver range is `major`: under 1.0,
+- For Cargo and npm, an update to another semver range is `major`: under 1.0,
   another minor (`0.12` to `0.13`) or, under 0.1, another patch. A rule on `minor` or `patch` no
   longer matches these updates, and the presets send them to `review`. Docker images, GitHub
   Actions and Python packages do not change.
@@ -52,11 +55,6 @@ Each breaking change is listed here.
 - New fact `withdrawn` (yanked or deprecated). The presets send it to `review`.
 - The JSON report summary has `advisories_only`, and a report can show the rule
   `source-not-assessed`.
-
-## 0.1.0 - 2026-12-29
-
-Scan and plan without changing any file, then apply a plan.
-
 - `taka scan` and `taka plan` for Docker images (Dockerfiles, Compose files) and GitHub
   Actions (workflows, composite actions, the lock file), with terminal and JSON reports
   (`schema_version: 1`). Images that workflows and action metadata name are included.

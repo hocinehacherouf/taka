@@ -249,12 +249,6 @@ also cannot know that a new version was yanked after the plan was made.
 
 ## Install
 
-With Homebrew (macOS and Linux):
-
-```sh
-brew install hocinehacherouf/tap/taka
-```
-
 As a container image, here scanning the current directory:
 
 ```sh
@@ -264,15 +258,11 @@ docker run --rm -v "$PWD:/work:ro" ghcr.io/hocinehacherouf/taka scan
 The image runs as user 65532. If that user cannot read your directory, add
 `--user "$(id -u):$(id -g)"`.
 
-From crates.io, with Rust 1.95 or later and a C compiler:
-
-```sh
-cargo install taka
-```
-
 Or download the archive for your system (`taka-<target>.tar.gz`, with its `.sha256`) from the
 [releases](https://github.com/hocinehacherouf/taka/releases) and put `taka` on your `PATH`.
 There are builds for macOS and static Linux, on x86-64 and arm64.
+
+A Homebrew formula and the crates on crates.io are not published yet.
 
 The archives and the image carry a signed build provenance attestation. Verify it with the
 [GitHub CLI](https://cli.github.com):

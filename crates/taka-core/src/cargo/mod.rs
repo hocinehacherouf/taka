@@ -21,7 +21,9 @@ use crate::model::{
 use crate::parse::{MAX_BYTES, MAX_LOCKFILE_BYTES, made_of};
 use crate::policy::Action;
 use crate::report::ReportError;
-use crate::version::{VersionOrder, range};
+use crate::version::{VersionOrder, same_range};
+
+pub(crate) use files::crate_key;
 
 const INDEX_HOST: &str = "index.crates.io";
 const INDEX_TTL: Duration = Duration::from_secs(3600);
@@ -185,12 +187,16 @@ pub(crate) fn also_locked(manifests: &[(&Path, &str)], other: &str) -> Option<St
     names.find(|name| taken.contains(name))
 }
 
-/// `why` taka does not write the update, and the command that does it if its range stays.
+/// `why` taka does not write the update, and the command that does it if its range stays. None for
+/// a transitive package: `--precise` moves nothing else, and its fix may need that.
 fn with_command(dep: &Dependency, version: &str, why: String) -> String {
+    if dep.transitive {
+        return why;
+    }
     let old = dep.reference.version.as_deref().unwrap_or_default();
     // No command from a name or version that could be more than that in a shell.
-    let range_of = |v: &str| semver::Version::parse(v).ok().map(|v| range(&v));
-    let same = range_of(old).is_some_and(|old| range_of(version) == Some(old));
+    let versions = (semver::Version::parse(old), semver::Version::parse(version));
+    let same = matches!(&versions, (Ok(old), Ok(new)) if same_range(old, new));
     if !is_crate_name(&dep.name) || !same {
         return why;
     }
@@ -434,6 +440,13 @@ impl Ecosystem for Cargo {
             let lock = lock::Lock::read(content)?;
             let old = dep.reference.version.as_deref().unwrap_or_default();
             let old = lock.entry(&dep.name, old)?;
+            // No requirement that taka writes could admit another range.
+            if dep.transitive && !same_range(&old.version, &lock::version_of(version)?) {
+                return Err(format!(
+                    "{version} is not in the range of {}, and a package that needs {} must change for that",
+                    old.version, dep.name
+                ));
+            }
             Ok(lock.updated(&old, version, pin, change)?.text())
         };
         written().map_err(|why| with_command(dep, version, why))

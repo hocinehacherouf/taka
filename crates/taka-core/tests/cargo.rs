@@ -370,6 +370,11 @@ fn relock_writes_what_cargo_writes() {
         // `metadata --locked`.
         "requirement-kept",
         "requirement-inherited",
+        // A crate no manifest names, made by cargo 1.100.1 from `tokio-util = "=0.7.11"` with
+        // `codec`: `generate-lockfile`, `update -p bytes --precise 1.11.0` (before),
+        // `update -p bytes@1.11.0 --precise 1.11.1` (after), then `update --workspace --locked`
+        // and `metadata --locked`.
+        "transitive",
     ] {
         let dir = fixtures("relock").join(case);
         let read = |path: &str| fs::read_to_string(dir.join(path)).unwrap();
@@ -839,6 +844,17 @@ fn relocks_accepts_the_golden_cases() {
             &["bi/tf/bitflags", "re/do/redox_syscall"],
         ),
         ("requirement-inherited", &["it/oa/itoa"]),
+        (
+            "transitive",
+            &[
+                "by/te/bytes",
+                "fu/tu/futures-core",
+                "fu/tu/futures-sink",
+                "pi/n-/pin-project-lite",
+                "to/ki/tokio",
+                "to/ki/tokio-util",
+            ],
+        ),
     ] {
         let dir = fixtures("relock").join(case);
         let update = fs::read_to_string(dir.join("case.txt")).unwrap();
@@ -1263,6 +1279,9 @@ fn a_paired_entry_keeps_every_declaration() {
     ];
     for (changed, want) in cases {
         let is_sound = changed.is_empty();
+        let is_unread = changed
+            .first()
+            .is_some_and(|&(path, _)| path == "c/Cargo.toml");
         let repo = tempfile::tempdir().unwrap();
         let sound = [
             ("Cargo.toml", workspace.to_string()),
@@ -1279,13 +1298,19 @@ fn a_paired_entry_keeps_every_declaration() {
         let config = config::load(repo.path(), None).unwrap();
         let found = discover(repo.path(), &config, &[&Cargo::default()]).dependencies;
         let named = |name: &str| found.iter().find(|d| d.name == name).unwrap();
-        assert!(named("deep").locked.is_none());
+        let entry = named("two").locked.as_ref().unwrap();
+        // No manifest names `deep`: its entry has no declaration, or the same reason as `two`.
+        let deep = named("deep").locked.as_ref().unwrap();
         if is_sound {
-            let entry = named("two").locked.as_ref().unwrap();
             let manifests = ["Cargo.toml", "a/Cargo.toml", "b/Cargo.toml"].map(PathBuf::from);
             assert_eq!(*entry.manifests, manifests);
+            assert_eq!(*deep.manifests, manifests);
+            assert_eq!(Some(&deep.at), named("deep").location.as_ref());
+            assert_eq!(deep.declared, Ok(Vec::new()));
         }
-        let entry = named("two").locked.as_ref().unwrap();
+        if is_unread {
+            assert_eq!(deep.declared, entry.declared);
+        }
         assert_eq!(
             (entry.at.path.as_path(), entry.at.line),
             (Path::new("Cargo.lock"), 15)
@@ -1350,6 +1375,9 @@ fn workspace_scan() {
 
     let smallvec = find("smallvec");
     assert!(smallvec.dependency.transitive);
+    let fix = smallvec.proposal.as_ref().unwrap();
+    assert_eq!(fix.version, "1.6.1");
+    assert_eq!(fix.fixes, ["GHSA-43w2-9j62-hq99", "RUSTSEC-2021-0003"]);
     assert!(
         smallvec
             .advisories
@@ -1558,7 +1586,7 @@ fn apply_refuses_a_lock_edit_it_would_not_compute() {
     let lock = read(repo.path(), "Cargo.lock");
     let manifest = read(repo.path(), "Cargo.toml");
     type Case = (&'static str, fn(&mut plan::Edit));
-    let cases: [Case; 6] = [
+    let cases: [Case; 5] = [
         ("does not match", |e| e.lock = None),
         ("the change is not the one", |e| {
             e.lock.as_mut().unwrap().removed = vec!["memchr 2.8.4".into()]
@@ -1570,12 +1598,6 @@ fn apply_refuses_a_lock_edit_it_would_not_compute() {
         ("is not newer", |e| {
             e.version = "1.0.14".into();
             e.pin = Some("0".repeat(64));
-        }),
-        ("transitive", |e| {
-            (e.name, e.line) = ("memchr".into(), 27);
-            (e.raw, e.from) = ("2.8.4".into(), "2.8.4".into());
-            e.before = "name = \"memchr\"".into();
-            e.after = e.before.clone();
         }),
     ];
     for (why, tamper) in cases {
@@ -1632,6 +1654,7 @@ fn golden_requirement(case: &str, folders: &[&str]) -> (tempfile::TempDir, Plan)
             &["Cargo.lock", "Cargo.toml"],
             &[("Cargo.toml", 7, r#"bitflags = "1""#, r#"bitflags = "2""#)],
         ),
+        "transitive" => (&["Cargo.lock", "Cargo.toml"], &[]),
         _ => (
             &[
                 "Cargo.lock",
@@ -1810,6 +1833,70 @@ fn apply_refuses_requirements_it_would_not_compute() {
     }
 }
 
+#[test]
+fn apply_writes_a_transitive_package_in_its_range() {
+    const LINE: &str = r#"tokio-util = { version = "=0.7.11", features = ["codec"] }"#;
+    let (repo, good) = golden_requirement("transitive", &[""]);
+    let lock = read(repo.path(), "Cargo.lock");
+    type Case = (&'static str, fn(&mut Plan));
+    let cases: [Case; 5] = [
+        ("is not in the range of 1.11.0", |p| {
+            p.edits[0].version = "2.0.0".into()
+        }),
+        ("is not in the range of 1.11.0", |p| {
+            p.edits[0].version = "1.12.0-rc.1".into()
+        }),
+        // Beside the new one.
+        ("in the range of", |p| {
+            p.edits[0].lock.as_mut().unwrap().kept = true
+        }),
+        ("not those of this update", |p| {
+            p.edits[0].requirements = vec![RequirementChange {
+                path: "Cargo.toml".into(),
+                line: 7,
+                before: LINE.into(),
+                after: LINE.replace("0.7.11", "0.7.12"),
+            }]
+        }),
+        ("Cargo.toml was not read", |p| {
+            p.files.retain(|f| f.path == "Cargo.lock")
+        }),
+    ];
+    for (why, tamper) in cases {
+        let mut plan = good.clone();
+        tamper(&mut plan);
+        let error = written(repo.path(), &plan).expect_err(why);
+        assert!(error.contains(why), "{error}, not {why}");
+        assert!(!error.contains("run cargo"), "{error}");
+        assert_eq!(read(repo.path(), "Cargo.lock"), lock, "{why}");
+    }
+    // From a pre-release to that of another version.
+    let text = lock.replace("\"1.11.0\"", "\"1.11.0-alpha.1\"");
+    fs::write(repo.path().join("Cargo.lock"), &text).unwrap();
+    let mut plan = good.clone();
+    let hash = Sha256::digest(text.as_bytes());
+    plan.files[0].sha256 = hash.iter().map(|byte| format!("{byte:02x}")).collect();
+    let edit = &mut plan.edits[0];
+    (edit.raw, edit.from) = ("1.11.0-alpha.1".into(), "1.11.0-alpha.1".into());
+    edit.version = "1.12.0-beta.1".into();
+    let error = written(repo.path(), &plan).unwrap_err();
+    assert!(
+        error.contains("is not in the range of 1.11.0-alpha.1"),
+        "{error}"
+    );
+
+    fs::write(repo.path().join("Cargo.lock"), lock).unwrap();
+    assert_gives_golden("transitive", repo.path(), &good);
+}
+
+#[test]
+fn plan_fixes_a_transitive_package() {
+    let (repo, _) = golden_requirement("transitive", &[""]);
+    let plan = planned(repo.path(), &clean_answers(), None, &[]);
+    assert_eq!(plan.edits.len(), 1, "{:?}", plan.skipped);
+    assert_gives_golden("transitive", repo.path(), &plan);
+}
+
 /// A repository of the package `app`, which declares `declared`, with the lock file of `locked`: each
 /// package at 1.0.0 and what it names.
 fn hand_made(declared: &[&str], locked: &[(&str, &[&str])]) -> tempfile::TempDir {
@@ -1928,8 +2015,6 @@ fn versions_that_need_a_newer_rust_are_marked() {
 #[test]
 fn the_newest_version_the_rust_version_allows_is_proposed() {
     const RUST: &str = "rust-version = \"1.70\"\n";
-    const KEV: &str = "https://www.cisa.gov/sites/default/files/feeds/\
-                       known_exploited_vulnerabilities.json";
     struct Case {
         name: &'static str,
         rust: &'static str,
@@ -2029,17 +2114,14 @@ fn the_newest_version_the_rust_version_allows_is_proposed() {
         let manifest = read(repo.path(), "Cargo.toml");
         let manifest = manifest.replace("\n[dep", &format!("{}\n[dep", case.rust));
         fs::write(repo.path().join("Cargo.toml"), manifest).unwrap();
-        let affects = |id: &str, versions: &[&str]| {
-            json!({"id": id, "affected": [{
-                "package": {"ecosystem": "crates.io", "name": "p"}, "versions": versions}]})
-        };
-        let known = json!({"vulns": [
-            affects("RUSTSEC-1", &["1.0.0", "1.0.1"]), affects("RUSTSEC-2", &["1.0.0"])]});
-        let first = [
-            osv("p", 200, &known.to_string()),
-            json!({"method": "GET", "url": KEV, "status": 200,
-                "body": json!({"vulnerabilities": []}).to_string()}),
-        ];
+        let first = flaws(
+            "p",
+            "1.0.0",
+            &[
+                ("RUSTSEC-1", &["1.0.0", "1.0.1"]),
+                ("RUSTSEC-2", &["1.0.0"]),
+            ],
+        );
         let mut lines = vec![("p", "1.0.0", json!([]))];
         let after = case.versions.iter();
         lines.extend(after.map(|(version, rest)| ("p", version.as_str(), rest.clone())));
@@ -2103,6 +2185,290 @@ fn the_newest_version_the_rust_version_allows_is_proposed() {
     }
 }
 
+/// `p`, which only `a` needs, in a project that declares Rust 1.70.
+#[test]
+fn a_vulnerable_transitive_package_gets_its_lowest_fix() {
+    const BOTH: &[&str] = &["R1", "R2"];
+    #[derive(Clone, Copy)]
+    struct Case {
+        name: &'static str,
+        locked: &'static str,
+        /// Of the version locked.
+        flaws: &'static [&'static str],
+        checksum: &'static str,
+        proposal: Option<(&'static str, &'static [&'static str])>,
+        held_back: Option<(&'static str, Action)>,
+        newer_rust: Option<(&'static str, &'static [&'static str])>,
+        unfixed: Option<&'static str>,
+    }
+    let case = |name| Case {
+        name,
+        locked: "1.0.0",
+        flaws: BOTH,
+        checksum: "b",
+        proposal: None,
+        held_back: None,
+        newer_rust: None,
+        unfixed: None,
+    };
+    type After = Vec<(String, &'static [&'static str], Value)>;
+    let fine = json!({});
+    let young = json!({"pubtime": "2026-12-29T00:00:00Z"});
+    let after = |all: &[(&str, &'static [&'static str], &Value)]| -> After {
+        let all = all.iter();
+        all.map(|(version, flaws, rest)| (version.to_string(), *flaws, (*rest).clone()))
+            .collect()
+    };
+    let past_the_cap = (2..=30).map(|patch| (format!("1.0.{patch}"), &[][..], fine.clone()));
+    let cases = [
+        (
+            Case {
+                proposal: Some(("1.0.2", BOTH)),
+                ..case("lowest of the cleanest, past the cap")
+            },
+            after(&[("1.0.1", &["R2"], &fine)])
+                .into_iter()
+                .chain(past_the_cap)
+                .collect(),
+        ),
+        (
+            Case {
+                proposal: Some(("1.0.1", &["R1"])),
+                held_back: Some(("1.0.2", Action::Wait)),
+                ..case("the best is too young")
+            },
+            after(&[("1.0.1", &["R2"], &fine), ("1.0.2", &[], &young)]),
+        ),
+        (
+            Case {
+                proposal: Some(("1.0.2", BOTH)),
+                ..case("a younger one fixes as much")
+            },
+            after(&[("1.0.1", &[], &young), ("1.0.2", &[], &fine)]),
+        ),
+        (
+            Case {
+                proposal: Some(("1.0.1", &["R1"])),
+                newer_rust: Some(("1.0.2", &["R2"])),
+                ..case("the best needs a newer Rust")
+            },
+            after(&[
+                ("1.0.1", &["R2"], &fine),
+                ("1.0.2", &[], &json!({"rust_version": "1.80"})),
+            ]),
+        ),
+        // No requirement on the pre-release locked admits that of another version.
+        (
+            Case {
+                locked: "1.0.0-alpha.1",
+                proposal: Some(("1.1.0", BOTH)),
+                ..case("a pre-release of another version")
+            },
+            after(&[("1.1.0-beta.1", &[], &fine), ("1.1.0", &[], &fine)]),
+        ),
+        (
+            Case {
+                unfixed: Some("2.0.0 fixes it, in another range"),
+                ..case("only another range")
+            },
+            after(&[
+                ("1.0.1", &[], &json!({"yanked": true})),
+                ("2.0.0", &[], &fine),
+            ]),
+        ),
+        (
+            Case {
+                unfixed: Some("2.0.0 leaves fewer advisories, in another range"),
+                ..case("only another range, and not all")
+            },
+            after(&[("2.0.0", &["R2"], &fine)]),
+        ),
+        (
+            Case {
+                unfixed: Some("no newer version that can be proposed is known to fix it"),
+                ..case("no fix")
+            },
+            after(&[("1.0.1", BOTH, &fine)]),
+        ),
+        (
+            Case {
+                checksum: "c",
+                unfixed: Some("not that of crates.io"),
+                ..case("another checksum")
+            },
+            after(&[("1.0.1", &[], &fine)]),
+        ),
+        (
+            Case {
+                flaws: &[],
+                ..case("no advisory")
+            },
+            after(&[("1.0.1", &[], &fine)]),
+        ),
+    ];
+    for (case, after) in cases {
+        let name = case.name;
+        let repo = hand_made(&["a"], &[("a", &["p"]), ("p", &[])]);
+        let manifest = read(repo.path(), "Cargo.toml");
+        let manifest = manifest.replace("\n[dep", "rust-version = \"1.70\"\n\n[dep");
+        fs::write(repo.path().join("Cargo.toml"), manifest).unwrap();
+        // `p` is the last entry.
+        let lock = read(repo.path(), "Cargo.lock");
+        let (before, p) = lock.split_once("name = \"p\"").unwrap();
+        let p = p.replace("1.0.0", case.locked);
+        fs::write(
+            repo.path().join("Cargo.lock"),
+            format!("{before}name = \"p\"{p}"),
+        )
+        .unwrap();
+        let req = format!("^{}", case.locked);
+        let on_p = json!([{"name": "p", "req": req, "kind": "normal"}]);
+        let first = json!({"cksum": case.checksum.repeat(64)});
+        let mut lines = vec![("a", "1.0.0", on_p), ("p", case.locked, first)];
+        lines.extend(
+            after
+                .iter()
+                .map(|(v, _, rest)| ("p", v.as_str(), rest.clone())),
+        );
+        let with = |flaw: &str| -> Vec<&str> {
+            let first = [(case.locked, case.flaws)];
+            let all = first.into_iter().chain(
+                after
+                    .iter()
+                    .map(|(version, flaws, _)| (version.as_str(), *flaws)),
+            );
+            let with = all.filter(|(_, flaws)| flaws.contains(&flaw));
+            with.map(|(version, _)| version).collect()
+        };
+        let known = flaws(
+            "p",
+            case.locked,
+            &[("R1", &with("R1")), ("R2", &with("R2"))],
+        );
+        let fetch = hand_index(&lines, &known);
+        let config = config::load(repo.path(), None).unwrap();
+        let env = Env::new();
+        let net = Net {
+            fetch: &fetch,
+            github_api_url: "",
+            now: "2026-12-31T00:00:00Z".parse().unwrap(),
+            env: &env,
+        };
+        let run = |mode| engine::run(repo.path(), &config, &[&Cargo::default()], &net, mode);
+        let scan = run(Mode::Scan);
+        let mut report = run(Mode::Plan);
+        let asked = fetch.requests();
+        let plan = planned(repo.path(), &fetch, Some(&mut report), &[]);
+        let find = |report: &Report| {
+            let mut all = report.dependencies.iter();
+            all.find(|one| one.dependency.name == "p").unwrap().clone()
+        };
+        let (p, was) = (find(&report), find(&scan));
+
+        let proposal = p.proposal.as_ref();
+        let wanted = case.proposal.map(|(version, _)| version);
+        assert_eq!(proposal.map(|one| &*one.version), wanted, "{name}: {p:?}");
+        if let (Some(proposal), Some((_, fixes))) = (proposal, case.proposal) {
+            assert_eq!(proposal.fixes, fixes, "{name}");
+        }
+        let held_back = p.held_back.as_ref();
+        let held_back = held_back.map(|one| (&*one.version, one.verdict.action));
+        assert_eq!(held_back, case.held_back, "{name}");
+        let newer_rust = p.newer_rust.as_ref();
+        let wanted_newer = case.newer_rust.map(|(version, _)| version);
+        assert_eq!(newer_rust.map(|one| &*one.version), wanted_newer, "{name}");
+        if let (Some(newer), Some((_, fixes))) = (newer_rust, case.newer_rust) {
+            assert_eq!(newer.fixes, fixes, "{name}");
+        }
+        let unfixed = p.unfixed.as_deref();
+        assert_eq!(unfixed.is_some(), case.unfixed.is_some(), "{name}");
+        let why = case.unfixed.unwrap_or_default();
+        assert!(
+            unfixed.unwrap_or_default().contains(why),
+            "{name}: {unfixed:?}"
+        );
+        assert!(!p.candidates_capped, "{name}");
+        assert!(report.errors.is_empty(), "{name}: {:?}", report.errors);
+
+        let edits = plan.edits.iter().map(|e| (&*e.name, &*e.version));
+        let wanted = wanted.map(|version| ("p", version));
+        assert_eq!(
+            edits.collect::<Vec<_>>(),
+            Vec::from_iter(wanted),
+            "{name}: {:?}",
+            plan.skipped
+        );
+        // The version in use is judged as `scan` judges it.
+        assert_eq!(p.finding, was.finding, "{name}");
+        assert_eq!(p.facts, was.facts, "{name}");
+        assert_eq!(p.advisories, was.advisories, "{name}");
+        assert_eq!(p.newest, was.newest, "{name}");
+        assert_eq!(report.summary.libyears, scan.summary.libyears, "{name}");
+        assert_eq!(report.summary.undated, scan.summary.undated, "{name}");
+        assert_eq!(report.summary.advisories_only, 1, "{name}");
+        let shown = proposal.is_some() || held_back.is_some();
+        assert_eq!(p.dependency.locked.is_some(), shown, "{name}");
+
+        let asked_for = |url: &str, text: &str| {
+            asked.iter().any(|r| {
+                let body = String::from_utf8_lossy(r.body.as_deref().unwrap_or_default());
+                r.url.ends_with(url) && body.contains(text)
+            })
+        };
+        let quiet = case.checksum == "c" || case.flaws.is_empty();
+        assert_eq!(asked_for("/v1/query", "\"p\""), !quiet, "{name}");
+        assert_eq!(asked_for("/1/p", ""), !case.flaws.is_empty(), "{name}");
+    }
+}
+
+#[test]
+fn fixes_come_after_the_direct_updates() {
+    let on = |name: &str, req: &str| json!([{"name": name, "req": req, "kind": "normal"}]);
+    // `b` comes first in the lock file, and the update of `c` moves it.
+    let repo = hand_made(&["c"], &[("b", &[]), ("c", &["b"])]);
+    let lines = [
+        ("b", "1.0.0", json!([])),
+        ("b", "1.0.1", json!([])),
+        ("c", "1.0.0", on("b", "^1")),
+        ("c", "1.0.1", on("b", "^1.0.1")),
+    ];
+    let fetch = hand_index(&lines, &flaws("b", "1.0.0", &[("R1", &["1.0.0"])]));
+    let plan = planned(repo.path(), &fetch, None, &[]);
+    let edits: Vec<_> = plan.edits.iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(edits, ["c"], "{:?}", plan.skipped);
+    let skipped = plan.skipped.iter().map(|s| (&*s.name, &*s.reason));
+    let why = "an earlier update of this lock file moves it to 1.0.1";
+    assert_eq!(skipped.collect::<Vec<_>>(), [("b", why)]);
+
+    // The `p` of another range, which the project declares, stays.
+    let repo = hand_made(&["a", "p"], &[]);
+    let manifest = read(repo.path(), "Cargo.toml").replace("p = \"1\"", "p = \"2\"");
+    fs::write(repo.path().join("Cargo.toml"), manifest).unwrap();
+    let lock = lock_file(&[
+        block("a", "1.0.0", "b", &["p 1.0.0"]),
+        block("app", "0.1.0", "", &["a", "p 2.0.0"]),
+        block("p", "1.0.0", "b", &[]),
+        block("p", "2.0.0", "b", &[]),
+    ]);
+    fs::write(repo.path().join("Cargo.lock"), lock).unwrap();
+    let lines = [
+        ("a", "1.0.0", on("p", "^1")),
+        ("p", "1.0.0", json!([])),
+        ("p", "1.0.1", json!([])),
+        ("p", "2.0.0", json!([])),
+    ];
+    let fetch = hand_index(&lines, &flaws("p", "1.0.0", &[("R1", &["1.0.0"])]));
+    let plan = planned(repo.path(), &fetch, None, &[]);
+    let edits = plan.edits.iter().map(|e| (&*e.from, &*e.version));
+    let edits: Vec<_> = edits.collect();
+    assert_eq!(edits, [("1.0.0", "1.0.1")], "{:?}", plan.skipped);
+    written(repo.path(), &plan).unwrap();
+    let lock = read(repo.path(), "Cargo.lock");
+    for version in ["1.0.1", "2.0.0"] {
+        locked(&lock, "p", version);
+    }
+}
+
 /// The index file of each one-letter crate in `lines`, one line per version with what it depends on
 /// or, as an object, the fields that differ. OSV knows nothing of them. `first` answers before.
 fn hand_index(lines: &[(&str, &str, Value)], first: &[Value]) -> FixtureFetch {
@@ -2134,6 +2500,33 @@ fn osv(name: &str, status: u16, body: &str) -> Value {
         "body_contains": format!("\"{name}\""), "status": status, "body": body})
 }
 
+/// What is known of `name`: each advisory with the versions it affects, none exploited. OSV's batch
+/// has one answer, for `name` at `locked`.
+fn flaws(name: &str, locked: &str, all: &[(&str, &[&str])]) -> Vec<Value> {
+    const KEV: &str = "https://www.cisa.gov/sites/default/files/feeds/\
+                       known_exploited_vulnerabilities.json";
+    let record = |(id, versions): &(&str, &[&str])| {
+        json!({"id": id, "affected": [{
+            "package": {"ecosystem": "crates.io", "name": name}, "versions": versions}]})
+    };
+    let records: Vec<Value> = all.iter().map(record).collect();
+    let affected = all
+        .iter()
+        .filter(|(_, versions)| versions.contains(&locked));
+    let ids: Vec<Value> = affected.map(|(id, _)| json!({"id": id})).collect();
+    let get = |url: String, body: Value| json!({"method": "GET", "url": url, "status": 200, "body": body.to_string()});
+    let mut answers = vec![
+        osv(name, 200, &json!({"vulns": records}).to_string()),
+        json!({"method": "POST", "url": "https://api.osv.dev/v1/querybatch", "status": 200,
+            "body": json!({"results": [{"vulns": ids}]}).to_string()}),
+        get(KEV.into(), json!({"vulnerabilities": []})),
+    ];
+    let of_id = |(id, _): &(&str, &[&str])| format!("https://api.osv.dev/v1/vulns/{id}");
+    let by_id = all.iter().map(of_id).zip(records);
+    answers.extend(by_id.map(|(url, record)| get(url, record)));
+    answers
+}
+
 /// A report that proposes `version` for every direct dependency of `root`.
 fn all_proposed(root: &Path, version: &str) -> Report {
     let config = config::load(root, None).unwrap();
@@ -2160,6 +2553,7 @@ fn all_proposed(root: &Path, version: &str) -> Report {
         }),
         held_back: None,
         newer_rust: None,
+        unfixed: None,
         candidates_capped: false,
     });
     Report {
@@ -2830,7 +3224,7 @@ fn the_newest_version_the_requirement_admits_is_proposed() {
 }
 
 /// `itoa` is locked for `shim` alone, but an unused `[workspace.dependencies]` line pairs
-/// it: `apply`, which reads the lock file alone, would refuse the whole plan.
+/// it: `apply` would write it, but nothing says that it needs an update.
 #[test]
 fn a_transitive_entry_paired_with_a_manifest_line_is_left_out() {
     let repo = tempfile::tempdir().unwrap();
@@ -2878,7 +3272,8 @@ fn a_transitive_entry_paired_with_a_manifest_line_is_left_out() {
         .iter()
         .map(|s| (s.name.as_str(), s.reason.as_str()))
         .collect();
-    assert_eq!(skipped, [("itoa", "a transitive package is not updated")]);
+    let why = "a manifest names it, but only other packages need it: it is not updated";
+    assert_eq!(skipped, [("itoa", why)]);
     assert_eq!(written(repo.path(), &plan).unwrap().len(), 1);
 }
 

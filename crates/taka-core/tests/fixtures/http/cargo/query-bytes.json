@@ -1,0 +1,74 @@
+{
+ "vulns": [
+  {
+   "id": "GHSA-434x-w66g-qw3r",
+   "aliases": [
+    "CVE-2026-25541",
+    "RUSTSEC-2026-0007"
+   ],
+   "summary": "bytes has integer overflow in BytesMut::reserve",
+   "modified": "2026-09-10T03:50:33.995841351Z",
+   "published": "2026-02-03T19:17:46Z",
+   "affected": [
+    {
+     "package": {
+      "name": "bytes",
+      "ecosystem": "crates.io",
+      "purl": "pkg:cargo/bytes"
+     },
+     "ranges": [
+      {
+       "type": "SEMVER",
+       "events": [
+        {
+         "introduced": "1.2.1"
+        },
+        {
+         "fixed": "1.11.1"
+        }
+       ]
+      }
+     ]
+    }
+   ],
+   "severity": [
+    {
+     "type": "CVSS_V4",
+     "score": "CVSS:4.0/AV:L/AC:L/AT:N/PR:N/UI:N/VC:N/VI:N/VA:H/SC:N/SI:N/SA:N/E:P"
+    }
+   ]
+  },
+  {
+   "id": "RUSTSEC-2026-0007",
+   "aliases": [
+    "CVE-2026-25541",
+    "GHSA-434x-w66g-qw3r"
+   ],
+   "summary": "Integer overflow in `BytesMut::reserve`",
+   "modified": "2026-10-12T18:00:09.239418978Z",
+   "published": "2026-02-03T12:00:00Z",
+   "affected": [
+    {
+     "package": {
+      "name": "bytes",
+      "ecosystem": "crates.io",
+      "purl": "pkg:cargo/bytes"
+     },
+     "ranges": [
+      {
+       "type": "SEMVER",
+       "events": [
+        {
+         "introduced": "1.2.1"
+        },
+        {
+         "fixed": "1.11.1"
+        }
+       ]
+      }
+     ]
+    }
+   ]
+  }
+ ]
+}

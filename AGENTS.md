@@ -66,8 +66,9 @@ that of `cargo-patched`, which has a git package and a `[patch]`, it must update
 and leave the git packages as they were. In that of `cargo-major` it must change the requirements of
 `Cargo.toml` with the lock file, keeping the old version of a crate that another package needs; it
 also has a crate whose newest version needs a newer Rust than it declares, which taka must update
-only as far as that Rust allows. Real cargo must accept each result and leave it byte for byte (it
-needs the network and `jq`; only cargo fetches git).
+only as far as that Rust allows, and a vulnerable crate that only another one needs, which taka
+must fix, beside a crate without an advisory, which it must leave. Real cargo must accept each
+result and leave it byte for byte (it needs the network and `jq`; only cargo fetches git).
 
 A report snapshot lives in `crates/taka-core/tests/snapshots/`. When a test shows a change
 you meant to make, read the diff and accept it with `cargo insta accept`

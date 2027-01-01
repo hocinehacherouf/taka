@@ -56,6 +56,15 @@ if ! grep -A1 '^name = "roff"$' Cargo.lock | grep -q '^version = "1\.0\.' ||
   echo "referee: roff is not at 1.0" >&2
   exit 1
 fi
+# crossbeam-utils, which only crossbeam-queue needs, has an advisory at 0.8.6. cfg-if has none.
+if grep -A1 '^name = "crossbeam-utils"$' Cargo.lock | grep -q '^version = "0.8.6"$'; then
+  echo "referee: crossbeam-utils is still 0.8.6" >&2
+  exit 1
+fi
+if ! grep -A1 '^name = "cfg-if"$' Cargo.lock | grep -q '^version = "1.0.0"$'; then
+  echo "referee: cfg-if is not at 1.0.0 any more" >&2
+  exit 1
+fi
 
 referee cargo
 # tokio-util 0.7.11 no longer needs tracing: the update has to take it out.

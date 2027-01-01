@@ -455,8 +455,9 @@ pub fn build(
         files.insert(edit.path.clone(), sha256.clone());
         edits.push(edit);
     }
-    // In the order `apply` takes them: each is judged on what the earlier ones leave.
-    updates.sort_by_key(|update| update.at);
+    // In the order `apply` takes them: each is judged on what the earlier ones leave. The fixes of
+    // transitive packages come last, so that no direct update is lost to one.
+    updates.sort_by_key(|update| (update.dep.transitive, update.at));
     let mut run = Run {
         root,
         config,
@@ -485,7 +486,9 @@ pub fn build(
             }),
         }
     }
-    edits.sort_by(|a, b| (&a.path, a.line).cmp(&(&b.path, b.line)));
+    // Those of a lock file stay in the order they were made.
+    let line = |edit: &Edit| edit.lock.is_none().then_some(edit.line);
+    edits.sort_by(|a, b| (&a.path, line(a)).cmp(&(&b.path, line(b))));
     report.entering = run.entering.into_values().collect();
     for error in run.errors {
         if !report.errors.contains(&error) {
@@ -702,9 +705,10 @@ fn lock_edit(
         .iter()
         .find(|alone| alone.name == dep.name && alone.reference.version == *version)
         .ok_or_else(|| overtaken(dep, &path, earlier, &left))?;
-    // `apply` reads the lock file alone and refuses these, whatever a manifest pairs with them.
-    if alone.transitive {
-        return Err("a transitive package is not updated".into());
+    // A line of the manifests that no package uses.
+    if alone.transitive && !dep.transitive {
+        let why = "a manifest names it, but only other packages need it: it is not updated";
+        return Err(why.into());
     }
     let requirements = ecosystem.requirements(dep, &proposal.version, &manifests)?;
     if !requirements.is_empty() {
@@ -985,10 +989,6 @@ pub fn apply(
             let body = text.lines().nth(index).unwrap_or_default();
             let locked = dep.reference.pin_source == Some(PinSource::Lockfile);
             let matches = if locked {
-                // `plan` proposes none for these.
-                if dep.transitive {
-                    return Err(refused("a transitive package is not updated").into());
-                }
                 edit.lock.is_some() && body == edit.after
             } else {
                 if edit.lock.is_some() || !edit.requirements.is_empty() {
@@ -1218,6 +1218,7 @@ mod tests {
                 proposal: None,
                 held_back: None,
                 newer_rust: None,
+                unfixed: None,
                 candidates_capped: false,
             })
             .collect()

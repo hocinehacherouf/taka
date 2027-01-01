@@ -163,6 +163,14 @@ impl VersionOrder {
         found
     }
 
+    /// Whether `to` can take the place of `from` for what already admits `from`.
+    pub(crate) fn in_range(self, from: &str, to: &str) -> bool {
+        match (self, semver(from), semver(to)) {
+            (VersionOrder::Semver, Some(from), Some(to)) => same_range(&from, &to),
+            _ => self.update_type(from, to) != UpdateType::Major,
+        }
+    }
+
     /// Between two versions that `compare` reads.
     pub fn update_type(self, from: &str, to: &str) -> UpdateType {
         // Beside the parts, what makes an update major whatever they say.
@@ -193,6 +201,14 @@ pub(crate) fn range(version: &semver::Version) -> (u64, u64, u64) {
         (0, minor) => (0, minor, 0),
         (major, _) => (major, 0, 0),
     }
+}
+
+/// Whether `new` is in the range of `old`. A requirement such as `^1.0.0-alpha.1` admits the
+/// pre-releases of 1.0.0 alone.
+pub(crate) fn same_range(old: &semver::Version, new: &semver::Version) -> bool {
+    let release = |v: &semver::Version| (v.major, v.minor, v.patch);
+    let admitted = new.pre.is_empty() || (!old.pre.is_empty() && release(old) == release(new));
+    range(old) == range(new) && admitted
 }
 
 fn semver(version: &str) -> Option<semver::Version> {

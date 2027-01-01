@@ -563,7 +563,7 @@ pub(super) fn members(content: &str) -> (BTreeSet<String>, bool) {
 }
 
 /// Cargo takes `a_b` for the crate `a-b`.
-pub(super) fn crate_key(name: &str) -> String {
+pub(crate) fn crate_key(name: &str) -> String {
     name.replace('_', "-")
 }
 
@@ -610,6 +610,16 @@ fn declare(declared: &mut Result<Vec<Declared>, String>, path: &Path, requiremen
         }),
         Ok(_) => *declared = Err("too many declarations".into()),
         Err(_) => {}
+    }
+}
+
+/// An entry at `at`, before what the manifests of its lock file say of it is known.
+fn entry_at(at: &Location) -> LockEntry {
+    LockEntry {
+        at: at.clone(),
+        declared: Ok(Vec::new()),
+        manifests: Default::default(),
+        rust: None,
     }
 }
 
@@ -772,12 +782,7 @@ pub(super) fn pair(files: &mut [ExtractedFile]) {
                         let entry = &mut locked[i];
                         entry.transitive = false;
                         if let Some(at) = entry.location.as_ref().filter(|l| l.path == lock_path) {
-                            entry.locked = Some(LockEntry {
-                                at: at.clone(),
-                                declared: Ok(Vec::new()),
-                                manifests: Default::default(),
-                                rust: None,
-                            });
+                            entry.locked = Some(entry_at(at));
                             entry.location = dep.location.clone();
                             entry.raw = dep.raw.clone();
                         }
@@ -858,6 +863,13 @@ pub(super) fn pair(files: &mut [ExtractedFile]) {
             .ok()
             .and_then(|members| members.rust);
         for dep in files[*index].dependencies.iter_mut().flatten() {
+            // A crate no manifest declares still has an entry an update can be written to.
+            if dep.transitive
+                && dep.foreign.is_none()
+                && let Some(at) = &dep.location
+            {
+                dep.locked = Some(entry_at(at));
+            }
             let Some(entry) = &mut dep.locked else {
                 continue;
             };
@@ -870,6 +882,8 @@ pub(super) fn pair(files: &mut [ExtractedFile]) {
             };
             entry.declared = match incomplete.clone().or_else(by_name) {
                 Some(why) => Err(why),
+                // What is asked of its name is asked of other entries.
+                None if dep.transitive => Ok(Vec::new()),
                 None => asked
                     .get(&(*index, key.clone(), dep.foreign.is_some()))
                     .cloned()

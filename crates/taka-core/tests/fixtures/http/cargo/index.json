@@ -13,6 +13,12 @@
   },
   {
     "method": "GET",
+    "url": "https://index.crates.io/sm/al/smallvec",
+    "status": 200,
+    "body_file": "smallvec.jsonl"
+  },
+  {
+    "method": "GET",
     "url": "https://index.crates.io/ti/me/time",
     "status": 200,
     "body_file": "time.jsonl"
@@ -152,6 +158,27 @@
   },
   {
     "method": "POST",
+    "url": "https://api.osv.dev/v1/query",
+    "body_contains": "\"smallvec\"",
+    "status": 200,
+    "body_file": "query-smallvec.json"
+  },
+  {
+    "method": "POST",
+    "url": "https://api.osv.dev/v1/query",
+    "body_contains": "\"bytes\"",
+    "status": 200,
+    "body_file": "query-bytes.json"
+  },
+  {
+    "method": "POST",
+    "url": "https://api.osv.dev/v1/querybatch",
+    "body_contains": "\"bytes\"",
+    "status": 200,
+    "body_file": "batch-bytes.json"
+  },
+  {
+    "method": "POST",
     "url": "https://api.osv.dev/v1/querybatch",
     "body_contains": "\"smallvec\"",
     "status": 200,
@@ -168,6 +195,18 @@
     "url": "https://api.osv.dev/v1/vulns/RUSTSEC-2021-0003",
     "status": 200,
     "body_file": "RUSTSEC-2021-0003.json"
+  },
+  {
+    "method": "GET",
+    "url": "https://api.osv.dev/v1/vulns/GHSA-434x-w66g-qw3r",
+    "status": 200,
+    "body_file": "GHSA-434x-w66g-qw3r.json"
+  },
+  {
+    "method": "GET",
+    "url": "https://api.osv.dev/v1/vulns/RUSTSEC-2026-0007",
+    "status": 200,
+    "body_file": "RUSTSEC-2026-0007.json"
   },
   {
     "method": "GET",

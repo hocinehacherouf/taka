@@ -58,7 +58,12 @@ pub fn terminal(report: &Report) -> String {
     }
     let mut folded: BTreeMap<String, usize> = BTreeMap::new();
     for one in &report.dependencies {
+        let offers = one.proposal.is_some()
+            || one.held_back.is_some()
+            || one.newer_rust.is_some()
+            || one.unfixed.is_some();
         if one.dependency.transitive
+            && !offers
             && one.finding.action == Action::Allow
             && !one.facts.values().any(|f| matches!(f, Fact::Unknown(_)))
             && let Some(at) = &one.dependency.location
@@ -363,6 +368,9 @@ fn dependency(out: &mut String, one: &DependencyReport, now: jiff::Timestamp) {
             );
         }
     }
+    if let Some(reason) = &one.unfixed {
+        line(out, &format!("  no fix      {reason}"));
+    }
     if one.candidates_capped {
         line(out, "  not every newer version was judged");
     }
@@ -403,6 +411,7 @@ mod tests {
     use taka_core::model::{DateOrigin, Dated, Facts, Location};
     use taka_core::plan::Refusal;
     use taka_core::report::{ReportError, SCHEMA_VERSION, Summary};
+    use taka_core::version::UpdateType;
 
     use super::*;
 
@@ -432,6 +441,7 @@ mod tests {
                 proposal: None,
                 held_back: None,
                 newer_rust: None,
+                unfixed: None,
                 candidates_capped: false,
             }
         };
@@ -444,7 +454,26 @@ mod tests {
                 one("o/direct", Action::Allow, false),
                 one("o/fine", Action::Allow, true),
                 one("o/fine-too", Action::Allow, true),
-                one("o/bad", Action::Review, true),
+                DependencyReport {
+                    unfixed: Some("no newer version fixes it".into()),
+                    ..one("o/bad", Action::Review, true)
+                },
+                DependencyReport {
+                    unfixed: Some("no newer version fixes it".into()),
+                    ..one("o/allowed-bad", Action::Allow, true)
+                },
+                DependencyReport {
+                    proposal: Some(Proposal {
+                        version: "v2".into(),
+                        pin: Signal::NotApplicable,
+                        update_type: UpdateType::Patch,
+                        facts: Facts::new(),
+                        verdict: one("o/fixed", Action::Allow, true).finding,
+                        eligible_on: None,
+                        fixes: Vec::new(),
+                    }),
+                    ..one("o/fixed", Action::Allow, true)
+                },
                 DependencyReport {
                     facts: Facts::from([(fact::VULNERABILITIES, Fact::Unknown("x".into()))]),
                     ..one("o/unread", Action::Allow, true)
@@ -459,6 +488,12 @@ mod tests {
             shown.contains("o/direct") && shown.contains("o/bad") && shown.contains("o/unread"),
             "{shown}"
         );
+        assert!(
+            shown.contains("o/fixed") && shown.contains("o/allowed-bad"),
+            "{shown}"
+        );
+        let why = "\n  no fix      no newer version fixes it\n";
+        assert!(shown.contains(why), "{shown}");
         assert!(!shown.contains("o/fine"), "{shown}");
         assert!(shown.contains("\na.lock: 2 more transitive"), "{shown}");
         assert!(!shown.contains("Entering"), "{shown}");

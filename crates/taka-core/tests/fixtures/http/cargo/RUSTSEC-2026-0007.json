@@ -1,0 +1,32 @@
+{
+ "id": "RUSTSEC-2026-0007",
+ "aliases": [
+  "CVE-2026-25541",
+  "GHSA-434x-w66g-qw3r"
+ ],
+ "summary": "Integer overflow in `BytesMut::reserve`",
+ "modified": "2026-10-12T18:00:09.239418978Z",
+ "published": "2026-02-03T12:00:00Z",
+ "affected": [
+  {
+   "package": {
+    "name": "bytes",
+    "ecosystem": "crates.io",
+    "purl": "pkg:cargo/bytes"
+   },
+   "ranges": [
+    {
+     "type": "SEMVER",
+     "events": [
+      {
+       "introduced": "1.2.1"
+      },
+      {
+       "fixed": "1.11.1"
+      }
+     ]
+    }
+   ]
+  }
+ ]
+}

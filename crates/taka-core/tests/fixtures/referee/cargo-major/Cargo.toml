@@ -10,6 +10,7 @@ rust-version = "1.70"
 
 [dependencies]
 bitflags = "1"
+crossbeam-queue = "=0.3.2"
 itoa = { version = "0.4", default-features = false }
 redox_syscall = "=0.2.16"
 roff = "0.2"

@@ -5,6 +5,10 @@ Each breaking change is listed here.
 
 ## Unreleased
 
+- For a crate of a project with a lock file that declares a `rust-version`, `plan` proposes the
+  newest version that it allows, instead of proposing a newer one and leaving it out. The newer one
+  is in the report as `newer_rust`, with the advisories it fixes, and `--accept` does not take it.
+  `summary.proposals` no longer counts it.
 - **Breaking:** for Cargo and npm, an update to another semver range is `major`: under 1.0,
   another minor (`0.12` to `0.13`) or, under 0.1, another patch. A rule on `minor` or `patch` no
   longer matches these updates, and the presets send them to `review`. Docker images, GitHub

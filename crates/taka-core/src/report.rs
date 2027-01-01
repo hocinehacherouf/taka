@@ -62,6 +62,10 @@ pub struct DependencyReport {
     pub proposal: Option<Proposal>,
     /// The newest candidate, when it is not the proposal.
     pub held_back: Option<Proposal>,
+    /// The newest version newer than the proposal that the project's Rust is too old for. Only
+    /// `plan` answers.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub newer_rust: Option<NewerRust>,
     pub candidates_capped: bool,
 }
 
@@ -85,6 +89,18 @@ pub struct Proposal {
     /// When a `wait` verdict ends.
     pub eligible_on: Option<jiff::civil::Date>,
     /// Ids of the advisories that affect the current reference and not this one.
+    pub fixes: Vec<String>,
+}
+
+/// A version left out of the candidates: `--accept` cannot select it.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct NewerRust {
+    pub version: String,
+    /// The Rust it needs, and the one declared.
+    pub reason: String,
+    /// What the rules say of it otherwise.
+    pub verdict: Verdict,
+    /// Ids of the advisories that it fixes and the proposal, if any, does not.
     pub fixes: Vec<String>,
 }
 

@@ -248,6 +248,7 @@ mod tests {
             version: v.into(),
             pin: None,
             withdrawn: false,
+            unusable: None,
         };
         let all: Vec<Release> = [
             "1.26-alpine",
@@ -327,6 +328,7 @@ mod tests {
                 version: v.to_string(),
                 pin: None,
                 withdrawn: false,
+                unusable: None,
             };
             let all: Vec<Release> = all.iter().map(release).collect();
             let found = order.candidates(current, &all);

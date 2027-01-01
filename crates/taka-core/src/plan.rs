@@ -355,6 +355,9 @@ pub fn build(
             }
             skip(reason);
         }
+        if let Some(newer) = &one.newer_rust {
+            skip(format!("{} {} {}", dep.name, newer.version, newer.reason));
+        }
         let Some((proposal, accepted)) = chosen else {
             continue;
         };
@@ -1214,6 +1217,7 @@ mod tests {
                 newest: None,
                 proposal: None,
                 held_back: None,
+                newer_rust: None,
                 candidates_capped: false,
             })
             .collect()

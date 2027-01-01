@@ -476,6 +476,7 @@ impl Ecosystem for Npm {
             .map(|(version, listed)| Release {
                 version: version.clone(),
                 withdrawn: listed.deprecated(),
+                unusable: None,
                 pin: listed.dist.integrity.clone(),
             })
             .collect())

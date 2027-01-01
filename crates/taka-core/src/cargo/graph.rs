@@ -192,8 +192,9 @@ pub(super) struct Members {
     pub packages: BTreeMap<(String, semver::Version), Arc<Package>>,
     /// The lowest rust-version a member declares.
     pub rust: Option<semver::Version>,
-    /// What `[patch.crates-io]` of the root manifest puts in the place of each name.
-    pub patches: BTreeMap<String, Vec<Origin>>,
+    /// What `[patch.crates-io]` of the root manifest puts in the place of each name, or why taka
+    /// does not read its patches: the members and their Rust are known all the same.
+    pub patches: Result<BTreeMap<String, Vec<Origin>>, String>,
 }
 
 /// What [`Tables`] and [`Manifest`] leave out of a manifest.
@@ -366,7 +367,7 @@ pub(super) fn members(root: &Path, manifests: &[(&Path, &str)]) -> Result<Member
         workspace, patch, ..
     } = toml_document(first)?;
     let workspace = workspace.unwrap_or_default();
-    let patches = patches(patch)?;
+    let patches = patches(patch);
     let listed = toml_document::<toml::Table>(first)?;
     let listed = listed.get("workspace").map(|w| Listed::read(root, w));
 
@@ -818,6 +819,9 @@ pub(super) struct Offers<'a> {
     /// One of them. `Err`: taka cannot read it, the next one is tried.
     pub package: &'a dyn Fn(&Id) -> Result<Arc<Package>, String>,
     pub kept_out: &'a KeptOut<'a>,
+    /// Why the project's Rust is too old for one, if so. Asked first: it takes no request, so such
+    /// a version does not count among those judged.
+    pub too_new: &'a dyn Fn(&Id) -> Option<String>,
 }
 
 /// The most versions that enter a lock file beside the one updated.
@@ -867,6 +871,9 @@ impl Search<'_> {
             return Err(self.stop(format!(
                 "more than {MAX_ENTERING} other packages would have to move or be added"
             )));
+        }
+        if let Some(why) = (self.offers.too_new)(id) {
+            return Ok(Some(why));
         }
         self.judged += 1;
         (self.offers.kept_out)(from, id)
@@ -946,6 +953,11 @@ impl Search<'_> {
             if !new.version.cmp_precedence(&from.version).is_gt() {
                 return Ok(Err(format!("is older than the {} locked", from.version)));
             }
+        }
+        // Before it is read and any holder lifted: such versions do not count among the 20, so
+        // nothing else bounds them. `judge` still asks for those that lift a holder.
+        if let Some(why) = (self.offers.too_new)(new) {
+            return Ok(Err(why));
         }
         let package = match (self.offers.package)(new) {
             Ok(package) => package,
@@ -1268,7 +1280,7 @@ mod tests {
         });
         Known {
             packages: own.chain(index.iter().cloned()).collect(),
-            patches: members.patches.clone(),
+            patches: members.patches.clone().unwrap(),
         }
     }
 
@@ -1603,7 +1615,8 @@ mod tests {
                 .into_iter()
                 .chain(others)
                 .collect();
-            let why = read(&files).err().unwrap_or_default();
+            let why = read(&files).and_then(|found| found.patches).err();
+            let why = why.unwrap_or_default();
             assert!(why.contains(expected), "{root}: {why:?}");
         }
     }
@@ -1632,7 +1645,8 @@ mod tests {
     }
 
     /// `p` from 1.0.0 to the last one listed, when all that is listed is offered, and what was
-    /// asked of `kept_out`, which answers `is wait (cooldown)` to those of `kept`. The dependencies
+    /// asked of `kept_out`, which answers `is wait (cooldown)` to those of `kept`. One followed by
+    /// ` newer` needs a newer Rust instead. The dependencies
     /// of `app` are those before and after.
     fn solved(
         ([before, after], lock, lines): ([&str; 2], &str, &str),
@@ -1650,6 +1664,10 @@ mod tests {
         });
         let judged = std::cell::RefCell::new(Vec::new());
         let offers = Offers {
+            too_new: &|id| {
+                let newer = kept.contains(&format!("{} newer", id.label()).as_str());
+                newer.then(|| "needs Rust 1.80".into())
+            },
             versions: &|name| {
                 let mut locked = lock.packages.keys().filter(|id| id.name == name);
                 let asked = locked.all(Id::listed) && !known.patches.contains_key(name);
@@ -1661,6 +1679,9 @@ mod tests {
                 Ok(offered)
             },
             package: &|id| {
+                // One that needs a newer Rust is refused without being read or lifted.
+                let newer = format!("{} newer", id.label());
+                assert!(!kept.contains(&newer.as_str()), "{} is read", id.label());
                 let found = lines.iter().find(|(one, _)| one == id);
                 Ok(found.unwrap().1.clone())
             },
@@ -2243,6 +2264,16 @@ mod tests {
         let stop = found.unwrap_err();
         assert!(stop.why.contains("d 1.0.21 is wait"), "{stop:?}");
 
+        // Those that need a newer Rust are not judged, and do not use up the 20.
+        let newer: Vec<_> = fit.iter().map(|one| format!("{one} newer")).collect();
+        let kept: Vec<_> = newer.iter().map(String::as_str).collect();
+        let (found, judged) = solved(([dependencies; 2], lock, &lines), &kept[1..]);
+        assert_eq!(judged, ["d 1.0.1"]);
+        assert!(found.is_ok(), "{found:?}");
+        let (found, _) = solved(([dependencies; 2], lock, &lines), &kept);
+        let stop = found.unwrap_err();
+        assert!(stop.why.contains("d 1.0.21 needs Rust 1.80"), "{stop:?}");
+
         // A source that does not answer ends the search.
         let lines = index("p 1.0.0\np 1.1.0 {\"deps\":[{\"name\":\"d\",\"req\":\"^1\"}]}");
         let lock = locked(lock);
@@ -2259,6 +2290,7 @@ mod tests {
             },
             package: &|_| unreachable!(),
             kept_out: &|_, _| unreachable!(),
+            too_new: &|_| unreachable!(),
         };
         let known = known(&app(dependencies), &lines);
         let stop = solve(&lock, &known, &known, &old, "1.1.0", PIN, &offers).unwrap_err();

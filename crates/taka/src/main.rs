@@ -37,7 +37,8 @@ struct Cli {
     /// Answer from the cache only.
     #[arg(long, global = true)]
     offline: bool,
-    /// Exit with 3 on a block or review finding, 2 on a proposed or held-back update.
+    /// Exit with 3 on a block or review finding, 2 on an update, even one held back or that needs
+    /// a newer Rust.
     #[arg(long, global = true)]
     exit_code: bool,
     /// Also write the log, at debug level, to this file.
@@ -74,7 +75,7 @@ enum Command {
         #[arg(long, value_name = "NAME")]
         accept: Vec<String>,
     },
-    /// Write the edits of a plan, all of them or none. No network.
+    /// Write the edits of a plan, once all of them are checked. No network.
     Apply {
         /// A file written by `plan --out`.
         plan: PathBuf,
@@ -378,7 +379,7 @@ fn exit_code(report: &Report, detailed: bool) -> u8 {
     if all.clone().any(|d| d.finding.action >= Action::Review) {
         // `wait` is never a verdict on the current reference.
         3
-    } else if all.any(|d| d.proposal.is_some() || d.held_back.is_some()) {
+    } else if all.any(|d| d.proposal.is_some() || d.held_back.is_some() || d.newer_rust.is_some()) {
         2
     } else {
         0

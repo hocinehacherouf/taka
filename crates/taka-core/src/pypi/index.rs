@@ -105,6 +105,7 @@ pub(super) fn versions(name: &str, net: &Net) -> Result<Vec<Release>, SourceErro
             version: version.into(),
             pin: hash.map(|hash| format!("sha256:{hash}")),
             withdrawn: files.iter().all(|f| f.yanked()),
+            unusable: None,
         }
     };
     Ok(found.into_values().map(release).collect())

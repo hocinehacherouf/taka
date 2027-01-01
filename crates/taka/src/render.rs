@@ -345,6 +345,24 @@ fn dependency(out: &mut String, one: &DependencyReport, now: jiff::Timestamp) {
     if let Some(shown) = &one.held_back {
         proposal(out, "held back", shown);
     }
+    if let Some(newer) = &one.newer_rust {
+        verdict_line(
+            out,
+            &format!("  newer Rust  {}", newer.version),
+            &newer.verdict,
+        );
+        line(out, &format!("            {}", newer.reason));
+        if !newer.fixes.is_empty() {
+            let but = match one.proposal {
+                Some(_) => ", which the proposal does not",
+                None => "",
+            };
+            line(
+                out,
+                &format!("            fixes {}{but}", newer.fixes.join(", ")),
+            );
+        }
+    }
     if one.candidates_capped {
         line(out, "  not every newer version was judged");
     }
@@ -413,6 +431,7 @@ mod tests {
                 newest: None,
                 proposal: None,
                 held_back: None,
+                newer_rust: None,
                 candidates_capped: false,
             }
         };

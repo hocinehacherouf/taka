@@ -19,7 +19,9 @@ use crate::model::{
 };
 use crate::parse::read_text_up_to;
 use crate::policy::{Action, Scope, Verdict, evaluate, wait_days};
-use crate::report::{DependencyReport, Proposal, Report, ReportError, SCHEMA_VERSION, Summary};
+use crate::report::{
+    DependencyReport, NewerRust, Proposal, Report, ReportError, SCHEMA_VERSION, Summary,
+};
 use crate::version::UpdateType;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -397,20 +399,50 @@ fn assess(
     };
 
     let judged = mode == Mode::Plan && !dep.transitive;
-    let (proposal, held_back) = match &current {
-        Some(current) if judged => Judge {
-            dep,
-            current,
-            config,
-            ecosystem,
-            net,
-            versions: &versions,
-            advisories: &advisories,
-            affecting: &affecting,
-            errors: &mut errors,
+    let usable: Vec<&Release> = (newer.iter().copied())
+        .filter(|release| release.unusable.is_none())
+        .collect();
+    let first_date = match usable.first() {
+        Some(first) if judged && newer.first().is_some_and(|r| r.unusable.is_some()) => {
+            noted(ecosystem.date(dep, &first.version, net), &mut errors)
         }
-        .propose(&newer, &newest_date, &release_date),
-        _ => (None, None),
+        _ => newest_date.clone(),
+    };
+    let (proposal, held_back, newer_rust) = match &current {
+        Some(current) if judged => {
+            let mut judge = Judge {
+                dep,
+                current,
+                config,
+                ecosystem,
+                net,
+                versions: &versions,
+                advisories: &advisories,
+                affecting: &affecting,
+                errors: &mut errors,
+            };
+            let (proposal, held_back) = judge.propose(&usable, &first_date, &release_date);
+            // The newest left out for its Rust, if newer than what is proposed.
+            let proposed = proposal.as_ref().map(|one| one.version.as_str());
+            let above = (newer.iter()).take_while(|r| Some(r.version.as_str()) != proposed);
+            let too_new = above.filter_map(|r| Some((*r, r.unusable.clone()?))).next();
+            let newer_rust = too_new.map(|(release, reason)| {
+                let date = ecosystem.date(dep, &release.version, net);
+                let date = noted(date, judge.errors);
+                let mut left_out = judge.judge(release, judge.kind(release), &date);
+                if let Some(proposal) = &proposal {
+                    left_out.fixes.retain(|id| !proposal.fixes.contains(id));
+                }
+                NewerRust {
+                    version: left_out.version,
+                    reason,
+                    verdict: left_out.verdict,
+                    fixes: left_out.fixes,
+                }
+            });
+            (proposal, held_back, newer_rust)
+        }
+        _ => (None, None, None),
     };
     let report = DependencyReport {
         dependency: dep.clone(),
@@ -426,7 +458,8 @@ fn assess(
         newest,
         proposal,
         held_back,
-        candidates_capped: judged && newer.len() > CANDIDATE_CAP,
+        newer_rust,
+        candidates_capped: judged && usable.len() > CANDIDATE_CAP,
     };
     Assessed {
         report,
@@ -547,6 +580,7 @@ fn not_assessed(dep: &Dependency, rule: &str) -> Assessed {
         newest: None,
         proposal: None,
         held_back: None,
+        newer_rust: None,
         candidates_capped: false,
     };
     Assessed {
@@ -674,7 +708,7 @@ impl Judge<'_> {
     fn propose(
         &mut self,
         newer: &[&Release],
-        newest_date: &Signal<Dated>,
+        first_date: &Signal<Dated>,
         current_date: &Signal<Dated>,
     ) -> (Option<Proposal>, Option<Proposal>) {
         let mut held_back = None;
@@ -689,7 +723,7 @@ impl Judge<'_> {
         let judged = first.iter().chain(past.into_iter().flatten());
         for (index, release) in judged.enumerate() {
             let date = match index {
-                0 => newest_date.clone(),
+                0 => first_date.clone(),
                 _ => {
                     let date = (self.ecosystem).date(self.dep, &release.version, self.net);
                     noted(date, self.errors)
@@ -748,6 +782,7 @@ impl Judge<'_> {
             version: self.current.into(),
             pin: Some(now.clone()),
             withdrawn: false,
+            unusable: None,
         };
         Some(Proposal {
             pin,

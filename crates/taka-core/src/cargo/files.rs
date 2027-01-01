@@ -10,7 +10,7 @@ use serde::Deserialize;
 use toml::de::{DeTable, DeValue};
 use toml::{Spanned, Value};
 
-use super::requirement;
+use super::{graph, requirement};
 use crate::discovery::ignore_set;
 use crate::ecosystem::{ByName, ExtractedFile, RequirementChange, by_name, lock_not_read};
 use crate::model::{Declared, Dependency, EcosystemId, Location, LockEntry, PinSource, Reference};
@@ -776,6 +776,7 @@ pub(super) fn pair(files: &mut [ExtractedFile]) {
                                 at: at.clone(),
                                 declared: Ok(Vec::new()),
                                 manifests: Default::default(),
+                                rust: None,
                             });
                             entry.location = dep.location.clone();
                             entry.raw = dep.raw.clone();
@@ -846,12 +847,23 @@ pub(super) fn pair(files: &mut [ExtractedFile]) {
         let incomplete =
             incomplete.or_else(|| patched.then(|| "a package is patched or replaced".into()));
         let manifests: Arc<[PathBuf]> = covering.remove(index).unwrap_or_default().into();
+        // Sorted, as `files` is.
+        let texts = files
+            .iter()
+            .filter(|file| manifests.binary_search(&file.path).is_ok());
+        let texts: Vec<_> = texts
+            .map(|file| (file.path.as_path(), file.content.as_str()))
+            .collect();
+        let rust = graph::members(dir, &texts)
+            .ok()
+            .and_then(|members| members.rust);
         for dep in files[*index].dependencies.iter_mut().flatten() {
             let Some(entry) = &mut dep.locked else {
                 continue;
             };
             let key = crate_key(&dep.name);
             entry.manifests = manifests.clone();
+            entry.rust = rust.clone();
             let by_name = || {
                 let missed = unbound.get(index).is_some_and(|names| names.contains(&key));
                 missed.then(|| format!("a declaration of `{}` is bound to no entry", dep.name))

@@ -640,11 +640,17 @@ fn fix(
         report.dependency.locked = dep.locked.clone();
     } else if newer_rust.is_none() {
         report.unfixed = Some(match better.first() {
-            Some((_, release)) => format!(
-                "{} fixes it, in another range: a package that needs {} must change",
-                release.version, dep.name
-            ),
-            None => "no newer version fixes it".into(),
+            Some((left, release)) => {
+                let does = match left {
+                    0 => "fixes it",
+                    _ => "leaves fewer advisories",
+                };
+                format!(
+                    "{} {does}, in another range: a package that needs {} must change",
+                    release.version, dep.name
+                )
+            }
+            None => "no newer version that can be proposed is known to fix it".into(),
         });
     }
     report.candidates_capped = proposal.is_none() && usable.len() > CANDIDATE_CAP;

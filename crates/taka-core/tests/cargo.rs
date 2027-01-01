@@ -2249,7 +2249,14 @@ fn a_vulnerable_transitive_package_gets_its_lowest_fix() {
         ),
         (
             Case {
-                unfixed: Some("no newer version fixes it"),
+                unfixed: Some("2.0.0 leaves fewer advisories, in another range"),
+                ..case("only another range, and not all")
+            },
+            after(&[("2.0.0", &["R2"], &fine)]),
+        ),
+        (
+            Case {
+                unfixed: Some("no newer version that can be proposed is known to fix it"),
                 ..case("no fix")
             },
             after(&[("1.0.1", BOTH, &fine)]),

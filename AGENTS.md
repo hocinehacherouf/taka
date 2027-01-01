@@ -64,8 +64,10 @@ CI also runs the referee, `scripts/referee-cargo.sh <taka binary>`, on the three
 package that nothing needs any more, and moving one and adding another that an update brings in. In
 that of `cargo-patched`, which has a git package and a `[patch]`, it must update a crates.io package
 and leave the git packages as they were. In that of `cargo-major` it must change the requirements of
-`Cargo.toml` with the lock file, keeping the old version of a crate that another package needs. Real cargo must accept each result and leave it byte for
-byte (it needs the network and `jq`; only cargo fetches git).
+`Cargo.toml` with the lock file, keeping the old version of a crate that another package needs; it
+also has a crate whose newest version needs a newer Rust than it declares, which taka must update
+only as far as that Rust allows. Real cargo must accept each result and leave it byte for byte (it
+needs the network and `jq`; only cargo fetches git).
 
 A report snapshot lives in `crates/taka-core/tests/snapshots/`. When a test shows a change
 you meant to make, read the diff and accept it with `cargo insta accept`

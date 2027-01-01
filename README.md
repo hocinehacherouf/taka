@@ -48,6 +48,18 @@ index. About 9 in 10 of the updates that `Cargo.toml` already allows, and whose 
 policy allows, are written, in a project with no package from git, from another registry or from a
 path outside the workspace.
 
+#### The `rust-version`
+
+The version proposed is the newest that the lowest `rust-version` declared by the manifests of the
+lock file allows. This is stricter than cargo, which prefers such a version only with resolver 3,
+and takes a newer one when none fits. A version that declares no Rust fits,
+`resolver.incompatible-rust-versions` is not read, and without a `rust-version` nothing is left out.
+
+The newest version left out for its Rust, when it is newer than the proposal, is shown with the
+Rust it needs and what it fixes. `--accept` does not take it: raise `rust-version` to get it. So a
+proposed version can still have a known vulnerability that only a version needing a newer Rust
+fixes: read the report before taking the update as the fix.
+
 #### Requirements in `Cargo.toml`
 
 taka rewrites a requirement on a crates.io crate that is one version, bare or with `^`. It keeps
@@ -86,9 +98,9 @@ in the lock file beside the new one; it then needs `--accept <name>`. taka does 
 crate was renamed between two majors, that some crates must move together, or a comment such as
 "do not update".
 
-Measured on 224 projects with every version allowed: 3,864 edits, against 3,216 before taka wrote
-requirements, and real cargo refused none of the lock files. Under the default policy the count does
-not change (3,210 against 3,211: one `0.x` update now waits for `--accept`).
+Measured on 224 projects: 4,329 edits with every version allowed and 3,534 under the default
+policy, against 3,864 and 3,210 when a version needing a newer Rust was proposed and then left out.
+Real cargo refused none of the lock files that it accepted before the update.
 
 The promise is this: if cargo accepts the manifests and the lock file before the update, it accepts
 them after (the other lock files of a repository are covered only as said above). taka
@@ -138,8 +150,7 @@ No `Cargo.lock` is written, for any of its packages, when:
 - a manifest or the index answer for a locked package cannot be read, or the lock file is already
   out of date with its manifests.
 
-An update is also left out when the new version is yanked, or needs a newer Rust than the
-`rust-version` the project declares.
+An update is also left out when the new version is yanked.
 
 `plan` prints under each lock edit the requirements it changes, whether the old version stays, the
 dependencies the package gains or loses, the packages that
@@ -272,8 +283,9 @@ taka apply plan.json          # write exactly that
 
 `plan --out` writes the JSON report, with each line it would change and each update it
 leaves out. Only `allow` updates are edits; `--accept <NAME>` adds the `review` one of a
-dependency. `apply` uses no network, writes everything or nothing and commits nothing. A
-plan expires after 24 hours. Run both from the repository root.
+dependency. `apply` uses no network and commits nothing. It checks everything before it writes; a
+write that fails can leave some files updated, and the report lists them. A plan expires after 24
+hours. Run both from the repository root.
 [What `apply` refuses](docs/configuration.md#plan-and-apply).
 
 `apply` exits with `0` when every edit was written (also when there is none), and `1` when

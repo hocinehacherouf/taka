@@ -117,7 +117,9 @@ cannot resolve, such as `${BASE}`, is `review` (`unresolved-reference`).
 For an image or an action, a candidate is a newer tag of the same format: as many number
 parts and the same suffix. For a package, it is a newer version that is not withdrawn (a
 pre-release only when one is in use). Transitive packages get no candidate: only their
-`vulnerabilities`, `malicious`, `exploited` and `pinned` facts are assessed. At most 20 are judged per dependency, newest first;
+`vulnerabilities`, `malicious`, `exploited` and `pinned` facts are assessed. A crate of a project
+with a lock file has one more condition: its
+[`rust-version`](../README.md#the-rust-version) must be allowed by the project's. At most 20 are judged per dependency, newest first;
 when the requirements in `Cargo.toml` admit none of those, up to 20 older ones that they admit are
 judged too. With the presets, a candidate
 that is itself known to be exploited is `block`; one that keeps a known vulnerability of the
@@ -171,6 +173,11 @@ lock file has `locked`: where the lock file names it (`at`) and what declares it
 (`declared`, or why that is not known). Read it like a diff: whoever can edit it
 can point an edit at another version. `--out` does not write through a symbolic link.
 
+A dependency of the report has `newer_rust` when the newest version left out because it needs a
+newer Rust is newer than the proposal (than the version in use without one): its `version`, the
+`reason`, its `verdict` under the rules otherwise, and `fixes`, the advisories it fixes and the
+proposal does not. `newest` and the libyears count every version, whatever Rust it needs.
+
 Only `allow` updates become edits. `--accept <NAME>`, repeatable, also takes the newest
 candidate of that dependency when its verdict is `review`; the name is the one the report
 shows (`docker.io/library/nginx`, `actions/checkout`), and an unknown one is an error.
@@ -182,6 +189,7 @@ Each update left out is in `skipped`, with its reason. A dependency can be liste
 The reasons include:
 
 - the verdict is `wait`, `block`, or `review` not accepted;
+- the version in `newer_rust` needs a newer Rust than the project declares;
 - `actions.lock` exists: no action of the repository is updated, also in workflows the
   lock does not list. Update by hand, then run `gh actions-lock --relock`. Container
   images are still updated;

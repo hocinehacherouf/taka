@@ -370,6 +370,11 @@ fn relock_writes_what_cargo_writes() {
         // `metadata --locked`.
         "requirement-kept",
         "requirement-inherited",
+        // A crate no manifest names, made by cargo 1.100.1 from `tokio-util = "=0.7.11"` with
+        // `codec`: `generate-lockfile`, `update -p bytes --precise 1.11.0` (before),
+        // `update -p bytes@1.11.0 --precise 1.11.1` (after), then `update --workspace --locked`
+        // and `metadata --locked`.
+        "transitive",
     ] {
         let dir = fixtures("relock").join(case);
         let read = |path: &str| fs::read_to_string(dir.join(path)).unwrap();
@@ -839,6 +844,17 @@ fn relocks_accepts_the_golden_cases() {
             &["bi/tf/bitflags", "re/do/redox_syscall"],
         ),
         ("requirement-inherited", &["it/oa/itoa"]),
+        (
+            "transitive",
+            &[
+                "by/te/bytes",
+                "fu/tu/futures-core",
+                "fu/tu/futures-sink",
+                "pi/n-/pin-project-lite",
+                "to/ki/tokio",
+                "to/ki/tokio-util",
+            ],
+        ),
     ] {
         let dir = fixtures("relock").join(case);
         let update = fs::read_to_string(dir.join("case.txt")).unwrap();
@@ -1263,6 +1279,9 @@ fn a_paired_entry_keeps_every_declaration() {
     ];
     for (changed, want) in cases {
         let is_sound = changed.is_empty();
+        let is_unread = changed
+            .first()
+            .is_some_and(|&(path, _)| path == "c/Cargo.toml");
         let repo = tempfile::tempdir().unwrap();
         let sound = [
             ("Cargo.toml", workspace.to_string()),
@@ -1279,13 +1298,19 @@ fn a_paired_entry_keeps_every_declaration() {
         let config = config::load(repo.path(), None).unwrap();
         let found = discover(repo.path(), &config, &[&Cargo::default()]).dependencies;
         let named = |name: &str| found.iter().find(|d| d.name == name).unwrap();
-        assert!(named("deep").locked.is_none());
+        let entry = named("two").locked.as_ref().unwrap();
+        // No manifest names `deep`: its entry has no declaration, or the same reason as `two`.
+        let deep = named("deep").locked.as_ref().unwrap();
         if is_sound {
-            let entry = named("two").locked.as_ref().unwrap();
             let manifests = ["Cargo.toml", "a/Cargo.toml", "b/Cargo.toml"].map(PathBuf::from);
             assert_eq!(*entry.manifests, manifests);
+            assert_eq!(*deep.manifests, manifests);
+            assert_eq!(Some(&deep.at), named("deep").location.as_ref());
+            assert_eq!(deep.declared, Ok(Vec::new()));
         }
-        let entry = named("two").locked.as_ref().unwrap();
+        if is_unread {
+            assert_eq!(deep.declared, entry.declared);
+        }
         assert_eq!(
             (entry.at.path.as_path(), entry.at.line),
             (Path::new("Cargo.lock"), 15)
@@ -1350,6 +1375,8 @@ fn workspace_scan() {
 
     let smallvec = find("smallvec");
     assert!(smallvec.dependency.transitive);
+    // What an update would need is not part of the report.
+    assert!(smallvec.dependency.locked.is_none());
     assert!(
         smallvec
             .advisories

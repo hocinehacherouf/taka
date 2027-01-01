@@ -542,6 +542,11 @@ fn assess_locked(
         known.error.is_none() && known.advisories.iter().any(|a| a.exploited.is_none());
     Assessed {
         report: DependencyReport {
+            // No report says what an update of a transitive entry would need.
+            dependency: Dependency {
+                locked: None,
+                ..dep.clone()
+            },
             exact_version: dep.reference.version.clone(),
             release_date: Signal::NotAssessed,
             finding: evaluate(&config.rules, Scope::Current, dep, &facts),

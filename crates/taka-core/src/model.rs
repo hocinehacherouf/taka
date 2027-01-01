@@ -65,7 +65,9 @@ pub struct Declared {
     pub requirement: String,
 }
 
-/// The lock file entry behind a dependency that was given a manifest line.
+/// The lock file entry behind a dependency that was given a manifest line, and that of a Cargo
+/// crate from crates.io that no manifest declares, which keeps its place in the lock file. The
+/// report leaves the latter out.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct LockEntry {
     /// Where the lock file names it.

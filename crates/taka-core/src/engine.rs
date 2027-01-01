@@ -234,6 +234,48 @@ pub fn check(dep: Dependency, config: &Config, ecosystem: &dyn Ecosystem, net: &
     assemble("check", vec![one], Vec::new(), net)
 }
 
+/// The verdict on the update of `dep` to `version`, as `run` judges its candidates, or the first
+/// source that failed.
+pub fn judge_update(
+    dep: &Dependency,
+    version: &str,
+    config: &Config,
+    ecosystem: &dyn Ecosystem,
+    net: &Net,
+) -> Result<Verdict, ReportError> {
+    if let Some(rule) = fixed_rule(dep) {
+        return Ok(not_assessed(dep, rule).report.finding);
+    }
+    let failed = |message: String| ReportError {
+        scope: dep.name.clone(),
+        message,
+    };
+    let versions = ecosystem.versions(dep, net);
+    let versions = versions.map_err(|error| failed(error.to_string()))?;
+    let release = versions.iter().find(|release| release.version == version);
+    let release = release.ok_or_else(|| failed(UNLISTED.into()))?;
+    let mut errors = BTreeSet::new();
+    let advisories = noted(ecosystem.advisories(dep, net), &mut errors);
+    let date = noted(ecosystem.date(dep, version, net), &mut errors);
+    let (current, pin) = (&dep.reference.version, dep.reference.pin.as_deref());
+    let exact = ecosystem.exact_version(current.as_deref(), pin, &versions);
+    let judge = Judge {
+        dep,
+        current: current.as_deref().unwrap_or_default(),
+        config,
+        ecosystem,
+        net,
+        versions: &versions,
+        advisories: &advisories,
+        affecting: &affecting(&advisories, exact.as_deref(), pin, UNMATCHED),
+        errors: &mut errors,
+    };
+    let verdict = judge.judge(release, judge.kind(release), &date).verdict;
+    errors
+        .pop_first()
+        .map_or(Ok(verdict), |why| Err(failed(why)))
+}
+
 /// Whether something went wrong, other than an answer missing from the cache offline.
 pub fn failed(report: &Report) -> bool {
     report.errors.iter().any(|e| e.message != OFFLINE_MISS)
@@ -349,7 +391,6 @@ fn assess(
     };
 
     let judged = mode == Mode::Plan && !dep.transitive;
-    let mut refused = Vec::new();
     let (proposal, held_back) = match &current {
         Some(current) if judged => Judge {
             dep,
@@ -361,7 +402,6 @@ fn assess(
             advisories: &advisories,
             affecting: &affecting,
             errors: &mut errors,
-            refused: &mut refused,
         }
         .propose(&newer, &newest_date, &release_date),
         _ => (None, None),
@@ -380,7 +420,6 @@ fn assess(
         newest,
         proposal,
         held_back,
-        refused,
         candidates_capped: judged && newer.len() > CANDIDATE_CAP,
     };
     Assessed {
@@ -502,7 +541,6 @@ fn not_assessed(dep: &Dependency, rule: &str) -> Assessed {
         newest: None,
         proposal: None,
         held_back: None,
-        refused: Vec::new(),
         candidates_capped: false,
     };
     Assessed {
@@ -622,7 +660,6 @@ struct Judge<'a> {
     /// Those that affect the current reference.
     affecting: &'a Affecting<'a>,
     errors: &'a mut BTreeSet<String>,
-    refused: &'a mut Vec<String>,
 }
 
 impl Judge<'_> {
@@ -652,16 +689,8 @@ impl Judge<'_> {
                     noted(date, self.errors)
                 }
             };
-            let order = self.ecosystem.version_order();
-            let kind = order.update_type(self.current, &release.version);
-            let mut proposal = self.judge(release, kind, &date);
+            let mut proposal = self.judge(release, self.kind(release), &date);
             let allowed = proposal.verdict.action == Action::Allow;
-            // shortcut: candidates older than the proposed one are not judged, so a rule that
-            // blocks patches but allows minors can still be passed through another update. Judge
-            // them too when a policy needs it.
-            if !allowed {
-                self.refused.push(release.version.clone());
-            }
             // Asked only for what is shown: it may cost a request.
             if index == 0 || allowed {
                 proposal.pin = self.pin(release);
@@ -718,6 +747,11 @@ impl Judge<'_> {
             pin,
             ..self.judge(&release, kind, date)
         })
+    }
+
+    fn kind(&self, release: &Release) -> UpdateType {
+        let order = self.ecosystem.version_order();
+        order.update_type(self.current, &release.version)
     }
 
     /// Leaves the pin out.

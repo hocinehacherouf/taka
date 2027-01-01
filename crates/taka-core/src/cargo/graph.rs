@@ -564,14 +564,16 @@ pub(super) struct Stop {
     pub failed: Option<ReportError>,
 }
 
+/// Why the second must not enter, in place of the first if it moves one: `is wait (cooldown)`.
+type KeptOut<'a> = dyn Fn(Option<&Id>, &Id) -> Result<Option<String>, Stop> + 'a;
+
 /// What the search asks for beyond the lock file.
 pub(super) struct Offers<'a> {
     /// The versions of a crate that cargo could lock, newest first.
     pub versions: &'a dyn Fn(&str) -> Result<Vec<semver::Version>, Stop>,
     /// One of them. `Err`: taka cannot read it, the next one is tried.
     pub package: &'a dyn Fn(&Id) -> Result<Arc<Package>, String>,
-    /// Why it must not enter, if so: `is wait (cooldown)`.
-    pub kept_out: &'a dyn Fn(&Id) -> Result<Option<String>, Stop>,
+    pub kept_out: &'a KeptOut<'a>,
 }
 
 /// The most versions that enter a lock file beside the one updated.
@@ -610,14 +612,14 @@ impl Search<'_> {
     }
 
     /// Why `id` must not enter, if so. `beside` others would enter with it.
-    fn judge(&mut self, id: &Id, beside: usize) -> Result<Option<String>, Stop> {
+    fn judge(&mut self, from: Option<&Id>, id: &Id, beside: usize) -> Result<Option<String>, Stop> {
         if self.entered + beside >= MAX_ENTERING {
             return Err(self.stop(format!(
                 "more than {MAX_ENTERING} other packages would have to move or be added"
             )));
         }
         self.judged += 1;
-        (self.offers.kept_out)(id)
+        (self.offers.kept_out)(from, id)
     }
 
     /// The newest version that meets `unmet` and may enter, and those that have to with it.
@@ -695,7 +697,7 @@ impl Search<'_> {
             }
         }
 
-        if let Some(why) = self.judge(new, 0)? {
+        if let Some(why) = self.judge(from, new, 0)? {
             return Ok(Err(why));
         }
         let mut enters = vec![Enters {
@@ -709,7 +711,7 @@ impl Search<'_> {
                 if self.judged == CANDIDATE_CAP {
                     break;
                 }
-                if self.judge(&to, enters.len())?.is_none() {
+                if self.judge(Some(holder), &to, enters.len())?.is_none() {
                     let from = Some(holder.clone());
                     lifted = Some(Enters { from, to, package });
                     break;
@@ -1247,7 +1249,7 @@ mod tests {
                 let found = lines.iter().find(|(one, _)| one == id);
                 Ok(found.unwrap().1.clone())
             },
-            kept_out: &|id| {
+            kept_out: &|_, id| {
                 judged.borrow_mut().push(id.label());
                 let kept = kept.contains(&id.label().as_str());
                 Ok(kept.then(|| "is wait (cooldown)".into()))
@@ -1529,7 +1531,7 @@ mod tests {
                 })
             },
             package: &|_| unreachable!(),
-            kept_out: &|_| unreachable!(),
+            kept_out: &|_, _| unreachable!(),
         };
         let known = packages(&app(dependencies), &lines);
         let stop = solve(&lock, &known, &old, "1.1.0", PIN, &offers).unwrap_err();

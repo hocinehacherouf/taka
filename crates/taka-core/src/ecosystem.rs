@@ -73,6 +73,10 @@ pub struct EntryChange {
     pub dropped: Vec<String>,
 }
 
+/// The verdict on a version that would enter a lock file: its name, the version it takes the place
+/// of if it moves one, and the version.
+pub type MayEnter<'a> = dyn Fn(&str, Option<&str>, &str) -> Result<Verdict, ReportError> + 'a;
+
 /// A file an ecosystem matched, for [`Ecosystem::pair`].
 #[derive(Debug)]
 pub struct ExtractedFile {
@@ -197,7 +201,7 @@ pub trait Ecosystem: Sync {
     }
     /// What `relock` has to change for that update, from what the registry says and `manifests`,
     /// each a path and its text, those of the whole lock file.
-    /// `judge` says whether a version, by name, may enter beside `dep`: only one it allows does.
+    /// `judge` says what may enter beside `dep`: only what it allows does.
     /// `Err` says why it cannot be written and, when a source failed to answer, that failure.
     fn relocks(
         &self,
@@ -205,7 +209,7 @@ pub trait Ecosystem: Sync {
         _lock: &str,
         _version: &str,
         _manifests: &[(&Path, &str)],
-        _judge: &dyn Fn(&str, &str) -> Result<Verdict, ReportError>,
+        _judge: &MayEnter,
         _net: &Net,
     ) -> Result<LockChange, (String, Option<ReportError>)> {
         Err(("taka does not write this lock file yet".into(), None))

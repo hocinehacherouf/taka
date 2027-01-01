@@ -146,9 +146,10 @@ The report also has `entering`, next to `dependencies` and absent when empty: ea
 the edits bring into a lock file beside the updated package, judged as `taka check` judges it.
 Such a version is judged by the `on: current` rules and by the `on: candidate` rules on its `age`,
 `vulnerabilities`, `malicious` and `exploited`, so rules on `update_type`,
-`introduces_vulnerability` and `fixes.exploited` do not apply to it. Only an `allow` one enters,
-`--accept` or not. A plan file can be edited to pick another version in range, which `apply` cannot
-judge: trust it as you would a pull request.
+`introduces_vulnerability` and `fixes.exploited` do not apply to it, unless it moves a direct
+dependency: then it must be allowed as that dependency's own update too, or accepted for it. Only
+an `allow` one enters, `--accept` or not. A plan file can be edited to pick another version in
+range, which `apply` cannot judge: trust it as you would a pull request.
 
 In the report, a Cargo dependency paired with a
 lock file has `locked`: where the lock file names it (`at`) and what declares it

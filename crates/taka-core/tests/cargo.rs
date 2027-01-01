@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use taka_core::cargo::Cargo;
 use taka_core::config;
 use taka_core::discovery::discover;
-use taka_core::ecosystem::{Ecosystem, EntryChange, Env, LockChange, Net};
+use taka_core::ecosystem::{Ecosystem, EntryChange, Env, LockChange, MayEnter, Net};
 use taka_core::engine::{self, Mode};
 use taka_core::fetch::FixtureFetch;
 use taka_core::model::{Declared, Dependency, Fact, Facts, LockEntry, Signal};
@@ -635,7 +635,7 @@ fn relocks(
     version: &str,
     manifests: &[(&Path, &str)],
     fetch: &FixtureFetch,
-    judge: &dyn Fn(&str, &str) -> Result<Verdict, ReportError>,
+    judge: &MayEnter,
 ) -> Result<LockChange, (String, Option<ReportError>)> {
     let env = Env::new();
     let net = Net {
@@ -720,7 +720,7 @@ fn relocks_accepts_the_golden_cases() {
         let fetch = FixtureFetch::new(&fixtures("http/cargo"));
         let manifests = [(Path::new("Cargo.toml"), manifest.as_str())];
         assert_eq!(
-            relocks(dep, &lock, b, &manifests, &fetch, &|_, _| Ok(allowed())),
+            relocks(dep, &lock, b, &manifests, &fetch, &|_, _, _| Ok(allowed())),
             Ok(golden_change(case)),
             "{case}"
         );
@@ -879,7 +879,8 @@ fn relocks_refuses() {
         fs::write(dir.path().join("index.json"), json!(answers).to_string()).unwrap();
         let fetch = FixtureFetch::new(dir.path());
         let manifests = [(Path::new("Cargo.toml"), app)];
-        let judge = |name: &str, version: &str| panic!("{name} {version} would enter");
+        let judge =
+            |name: &str, _: Option<&str>, version: &str| panic!("{name} {version} would enter");
         let result = relocks(&dep, &w.lock, "1.0.1", &manifests, &fetch, &judge);
         if why == "not from crates.io" {
             assert!(fetch.requests().is_empty());
@@ -1509,19 +1510,6 @@ fn osv(name: &str, status: u16, body: &str) -> Value {
         "body_contains": format!("\"{name}\""), "status": status, "body": body})
 }
 
-/// The report `plan` makes of `root`.
-fn scanned(root: &Path, fetch: &FixtureFetch) -> Report {
-    let config = config::load(root, None).unwrap();
-    let env = Env::new();
-    let net = Net {
-        fetch,
-        github_api_url: &config.github_api_url,
-        now: "2026-12-31T00:00:00Z".parse().unwrap(),
-        env: &env,
-    };
-    engine::run(root, &config, &[&Cargo::default()], &net, Mode::Plan)
-}
-
 /// A report that proposes 1.0.1 for every direct dependency of `root`.
 fn all_proposed(root: &Path) -> Report {
     let config = config::load(root, None).unwrap();
@@ -1547,7 +1535,6 @@ fn all_proposed(root: &Path) -> Report {
             fixes: Vec::new(),
         }),
         held_back: None,
-        refused: Vec::new(),
         candidates_capped: false,
     });
     Report {
@@ -1611,16 +1598,13 @@ fn what_enters_is_judged() {
         first: Vec<Value>,
         rust: &'static str,
         rules: &'static str,
-        /// The version of `d`, then a direct dependency too, that the report holds back.
-        held: Option<&'static str>,
-        /// `d` is a direct dependency, and the report is the one `plan` makes.
-        scanned: bool,
+        declared: &'static [&'static str],
     }
     // The versions that enter, or why `p` is left out.
     type Want = Result<&'static [&'static str], &'static str>;
     type Case = (&'static str, Want, fn(&mut World));
     const YOUNG: &str = "d 1.0.2 is wait (cooldown)";
-    let cases: [Case; 8] = [
+    let cases: [Case; 7] = [
         ("sound", Ok(&["d 1.0.1"]), |_| {}),
         ("d 1.0.1 has an advisory in OSV", Err(YOUNG), |w| {
             let known = json!({"vulns": [{"id": "RUSTSEC-1", "affected": [{
@@ -1656,26 +1640,13 @@ fn what_enters_is_judged() {
         ),
         // The update of `d` to 1.0.1 comes first: the other ones would move it on.
         (
-            "d goes to 1.0.1, and the report holds 1.0.2 back",
-            Err("the policy holds back the update of d to 1.0.2"),
+            "d goes to 1.0.1, and its minor updates are reviewed",
+            Err("d 1.1.0 is review (d-by-hand)"),
             |w| {
-                w.held = Some("1.0.2");
-                w.lines[2].2 = json!([]);
-                for at in [5, 7] {
-                    w.lines[at].2 = json!([{"name": "d", "req": "^1.0.2", "kind": "normal"}]);
-                }
-            },
-        ),
-        // 1.1.0 is not the newest refused one.
-        (
-            "minor updates of d are reviewed, and 1.2.0 is young",
-            Err("the policy holds back the update of d to 1.1.0"),
-            |w| {
-                w.scanned = true;
+                w.declared = &["d", "p", "q"];
                 w.rules = "  - { name: d-by-hand, match: { name: d, update_type: minor }, \
                            action: review }\n";
-                w.lines[1].1 = "1.1.0";
-                w.lines[2].1 = "1.2.0";
+                w.lines[2] = ("d", "1.1.0", json!([]));
                 for at in [5, 7] {
                     w.lines[at].2 = json!([{"name": "d", "req": "^1.1", "kind": "normal"}]);
                 }
@@ -1698,16 +1669,10 @@ fn what_enters_is_judged() {
             first: Vec::new(),
             rust: "",
             rules: "",
-            held: None,
-            scanned: false,
+            declared: &["p", "q"],
         };
         change(&mut w);
-        let declared = if w.held.is_some() || w.scanned {
-            &["d", "p", "q"][..]
-        } else {
-            &["p", "q"]
-        };
-        let repo = hand_made(declared, &[("d", &[]), ("p", &["d"]), ("q", &["d"])]);
+        let repo = hand_made(w.declared, &[("d", &[]), ("p", &["d"]), ("q", &["d"])]);
         let manifest = read(repo.path(), "Cargo.toml");
         let manifest = manifest.replace("\n[dep", &format!("{}\n[dep", w.rust));
         fs::write(repo.path().join("Cargo.toml"), manifest).unwrap();
@@ -1717,17 +1682,7 @@ fn what_enters_is_judged() {
         }
         let fetch = hand_index(&w.lines, &w.first);
         let plan_of = || {
-            let mut report = match w.scanned {
-                true => scanned(repo.path(), &fetch),
-                false => all_proposed(repo.path()),
-            };
-            if let Some(version) = w.held {
-                let d = &mut report.dependencies[0];
-                let mut held = d.proposal.clone().unwrap();
-                held.version = version.into();
-                held.verdict.action = Action::Block;
-                d.held_back = Some(held);
-            }
+            let mut report = all_proposed(repo.path());
             let plan = planned(repo.path(), &fetch, Some(&mut report));
             (plan, report)
         };
@@ -1776,41 +1731,76 @@ fn what_enters_is_judged() {
     }
 }
 
-/// `a` 1.0.1 needs `d` ~1.0.1, which is blocked: accepting `d` 1.1.0 must not let it in.
+/// The update of `a`, first in the lock file, moves `d`, another direct dependency, to 1.0.1 or
+/// 1.1.0: only as the policy lets `d` itself go there.
 #[test]
-fn accept_lets_in_the_accepted_version_alone() {
-    let repo = hand_made(&["a", "d"], &[("a", &["d"]), ("d", &[])]);
-    let rules = "extends: [balanced]\nrules:\n  \
-                 - { name: patch, match: { name: d, update_type: patch }, action: block }\n  \
-                 - { name: minor, match: { name: d, update_type: minor }, action: review }\n";
-    fs::write(repo.path().join(".taka.yaml"), rules).unwrap();
-    let on_d = |req: &str| json!([{"name": "d", "req": req, "kind": "normal"}]);
-    let lines = [
-        ("a", "1.0.0", on_d("^1")),
-        ("a", "1.0.1", on_d("~1.0.1")),
-        ("d", "1.0.0", json!([])),
-        ("d", "1.0.1", json!([])),
-        ("d", "1.1.0", json!([])),
-    ];
-    let fetch = hand_index(&lines, &[]);
-    let config = config::load(repo.path(), None).unwrap();
-    let env = Env::new();
-    let net = Net {
-        fetch: &fetch,
-        github_api_url: &config.github_api_url,
-        now: "2026-12-31T00:00:00Z".parse().unwrap(),
-        env: &env,
-    };
-    let mut report = scanned(repo.path(), &fetch);
-    let (cargo, accept) = (Cargo::default(), ["d".to_string()]);
-    let plan = plan::build(repo.path(), &mut report, &config, &[&cargo], &accept, &net).unwrap();
-    let edits = plan.edits.iter().map(|e| (&*e.name, &*e.version));
-    assert_eq!(
-        edits.collect::<Vec<_>>(),
-        [("d", "1.1.0")],
-        "{:?}",
-        plan.skipped
+fn a_direct_dependency_moves_as_its_own_update_may() {
+    // What the rules say of patches and of minors, what is accepted, what `a` needs, and the edits
+    // and what enters with them.
+    type Row = (
+        &'static str,
+        &'static str,
+        &'static [&'static str],
+        &'static str,
+        &'static [&'static str],
     );
+    let rows: [Row; 4] = [
+        (
+            "allow",
+            "review",
+            &[],
+            "^1.0.1",
+            &["a 1.0.1", "with d 1.0.1"],
+        ),
+        ("block", "allow", &[], "~1.0.1", &["d 1.1.0"]),
+        ("block", "review", &["d"], "~1.0.1", &["d 1.1.0"]),
+        (
+            "block",
+            "review",
+            &["d"],
+            "^1.0.1",
+            &["a 1.0.1", "with d 1.1.0"],
+        ),
+    ];
+    for row @ (patch, minor, accept, needs, want) in rows {
+        let repo = hand_made(&["a", "d"], &[("a", &["d"]), ("d", &[])]);
+        let rules = format!(
+            "extends: [balanced]\nrules:\n  \
+             - {{ name: patch, match: {{ name: d, update_type: patch }}, action: {patch} }}\n  \
+             - {{ name: minor, match: {{ name: d, update_type: minor }}, action: {minor} }}\n"
+        );
+        fs::write(repo.path().join(".taka.yaml"), rules).unwrap();
+        let on_d = |req: &str| json!([{"name": "d", "req": req, "kind": "normal"}]);
+        let lines = [
+            ("a", "1.0.0", on_d("^1")),
+            ("a", "1.0.1", on_d(needs)),
+            ("d", "1.0.0", json!([])),
+            ("d", "1.0.1", json!([])),
+            ("d", "1.1.0", json!([])),
+        ];
+        let fetch = hand_index(&lines, &[]);
+        let config = config::load(repo.path(), None).unwrap();
+        let env = Env::new();
+        let net = Net {
+            fetch: &fetch,
+            github_api_url: &config.github_api_url,
+            now: "2026-12-31T00:00:00Z".parse().unwrap(),
+            env: &env,
+        };
+        let cargo = Cargo::default();
+        let accept: Vec<String> = accept.iter().map(|name| name.to_string()).collect();
+        let mut report = engine::run(repo.path(), &config, &[&cargo], &net, Mode::Plan);
+        let plan = plan::build(repo.path(), &mut report, &config, &[&cargo], &accept, &net);
+        let plan = plan.unwrap();
+        let edits = plan
+            .edits
+            .iter()
+            .map(|e| format!("{} {}", e.name, e.version));
+        let entering = report.entering.iter().map(|one| &one.dependency);
+        let entering = entering.map(|d| format!("with {}", d.raw.replace('@', " ")));
+        let got: Vec<_> = edits.chain(entering).collect();
+        assert_eq!(got, want, "{row:?}: {:?}", plan.skipped);
+    }
 }
 
 /// `two` declares `d`, whose patches are reviewed: that says nothing of the `d` that `one` only

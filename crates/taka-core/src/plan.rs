@@ -20,7 +20,7 @@ use crate::ecosystem::{Ecosystem, EntryChange, LockChange, Net, max_bytes};
 use crate::engine;
 use crate::model::{Dependency, EcosystemId, Location, PinSource, Reference, Signal};
 use crate::parse::{made_of, read_text_up_to};
-use crate::policy::Action;
+use crate::policy::{Action, Verdict};
 use crate::report::{DependencyReport, Proposal, Report, ReportError, SCHEMA_VERSION};
 
 pub const PLAN_TTL_HOURS: i64 = 24;
@@ -272,7 +272,6 @@ pub fn build(
     let mut edits = Vec::new();
     let mut skipped = Vec::new();
     let mut updates = Vec::new();
-    let mut held_back = BTreeSet::new();
     for one in &report.dependencies {
         let dep = &one.dependency;
         let path = dep.location.as_ref().and_then(|at| slashed(&at.path));
@@ -286,27 +285,10 @@ pub fn build(
             })
         };
         let chosen = chosen(one, accept);
-        let accepted = chosen.filter(|(_, accepted)| *accepted);
-        // Nor may a refused version enter through the update of another package.
-        let from = dep.reference.version.clone().unwrap_or_default();
-        let held = one.held_back.as_ref().map(|held| &held.version);
-        let lock = place(dep).and_then(|at| slashed(&at.path));
-        for version in one.refused.iter().chain(held) {
-            if accepted.is_none_or(|(proposal, _)| proposal.version != *version)
-                && let Some(lock) = &lock
-            {
-                let update = (
-                    lock.clone(),
-                    dep.name.clone(),
-                    from.clone(),
-                    version.clone(),
-                );
-                held_back.insert(update);
-            }
-        }
+        let accepted = matches!(chosen, Some((_, true)));
         // What is held back is left out even when an older version becomes an edit.
         if let Some(held) = &one.held_back
-            && accepted.is_none()
+            && !accepted
         {
             let action = held.verdict.action;
             let mut reason = format!("verdict is {}", action.name());
@@ -420,7 +402,8 @@ pub fn build(
         net,
         sources,
         texts: BTreeMap::new(),
-        held_back,
+        dependencies: &report.dependencies,
+        accept,
         judged: RefCell::default(),
         entering: BTreeMap::new(),
         errors: Vec::new(),
@@ -481,9 +464,9 @@ struct Run<'a> {
     sources: BTreeMap<String, Source>,
     /// Each lock file with the accepted updates so far.
     texts: BTreeMap<String, String>,
-    /// What the report holds back of the direct dependencies: the lock file, a name, the version in
-    /// use, that one.
-    held_back: BTreeSet<(String, String, String, String)>,
+    /// Those of the report.
+    dependencies: &'a [DependencyReport],
+    accept: &'a [String],
     judged: RefCell<BTreeMap<Named, Result<DependencyReport, ReportError>>>,
     /// The versions that the accepted updates bring in.
     entering: BTreeMap<Named, DependencyReport>,
@@ -521,6 +504,44 @@ impl Run<'_> {
         });
         self.judged.borrow_mut().insert(key, judged.clone());
         judged
+    }
+
+    /// The verdict on a version that would enter the lock file at `path`, in place of `from`, as
+    /// that file was read, if it moves one. What the project declares moves only as its own update
+    /// may too, or to the version accepted for it.
+    fn judge_entering(
+        &self,
+        ecosystem: &dyn Ecosystem,
+        path: &str,
+        name: &str,
+        from: Option<&str>,
+        version: &str,
+    ) -> Result<Verdict, ReportError> {
+        let verdict = self.judge(ecosystem, name, version)?.verdict().clone();
+        if from.is_none() || verdict.action != Action::Allow {
+            return Ok(verdict);
+        }
+        let declared = self.dependencies.iter().filter(|one| {
+            let dep = &one.dependency;
+            let at = || place(dep).and_then(|at| slashed(&at.path));
+            !dep.transitive
+                && dep.name == name
+                && dep.reference.version.as_deref() == from
+                && at().as_deref() == Some(path)
+        });
+        for one in declared {
+            if chosen(one, self.accept)
+                .is_some_and(|(to, accepted)| accepted && to.version == version)
+            {
+                continue;
+            }
+            let dep = &one.dependency;
+            let own = engine::judge_update(dep, version, self.config, ecosystem, self.net)?;
+            if own.action != Action::Allow {
+                return Ok(own);
+            }
+        }
+        Ok(verdict)
     }
 }
 
@@ -622,9 +643,9 @@ fn lock_edit(
     if alone.transitive {
         return Err("a transitive package is not updated".into());
     }
-    let judge = |name: &str, version: &str| {
-        let judged = run.judge(ecosystem, name, version)?;
-        Ok(judged.verdict().clone())
+    let judge = |name: &str, from: Option<&str>, version: &str| {
+        let from = from.map(|from| version_read(name, from, &path, earlier));
+        run.judge_entering(ecosystem, &path, name, from, version)
     };
     let proven = ecosystem.relocks(dep, &text, &proposal.version, &manifests, &judge, run.net);
     let change = proven.map_err(|(why, failed)| {
@@ -634,23 +655,7 @@ fn lock_edit(
     // Those with a checksum move or are added.
     let entries = change.entries.iter().filter(|one| one.checksum.is_some());
     let mut entering = Vec::new();
-    for EntryChange {
-        name,
-        from,
-        version,
-        ..
-    } in entries
-    {
-        // As `check` judges it, it may enter; as an update of what the project declares, not.
-        if let Some(from) = from {
-            let from = version_read(name, from, &path, earlier).to_string();
-            let update = (path.clone(), name.clone(), from, version.clone());
-            if run.held_back.contains(&update) {
-                return Err(format!(
-                    "the policy holds back the update of {name} to {version}, which this one needs"
-                ));
-            }
-        }
+    for EntryChange { name, version, .. } in entries {
         let judged = run.judge(ecosystem, name, version).ok();
         let allowed = judged.filter(|one| one.verdict().action == Action::Allow);
         let allowed = allowed.ok_or_else(|| format!("{name} {version} is not allowed to enter"))?;
@@ -1058,7 +1063,6 @@ mod tests {
                 newest: None,
                 proposal: None,
                 held_back: None,
-                refused: Vec::new(),
                 candidates_capped: false,
             })
             .collect()

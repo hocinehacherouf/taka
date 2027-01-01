@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use serde::Deserialize;
 
-use crate::ecosystem::{Ecosystem, ExtractedFile, LockChange, Net};
+use crate::ecosystem::{Ecosystem, ExtractedFile, LockChange, MayEnter, Net};
 use crate::engine::in_parallel;
 use crate::fetch::{Method, Request, SourceError, check_status, transport_error};
 use crate::model::{
@@ -19,7 +19,7 @@ use crate::model::{
     Release, Signal,
 };
 use crate::parse::{MAX_BYTES, MAX_LOCKFILE_BYTES, made_of};
-use crate::policy::{Action, Verdict};
+use crate::policy::Action;
 use crate::report::ReportError;
 use crate::version::VersionOrder;
 
@@ -401,7 +401,7 @@ impl Ecosystem for Cargo {
         lock: &str,
         version: &str,
         manifests: &[(&Path, &str)],
-        judge: &dyn Fn(&str, &str) -> Result<Verdict, ReportError>,
+        judge: &MayEnter,
         net: &Net,
     ) -> Result<LockChange, (String, Option<ReportError>)> {
         if let Some(why) = held_back_by(dep, version) {
@@ -498,13 +498,15 @@ impl Ecosystem for Cargo {
                 Ok(listed.iter().map(|(version, _)| version.clone()).collect())
             },
             package: &|id| graph::listed(&*line(id)?).map(Arc::new),
-            kept_out: &|id| {
+            kept_out: &|from, id| {
                 let newer = line(id).and_then(|line| too_new(line.rust_version.as_deref(), rust));
                 Ok(match newer {
                     Err(why) => Some(format!("cannot be read: {why}")),
                     Ok(Some(why)) => Some(why),
                     Ok(None) => {
-                        let verdict = judge(&id.name, &id.version.to_string()).map_err(failed)?;
+                        let from = from.map(|from| from.version.to_string());
+                        let verdict = judge(&id.name, from.as_deref(), &id.version.to_string());
+                        let verdict = verdict.map_err(failed)?;
                         let (action, rule) = (verdict.action, verdict.rule);
                         let why = || format!("is {} ({rule})", action.name());
                         (action != Action::Allow).then(why)

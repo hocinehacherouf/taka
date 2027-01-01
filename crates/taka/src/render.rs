@@ -398,7 +398,6 @@ mod tests {
                 newest: None,
                 proposal: None,
                 held_back: None,
-                refused: Vec::new(),
                 candidates_capped: false,
             }
         };

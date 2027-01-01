@@ -815,7 +815,8 @@ fn world() -> World {
     let io = format!("source = \"{IO}\"\nchecksum = \"{}\"\n", "c".repeat(64));
     let lock = [
         "version = 4\n\n".into(),
-        package("app", "", &on(" \"e\",\n \"p\",\n")),
+        package("app", "", &on(" \"b\",\n \"e\",\n \"p\",\n")),
+        package("b", "", ""),
         package("d", &io, ""),
         package("e", &io, &on(" \"p\",\n")),
         package("p", &io, &on(" \"d\",\n")),
@@ -839,7 +840,7 @@ fn world() -> World {
 fn relocks_refuses() {
     type Case = (&'static str, fn(&mut World));
     // What the reason names, or nothing when the update is still accepted.
-    let cases: [Case; 17] = [
+    let cases: [Case; 18] = [
         ("", |_| {}),
         // Another entry's declaration: it admits neither version.
         ("", |w| w.declared = Ok(vec!["1", "^2"])),
@@ -870,6 +871,13 @@ fn relocks_refuses() {
             assert!(w.lock.contains(&io));
             w.lock = w.lock.replace(&io, &git);
         }),
+        // Cargo locks a member at the version of its manifest.
+        ("b 1.0.0 is a member, and is not locked", |w| {
+            let b = "name = \"b\"\nversion = ";
+            w.lock = w
+                .lock
+                .replace(&format!("{b}\"1.0.0"), &format!("{b}\"0.9.0"));
+        }),
         ("p 1.0.1 is not in the index", |w| drop(w.p.pop())),
         ("p 1.0.0 is not in the index", |w| drop(w.p.remove(0))),
         ("p 1.0.1 is yanked", |w| w.p[1]["yanked"] = json!(true)),
@@ -895,7 +903,8 @@ fn relocks_refuses() {
         w.answer = Some(json!({"error": "timeout"}))
     });
     let app = "[package]\nname = \"app\"\nversion = \"1.0.0\"\nrust-version = \"1.70\"\n\
-               [dependencies]\ne = \"1\"\np = \"1\"\n";
+               [dependencies]\nb = { path = \"b\" }\ne = \"1\"\np = \"1\"\n[workspace]\n";
+    let b = "[package]\nname = \"b\"\nversion = \"1.0.0\"\n";
     for (why, change) in cases.into_iter().chain([timeout]) {
         let mut w = world();
         change(&mut w);
@@ -934,7 +943,10 @@ fn relocks_refuses() {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("index.json"), json!(answers).to_string()).unwrap();
         let fetch = FixtureFetch::new(dir.path());
-        let manifests = [(Path::new("Cargo.toml"), app)];
+        let manifests = [
+            (Path::new("Cargo.toml"), app),
+            (Path::new("b/Cargo.toml"), b),
+        ];
         let judge =
             |name: &str, _: Option<&str>, version: &str| panic!("{name} {version} would enter");
         let result = relocks(&dep, &w.lock, "1.0.1", &manifests, &fetch, &judge);

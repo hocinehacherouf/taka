@@ -433,13 +433,19 @@ impl Ecosystem for Cargo {
         let root = entry.at.path.parent().unwrap_or(Path::new(""));
         let members = graph::members(root, manifests).map_err(cargo)?;
         // What is neither a member nor from crates.io is left out: the graph takes it as fixed.
-        let own = lock.packages.keys().filter(|id| id.source.is_none());
-        let own = own.filter_map(|id| {
-            let found = members
-                .packages
-                .get(&(id.name.clone(), id.version.clone()))?;
-            Some((id.clone(), found.clone()))
-        });
+        let mut own = BTreeMap::new();
+        for ((name, version), package) in members.packages {
+            let id = lock::Id {
+                name,
+                version,
+                source: None,
+            };
+            if !lock.packages.contains_key(&id) {
+                let why = format!("{} is a member, and is not locked", id.label());
+                return Err(cargo(why));
+            }
+            own.insert(id, package);
+        }
 
         let new = lock::Id {
             version: lock::version_of(version).map_err(cargo)?,
@@ -467,7 +473,7 @@ impl Ecosystem for Cargo {
             }
         }
         let mut known = graph::Known {
-            packages: own.collect(),
+            packages: own,
             patches: members.patches,
         };
         for &(id, one) in &said {

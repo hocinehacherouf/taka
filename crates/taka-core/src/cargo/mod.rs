@@ -21,7 +21,7 @@ use crate::model::{
 use crate::parse::{MAX_BYTES, MAX_LOCKFILE_BYTES, made_of};
 use crate::policy::Action;
 use crate::report::ReportError;
-use crate::version::{VersionOrder, range};
+use crate::version::{VersionOrder, same_range};
 
 const INDEX_HOST: &str = "index.crates.io";
 const INDEX_TTL: Duration = Duration::from_secs(3600);
@@ -183,12 +183,6 @@ pub(crate) fn also_locked(manifests: &[(&Path, &str)], other: &str) -> Option<St
     let names = manifests.iter();
     let mut names = names.filter_map(|(_, content)| files::package_name(content));
     names.find(|name| taken.contains(name))
-}
-
-/// Whether what admits `old` can admit `new`. No requirement that a stable version meets admits a
-/// pre-release of another version.
-fn same_range(old: &semver::Version, new: &semver::Version) -> bool {
-    range(old) == range(new) && (new.pre.is_empty() || !old.pre.is_empty())
 }
 
 /// `why` taka does not write the update, and the command that does it if its range stays.

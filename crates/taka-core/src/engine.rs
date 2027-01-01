@@ -609,7 +609,8 @@ fn fix(
         errors: &mut found.errors,
     };
     // Each with the number of advisories it leaves: the fewest first, then the lowest version.
-    let newer = ecosystem.version_order().candidates(current, &versions);
+    let order = ecosystem.version_order();
+    let newer = order.candidates(current, &versions);
     let newer = newer.into_iter().rev().filter(|one| !one.withdrawn);
     let fewer = newer.filter_map(|release| match judge.affecting_of(release) {
         Signal::Value(left) if left.len() < in_use => Some((left.len(), release)),
@@ -618,7 +619,7 @@ fn fix(
     let mut better: Vec<(usize, &Release)> = fewer.collect();
     better.sort_by_key(|(left, _)| *left);
     let in_range = better.iter().copied();
-    let in_range = in_range.filter(|(_, release)| judge.kind(release) != UpdateType::Major);
+    let in_range = in_range.filter(|(_, release)| order.in_range(current, &release.version));
     let (usable, too_new): (Vec<_>, Vec<_>) =
         in_range.partition(|(_, release)| release.unusable.is_none());
 

@@ -1869,6 +1869,22 @@ fn apply_writes_a_transitive_package_in_its_range() {
         assert!(error.contains(why), "{error}, not {why}");
         assert_eq!(read(repo.path(), "Cargo.lock"), lock, "{why}");
     }
+    // From a pre-release to that of another version.
+    let text = lock.replace("\"1.11.0\"", "\"1.11.0-alpha.1\"");
+    fs::write(repo.path().join("Cargo.lock"), &text).unwrap();
+    let mut plan = good.clone();
+    let hash = Sha256::digest(text.as_bytes());
+    plan.files[0].sha256 = hash.iter().map(|byte| format!("{byte:02x}")).collect();
+    let edit = &mut plan.edits[0];
+    (edit.raw, edit.from) = ("1.11.0-alpha.1".into(), "1.11.0-alpha.1".into());
+    edit.version = "1.12.0-beta.1".into();
+    let error = written(repo.path(), &plan).unwrap_err();
+    assert!(
+        error.contains("is not in the range of 1.11.0-alpha.1"),
+        "{error}"
+    );
+
+    fs::write(repo.path().join("Cargo.lock"), lock).unwrap();
     assert_gives_golden("transitive", repo.path(), &good);
 }
 
@@ -2099,6 +2115,7 @@ fn the_newest_version_the_rust_version_allows_is_proposed() {
         fs::write(repo.path().join("Cargo.toml"), manifest).unwrap();
         let first = flaws(
             "p",
+            "1.0.0",
             &[
                 ("RUSTSEC-1", &["1.0.0", "1.0.1"]),
                 ("RUSTSEC-2", &["1.0.0"]),
@@ -2167,14 +2184,15 @@ fn the_newest_version_the_rust_version_allows_is_proposed() {
     }
 }
 
-/// `p` 1.0.0, which only `a` needs, in a project that declares Rust 1.70.
+/// `p`, which only `a` needs, in a project that declares Rust 1.70.
 #[test]
 fn a_vulnerable_transitive_package_gets_its_lowest_fix() {
     const BOTH: &[&str] = &["R1", "R2"];
     #[derive(Clone, Copy)]
     struct Case {
         name: &'static str,
-        /// Of 1.0.0.
+        locked: &'static str,
+        /// Of the version locked.
         flaws: &'static [&'static str],
         checksum: &'static str,
         proposal: Option<(&'static str, &'static [&'static str])>,
@@ -2184,6 +2202,7 @@ fn a_vulnerable_transitive_package_gets_its_lowest_fix() {
     }
     let case = |name| Case {
         name,
+        locked: "1.0.0",
         flaws: BOTH,
         checksum: "b",
         proposal: None,
@@ -2237,6 +2256,15 @@ fn a_vulnerable_transitive_package_gets_its_lowest_fix() {
                 ("1.0.2", &[], &json!({"rust_version": "1.80"})),
             ]),
         ),
+        // No requirement on the pre-release locked admits that of another version.
+        (
+            Case {
+                locked: "1.0.0-alpha.1",
+                proposal: Some(("1.1.0", BOTH)),
+                ..case("a pre-release of another version")
+            },
+            after(&[("1.1.0-beta.1", &[], &fine), ("1.1.0", &[], &fine)]),
+        ),
         (
             Case {
                 unfixed: Some("2.0.0 fixes it, in another range"),
@@ -2283,16 +2311,26 @@ fn a_vulnerable_transitive_package_gets_its_lowest_fix() {
         let manifest = read(repo.path(), "Cargo.toml");
         let manifest = manifest.replace("\n[dep", "rust-version = \"1.70\"\n\n[dep");
         fs::write(repo.path().join("Cargo.toml"), manifest).unwrap();
-        let on_p = json!([{"name": "p", "req": "^1", "kind": "normal"}]);
+        // `p` is the last entry.
+        let lock = read(repo.path(), "Cargo.lock");
+        let (before, p) = lock.split_once("name = \"p\"").unwrap();
+        let p = p.replace("1.0.0", case.locked);
+        fs::write(
+            repo.path().join("Cargo.lock"),
+            format!("{before}name = \"p\"{p}"),
+        )
+        .unwrap();
+        let req = format!("^{}", case.locked);
+        let on_p = json!([{"name": "p", "req": req, "kind": "normal"}]);
         let first = json!({"cksum": case.checksum.repeat(64)});
-        let mut lines = vec![("a", "1.0.0", on_p), ("p", "1.0.0", first)];
+        let mut lines = vec![("a", "1.0.0", on_p), ("p", case.locked, first)];
         lines.extend(
             after
                 .iter()
                 .map(|(v, _, rest)| ("p", v.as_str(), rest.clone())),
         );
         let with = |flaw: &str| -> Vec<&str> {
-            let first = [("1.0.0", case.flaws)];
+            let first = [(case.locked, case.flaws)];
             let all = first.into_iter().chain(
                 after
                     .iter()
@@ -2301,7 +2339,11 @@ fn a_vulnerable_transitive_package_gets_its_lowest_fix() {
             let with = all.filter(|(_, flaws)| flaws.contains(&flaw));
             with.map(|(version, _)| version).collect()
         };
-        let known = flaws("p", &[("R1", &with("R1")), ("R2", &with("R2"))]);
+        let known = flaws(
+            "p",
+            case.locked,
+            &[("R1", &with("R1")), ("R2", &with("R2"))],
+        );
         let fetch = hand_index(&lines, &known);
         let config = config::load(repo.path(), None).unwrap();
         let env = Env::new();
@@ -2389,7 +2431,7 @@ fn fixes_come_after_the_direct_updates() {
         ("c", "1.0.0", on("b", "^1")),
         ("c", "1.0.1", on("b", "^1.0.1")),
     ];
-    let fetch = hand_index(&lines, &flaws("b", &[("R1", &["1.0.0"])]));
+    let fetch = hand_index(&lines, &flaws("b", "1.0.0", &[("R1", &["1.0.0"])]));
     let plan = planned(repo.path(), &fetch, None, &[]);
     let edits: Vec<_> = plan.edits.iter().map(|e| e.name.as_str()).collect();
     assert_eq!(edits, ["c"], "{:?}", plan.skipped);
@@ -2414,7 +2456,7 @@ fn fixes_come_after_the_direct_updates() {
         ("p", "1.0.1", json!([])),
         ("p", "2.0.0", json!([])),
     ];
-    let fetch = hand_index(&lines, &flaws("p", &[("R1", &["1.0.0"])]));
+    let fetch = hand_index(&lines, &flaws("p", "1.0.0", &[("R1", &["1.0.0"])]));
     let plan = planned(repo.path(), &fetch, None, &[]);
     let edits = plan.edits.iter().map(|e| (&*e.from, &*e.version));
     let edits: Vec<_> = edits.collect();
@@ -2458,8 +2500,8 @@ fn osv(name: &str, status: u16, body: &str) -> Value {
 }
 
 /// What is known of `name`: each advisory with the versions it affects, none exploited. OSV's batch
-/// has one answer, for `name` 1.0.0.
-fn flaws(name: &str, all: &[(&str, &[&str])]) -> Vec<Value> {
+/// has one answer, for `name` at `locked`.
+fn flaws(name: &str, locked: &str, all: &[(&str, &[&str])]) -> Vec<Value> {
     const KEV: &str = "https://www.cisa.gov/sites/default/files/feeds/\
                        known_exploited_vulnerabilities.json";
     let record = |(id, versions): &(&str, &[&str])| {
@@ -2467,10 +2509,10 @@ fn flaws(name: &str, all: &[(&str, &[&str])]) -> Vec<Value> {
             "package": {"ecosystem": "crates.io", "name": name}, "versions": versions}]})
     };
     let records: Vec<Value> = all.iter().map(record).collect();
-    let locked = all
+    let affected = all
         .iter()
-        .filter(|(_, versions)| versions.contains(&"1.0.0"));
-    let ids: Vec<Value> = locked.map(|(id, _)| json!({"id": id})).collect();
+        .filter(|(_, versions)| versions.contains(&locked));
+    let ids: Vec<Value> = affected.map(|(id, _)| json!({"id": id})).collect();
     let get = |url: String, body: Value| json!({"method": "GET", "url": url, "status": 200, "body": body.to_string()});
     let mut answers = vec![
         osv(name, 200, &json!({"vulns": records}).to_string()),

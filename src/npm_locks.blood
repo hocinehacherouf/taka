@@ -1,0 +1,498 @@
+/// `package-lock.json`, `npm-shrinkwrap.json` (versions 2 and 3) and `pnpm-lock.yaml` (6, 9 and 13).
+namespace taka
+
+const JS_MODULES: str = "node_modules/"
+
+/// What a lock file holds.
+struct JsLock {
+    dependencies: Vec<Dependency> = []
+    /// By directory of the project's own manifests, relative to the lock file's: what they declare and
+    /// the lock file accounts for, with the place in `dependencies`: none for the project's own code.
+    importers: Vec<(str, Vec<(str, Option<u64>)>)> = []
+    /// Those whose registry the lock file does not say.
+    unsaid: Vec<u64> = []
+    /// A bundled package and its parent, parents first: places in `dependencies`.
+    bundled: Vec<(u64, u64)> = []
+}
+
+priv fn js_lock(path: str, content: str) -> JsLock fails { Refused } {
+    if file_name(path) == JS_PNPM_LOCK {
+        js_pnpm_lock(path, content)?
+    } else {
+        js_package_lock(path, content)?
+    }
+}
+
+/// Refuses a directory no project has: each of its levels is searched, for each dependency.
+priv fn js_check_directory(path: str) fails { Refused } {
+    if path.len() > 4096 || path.split("/").len() > 101 {
+        fail Refused { why: "a directory is longer than 4096 bytes or deeper than 100 levels" }
+    }
+}
+
+// `package-lock.json`.
+
+/// One entry of `packages`.
+@derive(std.Json)
+struct JsPackage {
+    name: Option<str>
+    version: Option<str>
+    resolved: Option<str>
+    integrity: Option<str>
+    link: bool = false
+    @std.Json(rename: "inBundle")
+    in_bundle: bool = false
+    dependencies: std.BTreeMap<str, std.json.Value> = std.BTreeMap.new()
+    @std.Json(rename: "devDependencies")
+    dev: std.BTreeMap<str, std.json.Value> = std.BTreeMap.new()
+    @std.Json(rename: "optionalDependencies")
+    optional: std.BTreeMap<str, std.json.Value> = std.BTreeMap.new()
+}
+
+/// `lockfileVersion`, once the whole document is known to be JSON.
+priv fn js_lock_version(text: str) -> u64 fails { Refused } {
+    let p = std.json.Pull.new(text)
+    let scratch = std.bytes.Bytes.new()
+    let version: Option<u64> = .None
+    try {
+        p.enter_object()?
+        while js_next_key(mut p, mut scratch)? is .Some(key) {
+            if key != "lockfileVersion" {
+                p.skip_value()?
+                continue
+            }
+            if version.is_some() { fail js_bad(text, p.offset()) }
+            version = .Some(p.read_u64()?)
+        }
+    } catch {
+        std.json.Bad { at, .. } => fail js_bad(text, at)
+        Refused { why } => fail Refused { why }
+    }
+    let .Some(version) = version else { fail js_bad(text, p.offset()) }
+    if !p.at_end() { fail js_bad(text, p.offset()) }
+    version
+}
+
+/// By key, in the order of the keys: the line of its first entry, and the last one.
+priv fn js_packages(text: str) -> std.BTreeMap<str, (u64, JsPackage)> fails { Refused } {
+    let p = std.json.Pull.new(text)
+    let lines = JsLines {}
+    let scratch = std.bytes.Bytes.new()
+    let packages: std.BTreeMap<str, (u64, JsPackage)> = std.BTreeMap.new()
+    let seen = false
+    try {
+        p.enter_object()?
+        while js_next_key(mut p, mut scratch)? is .Some(field) {
+            if field != "packages" {
+                p.skip_value()?
+                continue
+            }
+            if seen { fail js_bad(text, p.offset()) }
+            seen = true
+            p.enter_object()?
+            loop {
+                let start = js_key_start(text, p)
+                let .Some(raw) = p.next_field_key()? else { break }
+                if (raw.any { b => b == '\\' }) { fail js_bad(text, start) }
+                let key = std.text.from_utf8_slice(raw) catch { std.Malformed { .. } => fail js_bad(text, start) }
+                let line = js_line_at(mut lines, text, start)
+                if !(p.peek_kind()? is .Object) { fail js_bad(text, start) }
+                let package = p.decode<JsPackage>()?
+                let first = match packages.get_view(key) {
+                    .Some(one) => one.0
+                    .None => line
+                }
+                packages.insert(key, (first, move package))
+            }
+        }
+    } catch {
+        std.json.Bad { at, .. } => fail js_bad(text, at)
+        Refused { why } => fail Refused { why }
+    }
+    if !seen { fail js_bad(text, p.offset()) }
+    packages
+}
+
+priv fn js_module(parent: str, name: str) -> str { "$parent\0$name" }
+
+priv fn js_package_lock(path: str, content: str) -> JsLock fails { Refused } {
+    let text = without_bom(content)
+    // The version first: another one may not have the same layout.
+    let version = js_lock_version(text)?
+    if version != 2 && version != 3 { fail Refused { why: "lockfileVersion $version is not read" } }
+    let packages = js_packages(text)?
+    let dir = js_dir(path)
+    let lockfile = file_name(path)
+    let lock = JsLock {}
+    // By directory and name: what its `node_modules` holds, as a place in `lock.dependencies` or none
+    // for the project's own code. And the directories that have one.
+    let modules: std.BTreeMap<str, Option<u64>> = std.BTreeMap.new()
+    let with_modules: std.BTreeMap<str, bool> = std.BTreeMap.new()
+    // By key: the same places, and which of the project's own code is a local archive.
+    let index: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    let archives: std.BTreeMap<str, bool> = std.BTreeMap.new()
+    let importers: Vec<str> = []
+    let keys = packages.keys_cloned()
+    for key in keys {
+        js_check_directory(key)?
+        let .Some(entry) = packages.get_view(key) else { continue }
+        let line = entry.0
+        let parts = key.split(JS_MODULES)
+        if parts.len() < 2 {
+            // The root, a workspace member or a directory the project depends on.
+            if js_inside(dir, key).is_some() { importers.push(key.clone()) }
+            continue
+        }
+        let installed_as = parts[parts.len() - 1].clone()
+        let end = key.len() - installed_as.len() - JS_MODULES.len()
+        while end > 0 && key.byte(end - 1) == '/' { end -= 1 }
+        let parent = key[..end].clone()
+        let resolved: Option<str> = entry.1.resolved.clone()
+        let bundled = entry.1.in_bundle
+        let unsaid = false
+        let public = false
+        if entry.1.link {
+            if resolved is .Some(target) && js_inside(dir, target).is_some() {
+                modules.insert(js_module(parent, installed_as), .None)
+                with_modules.insert(parent, true)
+                continue
+            }
+        } else {
+            match resolved {
+                .Some(url) => if is_public(url) {
+                    public = true
+                } else if url.starts_with("file:") && js_inside(dir, js_tail(url, 5)).is_some() {
+                    modules.insert(js_module(parent, installed_as), .None)
+                    with_modules.insert(parent.clone(), true)
+                    archives.insert(key.clone(), true)
+                    continue
+                }
+                // npm often leaves `resolved` out: the `.npmrc` then says, as for pnpm.
+                .None => {
+                    unsaid = true
+                    public = true
+                }
+            }
+        }
+        // A bundled package is no more public than what bundles it.
+        if bundled && archives.contains(parent) {
+            public = false
+            // A local archive's own bundle is as local.
+            archives.insert(key.clone(), true)
+        }
+        let at = lock.dependencies.len()
+        if bundled && index.get_cloned(parent) is .Some(of) { lock.bundled.push((at, of)) }
+        let name: str = entry.1.name.clone() ?? installed_as.clone()
+        let dep = js_dependency(
+            name, entry.1.version.clone(), entry.1.integrity.clone(), path, line, "$lockfile#$key")
+        dep.transitive = true
+        if !public { dep.foreign = .Some(NOT_NPM.clone()) }
+        if unsaid && public { lock.unsaid.push(at) }
+        index.insert(key.clone(), at)
+        modules.insert(js_module(parent, installed_as), .Some(at))
+        with_modules.insert(parent, true)
+        lock.dependencies.push(dep)
+    }
+    for importer in importers {
+        let .Some(entry) = packages.get_view(importer) else { continue }
+        // Found as Node finds it: the nearest `node_modules` upwards.
+        let above: Vec<str> = []
+        let from: str = importer.clone()
+        loop {
+            if with_modules.contains(from) { above.push(from.clone()) }
+            if from.is_empty() { break }
+            from = js_dir(from)
+        }
+        let direct: Vec<(str, Option<u64>)> = []
+        let declared: Vec<str> = []
+        for section in [entry.1.dependencies.keys_cloned(), entry.1.dev.keys_cloned(), entry.1.optional.keys_cloned()] {
+            for name in section { declared.push(name.clone()) }
+        }
+        for name in declared {
+            for from in above {
+                let .Some(at) = modules.get_cloned(js_module(from, name)) else { continue }
+                if at is .Some(at) { lock.dependencies[at].transitive = false }
+                direct.push((name.clone(), at))
+                break
+            }
+        }
+        lock.importers.push((importer.clone(), move direct))
+    }
+    lock
+}
+
+// `pnpm-lock.yaml`.
+
+/// How many entries of maps are visited: an alias makes one map be read as often as it is written.
+const JS_MAX_VISITS: u64 = 4_000_000
+
+priv fn js_pairs(y: Yaml, id: yaml.NodeId, mut left: u64) -> Vec<(yaml.NodeId, yaml.NodeId)> fails { Refused } {
+    let pairs = y.pairs(id)
+    if pairs.len() > left { fail Refused { why: "the aliases repeat too much" } }
+    left -= pairs.len()
+    pairs
+}
+
+priv fn js_expected(line: u64, what: str) -> Refused { Refused { why: "line $line: expected $what" } }
+
+/// The entries of a map, none for a field that is not there. A field that is there must be one, even
+/// empty. Merge keys are refused: a lock file has none.
+priv fn js_map(y: Yaml, id: Option<yaml.NodeId>, mut left: u64) -> Vec<(yaml.NodeId, yaml.NodeId)>
+    fails { Refused }
+{
+    let .Some(id) = id else { return [] }
+    if !(y.kind(id) is .Map) { fail js_expected(y.line(id) ?? 0, "a map") }
+    let pairs = js_pairs(y, id, mut left)?
+    if (pairs.any { p => y.as_str(p.0) == .Some("<<") }) { fail Refused { why: "merge keys are not read" } }
+    pairs
+}
+
+priv fn js_field(y: Yaml, pairs: [(yaml.NodeId, yaml.NodeId)], name: str) -> Option<yaml.NodeId> {
+    for p in pairs {
+        if y.as_str(p.0) == .Some(name.clone()) { return .Some(p.1) }
+    }
+    .None
+}
+
+priv fn js_text(y: Yaml, id: Option<yaml.NodeId>) -> Option<str> fails { Refused } {
+    let .Some(id) = id else { return .None }
+    if y.is_null(id) { return .None }
+    if !(y.kind(id) is .Scalar) { fail js_expected(y.line(id) ?? 0, "a text") }
+    y.as_str(id)
+}
+
+/// The string at `name` of a value, when it is a map that has one.
+priv fn js_part(y: Yaml, id: yaml.NodeId, name: str, mut left: u64) -> Option<str> fails { Refused } {
+    if !(y.kind(id) is .Map) { return .None }
+    let value = js_field(y, js_pairs(y, id, mut left)?, name)?
+    if y.kind(value) is .Scalar { y.as_str(value) } else { .None }
+}
+
+/// `{specifier, version}`; from version 13, the specifier alone when the version follows.
+priv fn js_specifier(y: Yaml, declared: yaml.NodeId, mut left: u64) -> Option<str> fails { Refused } {
+    if y.kind(declared) is .Scalar { y.as_str(declared) } else { js_part(y, declared, "specifier", mut left)? }
+}
+
+/// A key without the peers it was installed with: `a@1.0.0(b@2.0.0)`.
+priv fn js_without_peers(key: str) -> str { key.split("(")[0].clone() }
+
+/// The version a dependency is at, peers left out. `.None` when the lock file gives none.
+priv fn js_resolved(
+    name: str, y: Yaml, declared: yaml.NodeId, catalogs: std.BTreeMap<str, (str, str)>, mut left: u64,
+) -> Option<str>
+    fails { Refused }
+{
+    if js_part(y, declared, "version", mut left)? is .Some(version) { return .Some(js_without_peers(version)) }
+    let .Some(specifier) = js_specifier(y, declared, mut left)? else { return .None }
+    if specifier.starts_with("workspace:") { return .None }
+    if specifier.starts_with("catalog:") {
+        let catalog = if specifier == "catalog:" { "default" } else { specifier[8..].clone() }
+        let entry = catalogs.get_cloned(js_module(catalog, name))?
+        if entry.0.starts_with("npm:") {
+            let (alias, wanted) = js_alias(js_tail(entry.0, 4))
+            if !wanted.is_empty() || entry.0.ends_with("@") { return .Some("$alias@${entry.1}") }
+        }
+        return .Some(entry.1.clone())
+    }
+    .Some(if specifier.starts_with("npm:") { specifier[4..].clone() } else { specifier.clone() })
+}
+
+priv fn js_strip_file(text: str) -> str {
+    if text.starts_with("file:") { text[5..].clone() } else { text.clone() }
+}
+
+/// The dependency one entry of `packages` is; `.None` when it is the project's own code.
+priv fn js_locked(
+    path: str, dir: str, old: bool, key: str, line: u64, y: Yaml, package: yaml.NodeId, mut left: u64,
+) -> Option<Dependency> fails { Refused } {
+    let fields = js_map(y, .Some(package), mut left)?
+    let resolution = js_map(y, js_field(y, fields, "resolution"), mut left)?
+    let integrity = js_text(y, js_field(y, resolution, "integrity"))?
+    let tarball = js_text(y, js_field(y, resolution, "tarball"))?
+    let directory = js_text(y, js_field(y, resolution, "directory"))?
+    let repo = js_text(y, js_field(y, resolution, "repo"))?
+    let beside = js_text(y, js_field(y, fields, "integrity"))?
+    let named = js_text(y, js_field(y, fields, "name"))?
+    let listed = js_text(y, js_field(y, fields, "version"))?
+    // Version 6 starts the keys of the default registry with a slash.
+    let default = !old || key.starts_with("/")
+    let bare = if key.starts_with("/") { key[1..].clone() } else { key.clone() }
+    // `name@version`, split as an alias is.
+    let (from_key, located) = js_alias(bare)
+    let local: Option<str> = if directory.is_some() {
+        directory
+    } else if tarball is .Some(text) && text.starts_with("file:") {
+        .Some(text.clone())
+    } else if bare.starts_with("file:") {
+        .Some(bare.clone())
+    } else if located.starts_with("file:") {
+        .Some(located.clone())
+    } else {
+        .None
+    }
+    if local is .Some(one) && js_inside(dir, js_strip_file(one)).is_some() { return .None }
+    let versioned = Ecosystem.Npm.reads(located)
+    let public = default && versioned && local.is_none() && repo.is_none() && (if tarball is .Some(url) {
+        is_public(url)
+    } else {
+        true
+    })
+    // What is not a version may be a URL with a password: it stays out of the report.
+    let version: Option<str> = .None
+    let raw: str = JS_PNPM_LOCK.clone()
+    if versioned {
+        version = .Some(located.clone())
+        raw = "$JS_PNPM_LOCK#$key"
+    } else if listed is .Some(one) && Ecosystem.Npm.reads(one) {
+        version = .Some(one.clone())
+    }
+    let name: str = named ?? from_key.clone()
+    let dep = js_dependency(name, version, if integrity.is_some() { integrity } else { beside }, path, line, raw)
+    if !public { dep.foreign = .Some(NOT_NPM.clone()) }
+    .Some(dep)
+}
+
+const JS_SECTIONS: [str; 3] = ["dependencies", "devDependencies", "optionalDependencies"]
+
+/// What one importer of one document declares, section by section, each sorted by name.
+priv fn js_importer(
+    y: Yaml, fields: [(yaml.NodeId, yaml.NodeId)], mut declared: Vec<(str, yaml.NodeId)>, mut left: u64,
+)
+    fails { Refused }
+{
+    for section in JS_SECTIONS {
+        let sorted: std.BTreeMap<str, yaml.NodeId> = std.BTreeMap.new()
+        for p in js_map(y, js_field(y, fields, section), mut left)? { sorted.insert(y.as_str(p.0) ?? "", p.1) }
+        sorted.for_each { name, id => declared.push((name.clone(), id)) }
+    }
+}
+
+/// The line of a value: of its first key for a map.
+priv fn js_line_of(y: Yaml, id: yaml.NodeId) -> u64 {
+    if y.kind(id) is .Map {
+        let pairs = y.pairs(id)
+        if !pairs.is_empty() { return y.line(pairs[0].0) ?? 0 }
+    }
+    y.line(id) ?? 0
+}
+
+priv fn js_pnpm_lock(path: str, content: str) -> JsLock fails { Refused } {
+    let y = Yaml.parse_all(content.clone()) catch { YamlError { message, .. } => fail Refused { why: message.clone() } }
+    let documents = y.roots()
+    if documents.is_empty() { fail Refused { why: "empty pnpm-lock.yaml" } }
+    let left = JS_MAX_VISITS
+    // The version first: another one may not have the same layout.
+    let old = false
+    for document in documents {
+        let fields = js_map(y, .Some(document), mut left)?
+        let .Some(version) = js_text(y, js_field(y, fields, "lockfileVersion"))? else {
+            fail Refused { why: "missing field `lockfileVersion` at line ${y.line(document) ?? 1}" }
+        }
+        let major = version.split(".")[0].clone()
+        if major == "6" {
+            old = true
+        } else if major != "9" && major != "13" {
+            fail Refused { why: "lockfileVersion $version is not read" }
+        }
+    }
+    let dir = js_dir(path)
+    let lock = JsLock {}
+    // By key without peers: one dependency however many peers it was installed with.
+    let index: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    // Keys of the entries that are the project's own code.
+    let own: std.BTreeMap<str, bool> = std.BTreeMap.new()
+    let importers: std.BTreeMap<str, Vec<(str, yaml.NodeId)>> = std.BTreeMap.new()
+    // By catalog and name: the specifier and the version.
+    let catalogs: std.BTreeMap<str, (str, str)> = std.BTreeMap.new()
+    // pnpm may write a document for its own tools before the project's.
+    for document in documents {
+        let fields = js_map(y, .Some(document), mut left)?
+        let packages: Vec<(u64, str, yaml.NodeId)> = []
+        for p in js_map(y, js_field(y, fields, "packages"), mut left)? {
+            packages.push((y.line(p.0) ?? 0, y.as_str(p.0) ?? "", p.1))
+        }
+        packages.sort_by { a, b => a.0.cmp(b.0) }
+        for one in packages {
+            let key = js_without_peers(one.1)
+            // Read even when seen, as a wrong one is an error.
+            let dependency = js_locked(path, dir, old, key, one.0, y, one.2, mut left)?
+            if index.contains(key) { continue }
+            match dependency {
+                .Some(dep) => {
+                    index.insert(key, lock.dependencies.len())
+                    lock.dependencies.push(dep.clone())
+                }
+                .None => own.insert(key, true)
+            }
+        }
+        for catalog in js_map(y, js_field(y, fields, "catalogs"), mut left)? {
+            let catalog_name = y.as_str(catalog.0) ?? ""
+            for entry in js_map(y, .Some(catalog.1), mut left)? {
+                let key = js_module(catalog_name, y.as_str(entry.0) ?? "")
+                // A later document replaces the whole catalog in the Rust version; pnpm writes one.
+                let specifier = js_part(y, entry.1, "specifier", mut left)?
+                let version = js_part(y, entry.1, "version", mut left)?
+                if specifier is .Some(specifier) && version is .Some(version) {
+                    catalogs.insert(key, (specifier.clone(), version.clone()))
+                }
+            }
+        }
+        // A single project of version 6 lists its own at the top.
+        let root: Vec<(str, yaml.NodeId)> = importers.remove("") ?? []
+        js_importer(y, fields, mut root, mut left)?
+        importers.insert("", move root)
+        let section_name = if js_field(y, fields, "importers").is_some() { "importers" } else { "projects" }
+        for importer in js_map(y, js_field(y, fields, section_name), mut left)? {
+            let written = y.as_str(importer.0) ?? ""
+            let name = if written == "." { "" } else { written.clone() }
+            let declared: Vec<(str, yaml.NodeId)> = importers.remove(name) ?? []
+            let own_fields = js_map(y, .Some(importer.1), mut left)?
+            js_importer(y, own_fields, mut declared, mut left)?
+            importers.insert(name, move declared)
+        }
+    }
+    let names = importers.keys_cloned()
+    for importer in names {
+        js_check_directory(importer)?
+        let direct: Vec<(str, Option<u64>)> = []
+        let declared: Vec<(str, yaml.NodeId)> = importers.remove(importer) ?? []
+        let base = js_join(dir, importer)
+        for one in declared {
+            let name = one.0.clone()
+            let .Some(version) = js_resolved(name, y, one.1, catalogs, mut left)? else {
+                // Only a workspace member is the project's own: the rest is left to the manifest.
+                let s = js_specifier(y, one.1, mut left)?
+                if s is .Some(s) && s.starts_with("workspace:") { direct.push((name, .None)) }
+                continue
+            }
+            // An alias names the key; anything else is the version under the declared name.
+            let keys: [str; 3] = [version.clone(), "$name@$version", "/$name@$version"]
+            let at: Option<u64> = .None
+            for key in keys {
+                if at.is_none() { at = index.get_cloned(key) }
+            }
+            let link = version.starts_with("link:")
+            let outside = link && js_inside(base, js_tail(version, 5)).is_none()
+            if at.is_none() && outside {
+                let dep = js_dependency(name, .None, .None, path, js_line_of(y, one.1), JS_PNPM_LOCK.clone())
+                dep.foreign = .Some(NOT_NPM.clone())
+                at = .Some(lock.dependencies.len())
+                index.insert("$name@$version", lock.dependencies.len())
+                lock.dependencies.push(dep)
+            }
+            // What has no entry and is not the project's own is not accounted for.
+            if at.is_some() || link || (keys.any { key => own.contains(key) }) { direct.push((name, at)) }
+        }
+        lock.importers.push((importer.clone(), move direct))
+    }
+    // The lock file does not record registries.
+    lock.unsaid = [i for i in 0..lock.dependencies.len()]
+    // A dependency is transitive until a manifest of the project declares it.
+    for d in 0..lock.dependencies.len() { lock.dependencies[d].transitive = true }
+    for importer in lock.importers {
+        for one in importer.1 {
+            if one.1 is .Some(at) { lock.dependencies[at].transitive = false }
+        }
+    }
+    lock
+}

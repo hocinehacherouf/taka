@@ -1,0 +1,55 @@
+namespace taka
+
+/// `.None` when `a` or `b` is not a version.
+priv fn pep440_order(a: str, b: str) -> Option<Ordering> {
+    .Some(Pep440.parse(a)?.cmp(Pep440.parse(b)?))
+}
+
+test "PEP 440 orders and normalises" {
+    let cases: Vec<(str, str, Option<Ordering>)> = [
+        ("1.0.dev1", "1.0a1", .Some(.Less)),
+        ("1.0a1.dev2", "1.0a1", .Some(.Less)),
+        ("1.0a1", "1.0rc1", .Some(.Less)),
+        ("1.0rc1", "1.0", .Some(.Less)),
+        ("1.0", "1.0.post1", .Some(.Less)),
+        ("1.0.post1.dev1", "1.0.post1", .Some(.Less)),
+        ("1.0", "1.0+local.1", .Some(.Less)),
+        ("1.10", "1.9", .Some(.Greater)),
+        ("1!0.5", "2.0", .Some(.Greater)),
+        ("1.0", "1.0.0", .Some(.Equal)),
+        ("v1.0", "1.0", .Some(.Equal)),
+        ("1.0-1", "1.0.post1", .Some(.Equal)),
+        ("1.0-Preview_2", "1.0rc2", .Some(.Equal)),
+        ("1.0a.dev1", "1.0a0.dev1", .Some(.Equal)),
+        ("1.0dev_", "1.0.dev0", .Some(.Equal)),
+        ("\u{a0}1.0\u{2028}\n", "1.0", .Some(.Equal)),
+        ("1.0+abc", "1.0+1", .Some(.Less)),
+        // Too large for a number, so a text, which comes before any number.
+        ("1.0+99999999999999999999", "1.0+1", .Some(.Less)),
+        ("1.0-final", "1.0", .None),
+        ("1.*", "1.0", .None),
+    ]
+    for c in cases { assert pep440_order(c.0, c.1) == c.2 }
+}
+
+test "what PEP 440 does not read is no version" {
+    let big = "18446744073709551616"
+    let cases = [
+        "", " ", "v", "!1", "+1!1.0", "1!2!3", "1.0+", "1.0+a+b", "1.0+a..b", "1 .0",
+        big.clone(), "1.$big", "$big!1", "1.0a$big", "1.0rc$big", "1.0.post$big", "1.0-$big",
+        "1.0.dev$big",
+    ]
+    for text in cases { assert Pep440.parse(text).is_none() }
+    assert Pep440.parse("18446744073709551615").is_some()
+}
+
+test "PEP 440 pre-releases, epoch and release" {
+    let pre = ["2.0.dev1", "2.0b1", "1.0.post1.dev1"]
+    for text in pre { assert Pep440.parse(text).map { move v => v.is_prerelease() } == .Some(true) }
+    let final_ones = ["1.1", "1.1.post1", "1.0+dev"]
+    for text in final_ones { assert Pep440.parse(text).map { move v => v.is_prerelease() } == .Some(false) }
+    let .Some(v) = Pep440.parse("2!1.20.0rc1") else { assert false
+        return }
+    assert v.epoch == 2
+    assert v.release == [1, 20]
+}

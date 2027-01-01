@@ -1,0 +1,241 @@
+/// Ordered rules that map facts to a verdict. The first match wins.
+namespace taka
+
+/// Which reference a rule judges.
+@derive(Copy, Eq, Show)
+pub enum Scope {
+    Current
+    Candidate
+}
+
+pub fn Scope.name(s: Scope) -> str {
+    match s {
+        .Current => "current"
+        .Candidate => "candidate"
+    }
+}
+
+/// From the mildest to the strictest.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum Action {
+    Allow
+    Wait
+    Review
+    Block
+}
+
+pub const ACTIONS: [Action; 4] = [.Allow, .Wait, .Review, .Block]
+
+pub fn Action.name(a: Action) -> str {
+    match a {
+        .Allow => "allow"
+        .Wait => "wait"
+        .Review => "review"
+        .Block => "block"
+    }
+}
+
+/// What a fact must be.
+@derive(Copy, Eq, Show)
+pub enum Condition {
+    Unknown
+    NotAssessed
+    NotApplicable
+    Is { value: bool }
+    /// Inclusive bounds in days.
+    Between { min: u64, max: u64 }
+    From { origin: DateOrigin }
+    NoneFound
+    AnyFound
+    Kind { kind: UpdateType }
+}
+
+/// One line of `when`: read once, when the configuration is loaded.
+@derive(Eq)
+pub struct Test {
+    /// As written, for `config show`.
+    pub name: str
+    pub text: str
+    pub key: Key
+    pub condition: Condition
+}
+
+@derive(Eq)
+pub struct Rule {
+    pub name: str
+    pub scope: Scope
+    pub ecosystem: Option<Ecosystem>
+    /// Glob on the dependency name.
+    pub package: Option<str>
+    pub update_type: Option<UpdateType>
+    /// All of them must hold. Sorted by name.
+    pub tests: Vec<Test>
+    pub action: Action
+    /// The preset or file the rule comes from.
+    pub origin: str
+}
+
+@derive(Eq, Show)
+pub struct Verdict {
+    pub action: Action
+    pub rule: str
+    pub origin: str
+}
+
+/// The whole grammar of a condition: `.None` means the key or the value is not valid.
+pub fn Test.parse(name: str, text: str) -> Option<Test> {
+    let on_origin = name == "age.origin"
+    let key: Key = if on_origin { .Age } else { Key.named(name)? }
+    let condition: Condition = match text {
+        "unknown" => .Unknown
+        "not_assessed" => .NotAssessed
+        "not_applicable" => .NotApplicable
+        _ => if on_origin {
+            match text {
+                "registry" => .From(.Registry)
+                "publisher" => .From(.Publisher)
+                _ => return .None
+            }
+        } else {
+            value_condition(key, text)?
+        }
+    }
+    .Some(Test { name: name.clone(), text: text.clone(), key, condition })
+}
+
+priv fn value_condition(key: Key, text: str) -> Option<Condition> {
+    match key {
+        .Age => age_range(text)
+        .Vulnerabilities => match text {
+            "none" => .Some(.NoneFound)
+            "any" => .Some(.AnyFound)
+            _ => .None
+        }
+        .UpdateType => .Some(.Kind(UpdateType.named(text)?))
+        _ => match text {
+            "true" => .Some(.Is(true))
+            "false" => .Some(.Is(false))
+            _ => .None
+        }
+    }
+}
+
+/// `< Nd`, `<= Nd`, `> Nd` or `>= Nd`.
+priv fn age_range(text: str) -> Option<Condition> {
+    let parts = text.split(" ")
+    if parts.len() != 2 || !parts[1].ends_with("d") { return .None }
+    let digits = parts[1][..parts[1].len() - 1]
+    let read: Option<u64> = try std.num.parse_u64(digits)
+    let days = read?
+    if days >= std.u32.MAX.to_u64() { return .None }
+    match parts[0] {
+        "<" => if days == 0 { .None } else { .Some(.Between { min: 0, max: days - 1 }) }
+        "<=" => .Some(.Between { min: 0, max: days })
+        ">" => .Some(.Between { min: days + 1, max: std.u64.MAX })
+        ">=" => .Some(.Between { min: days, max: std.u64.MAX })
+        _ => .None
+    }
+}
+
+pub fn Condition.holds(c: Condition, fact: Fact) -> bool {
+    match fact {
+        .Unknown(_) => c is .Unknown
+        .NotAssessed => c is .NotAssessed
+        .NotApplicable => c is .NotApplicable
+        .Bool(got) => c == Condition.Is(got)
+        .Age { days, origin } => match c {
+            .Between { min, max } => min <= days && days <= max
+            .From(want) => want == origin
+            _ => false
+        }
+        .Count(n) => if n == 0 { c is .NoneFound } else { c is .AnyFound }
+        .Kind(got) => c == Condition.Kind(got)
+    }
+}
+
+/// What is wrong with the rule as a whole. Its conditions were read by `Test.parse`.
+pub fn Rule.fault(r: Rule) -> Option<str> {
+    if r.package is .Some(glob) {
+        if glob_fault(glob) is .Some(why) { return .Some("error parsing glob '$glob': $why") }
+    }
+    if r.scope is .Current && r.action is .Wait {
+        return .Some("`wait` is not possible on the current reference")
+    }
+    .None
+}
+
+/// The glob matcher accepts anything: a pattern that is not one would match nothing in silence.
+pub fn glob_fault(glob: str) -> Option<str> {
+    let open: u64 = 0
+    let i: u64 = 0
+    while i < glob.len() {
+        match glob.byte(i) {
+            '\\' => {
+                i += 1
+                if i >= glob.len() { return .Some("dangling '\\'") }
+            }
+            '[' => {
+                // A `]` first in the class is a member of it.
+                let end = i + 1
+                if end < glob.len() && (glob.byte(end) == '!' || glob.byte(end) == '^') { end += 1 }
+                end += 1
+                while end < glob.len() && glob.byte(end) != ']' { end += 1 }
+                if end >= glob.len() { return .Some("unclosed character class; missing ']'") }
+                i = end
+            }
+            '{' => open += 1
+            '}' => {
+                if open == 0 { return .Some("unopened alternate group; missing '{'") }
+                open -= 1
+            }
+            _ => {}
+        }
+        i += 1
+    }
+    if open > 0 { .Some("unclosed alternate group; missing '}'") } else { .None }
+}
+
+pub fn evaluate(
+    rules: [Rule], scope: Scope, ecosystem: Ecosystem, package: str, facts: Map<Key, Fact>,
+) -> Verdict {
+    for r in rules {
+        if r.scope == scope && r.applies(ecosystem, package, facts) {
+            return Verdict { action: r.action, rule: r.name.clone(), origin: r.origin.clone() }
+        }
+    }
+    Verdict { action: .Review, rule: "no-rule-matched", origin: "taka" }
+}
+
+priv fn Rule.applies(r: Rule, ecosystem: Ecosystem, package: str, facts: Map<Key, Fact>) -> bool {
+    if r.ecosystem is .Some(want) && want != ecosystem { return false }
+    if r.package is .Some(glob) {
+        // `*` crosses `/`: `actions/*` and `*` say what they seem to.
+        let options = walk.GlobOptions { cross_separator: true }
+        if !walk.glob_at_bytes_with(glob, package, options) { return false }
+    }
+    if r.update_type is .Some(want) {
+        if facts.get_cloned(.UpdateType) != .Some(Fact.Kind(want)) { return false }
+    }
+    for t in r.tests {
+        // An absent fact is not applicable.
+        let fact = facts.get_cloned(t.key) ?? Fact.NotApplicable
+        if !t.condition.holds(fact) { return false }
+    }
+    true
+}
+
+/// The age in days at which the `wait` rule behind `verdict` no longer matches.
+pub fn wait_days(rules: [Rule], verdict: Verdict) -> Option<u64> {
+    for r in rules {
+        if r.action is .Wait && r.name == verdict.rule && r.origin == verdict.origin {
+            for t in r.tests {
+                if t.condition is .Between { min, max } && min == 0 && max < std.u64.MAX {
+                    return .Some(max + 1)
+                }
+            }
+            return .None
+        }
+    }
+    .None
+}

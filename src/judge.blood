@@ -1,0 +1,329 @@
+/// Judges the versions that could replace the one in use.
+namespace taka
+
+/// The most candidates judged for one dependency, newest first. When the declarations admit none of
+/// those, as many of the older ones that they admit are judged too.
+const CANDIDATE_CAP: u64 = 20
+
+/// A dependency, and what the sources know of it.
+struct Subject {
+    dep: Dependency
+    /// The version it is at.
+    current: str
+    releases: Vec<Release>
+    known: Signal<Vec<Advisory>>
+    /// Those that affect what is in use.
+    affecting: Signal<Vec<Advisory>>
+}
+
+/// The advisories that affect `version` or `commit`. Finding none proves nothing without a version, or
+/// with an advisory that names none: `gap` is then the reason.
+pub fn affecting(known: Signal<Vec<Advisory>>, version: Option<str>, commit: Option<str>, gap: str)
+    -> Signal<Vec<Advisory>>
+{
+    let .Value(all) = known else { return known.clone() }
+    let found = [a.clone() for a in all if a.affects(version, commit)]
+    if found.is_empty() && (all.any { a => version.is_none() || a.names_no_version() }) {
+        return .Unknown(gap.clone())
+    }
+    .Value(found)
+}
+
+/// Vulnerabilities, malicious and exploited, from the `found` advisories of `known`.
+pub fn add_advisory_facts(mut facts: Map<Key, Fact>, known: Signal<Vec<Advisory>>, found: Signal<Vec<Advisory>>) {
+    let sure = Fact.Bool(false)
+    if known is .Value(all) && found is .Value(some) && (all.any { a => a.names_no_version() && !a.is_in(some) }) {
+        // An advisory that could not be compared may be the one that would say yes.
+        sure = .Unknown(UNMATCHED)
+    }
+    facts.insert(.Vulnerabilities, fact_of(found) { some => .Count(some.len()) })
+    let malicious = fact_of(found) { some => .Bool(some.any { a => a.is_malicious() }) }
+    let exploited = fact_of(found) { some => any_exploited(some) }
+    for (key, fact) in [(Key.Malicious, malicious), (Key.Exploited, exploited)] {
+        facts.insert(key, if fact == Fact.Bool(false) { sure.clone() } else { fact.clone() })
+    }
+}
+
+/// `answer` on the advisories, or the state that stands in for them.
+priv fn fact_of(found: Signal<Vec<Advisory>>, answer: Vec<Advisory> -> Fact) -> Fact {
+    match found {
+        .Value(all) => answer(all)
+        .NotApplicable => .NotApplicable
+        .Unknown(reason) => .Unknown(reason.clone())
+        .NotAssessed => .NotAssessed
+    }
+}
+
+priv fn any_exploited(all: [Advisory]) -> Fact {
+    if (all.any { a => a.exploited == .Some(true) }) { return .Bool(true) }
+    if (all.any { a => a.exploited.is_none() }) { return .Unknown(NO_KEV) }
+    .Bool(false)
+}
+
+priv fn Advisory.is_in(a: Advisory, all: [Advisory]) -> bool { all.any { b => b.id == a.id } }
+
+/// The advisories of `a` that are not in `b`.
+priv fn only_in(a: Signal<Vec<Advisory>>, b: Signal<Vec<Advisory>>) -> Signal<Vec<Advisory>> {
+    let .Value(mine) = a else { return a.clone() }
+    if mine.is_empty() { return a.clone() }
+    let .Value(theirs) = b else { return b.clone() }
+    .Value([one.clone() for one in mine if !one.is_in(theirs)])
+}
+
+/// The version that `plan` proposes, and what it does not.
+struct Choice {
+    proposal: Option<Proposal> = .None
+    held_back: Option<Proposal> = .None
+}
+
+/// The proposal among `newer`, newest first, and the newest candidate when that is another. An allowed
+/// version that the declarations admit is preferred to a newer one they do not.
+pub fn Subject.propose(s: Subject, newer: [u64], config: Config, now: std.time.Timestamp, mut gaps: Vec<str>) -> Choice
+    needs { Access, Fetch }
+{
+    let admitted = [s.dep.ecosystem.admits(s.dep, s.releases[i].version) for i in newer]
+    let judged = [n for n in 0..std.num.min(newer.len(), CANDIDATE_CAP)]
+    if !(judged.any { n => admitted[n] }) {
+        for n in judged.len()..newer.len() {
+            if judged.len() == 2 * CANDIDATE_CAP { break }
+            if admitted[n] { judged.push(n) }
+        }
+    }
+    let choice = Choice {}
+    // The newest allowed candidate, when the declarations do not admit it.
+    let outside: Option<Proposal> = .None
+    for n in judged {
+        let release = s.releases[newer[n]].clone()
+        let one = s.judge(release, .None, config, now, mut gaps)
+        let allowed = one.verdict.action == Action.Allow
+        // Asked only for what is shown: it may cost a request.
+        if n == 0 || allowed { one.pin = s.pin(release, config, mut gaps) }
+        if allowed && admitted[n] {
+            choice.proposal = .Some(one)
+            return choice
+        }
+        if allowed {
+            if outside.is_none() { outside = .Some(one) }
+        } else if outside.is_none() && choice.held_back.is_none() {
+            choice.held_back = .Some(one)
+        }
+    }
+    if outside.is_some() {
+        choice.proposal = outside
+        return choice
+    }
+    let .Some(extra) = s.same_version(config, now, mut gaps) else { return choice }
+    if extra.verdict.action == Action.Allow {
+        choice.proposal = .Some(extra)
+    } else if extra.update_type == UpdateType.Pin && extra.verdict.action == Action.Block {
+        // Pinning a version that must not be used is no way forward.
+    } else if choice.held_back.is_none() {
+        choice.held_back = .Some(extra)
+    }
+    choice
+}
+
+/// The first allowed version of `better`, and the first of all when that is another.
+priv fn Subject.first_allowed(s: Subject, better: [u64], config: Config, now: std.time.Timestamp, mut gaps: Vec<str>)
+    -> Choice
+    needs { Access, Fetch }
+{
+    let choice = Choice {}
+    for n in 0..std.num.min(better.len(), CANDIDATE_CAP) {
+        let release = s.releases[better[n]].clone()
+        let one = s.judge(release, .None, config, now, mut gaps)
+        one.pin = s.pin(release, config, mut gaps)
+        if one.verdict.action == Action.Allow {
+            choice.proposal = .Some(one)
+            return choice
+        }
+        if choice.held_back.is_none() { choice.held_back = .Some(one) }
+    }
+    choice
+}
+
+/// `release`, left out of the candidates for its Rust, beside what is proposed.
+pub fn Subject.newer_rust(
+    s: Subject, release: Release, beside: Option<Proposal>, config: Config, now: std.time.Timestamp, mut gaps: Vec<str>,
+) -> Option<NewerRust>
+    needs { Access, Fetch }
+{
+    let reason = release.unusable.clone()?
+    let one = s.judge(release, .None, config, now, mut gaps)
+    let fixed: Vec<str> = if beside is .Some(p) { p.fixes.clone() } else { [] }
+    .Some(NewerRust {
+        version: one.version.clone(), reason, verdict: one.verdict.clone(),
+        fixes: [id.clone() for id in one.fixes if !fixed.contains(id)],
+    })
+}
+
+/// The version in use under its new digest, or pinned for the first time.
+priv fn Subject.same_version(s: Subject, config: Config, now: std.time.Timestamp, mut gaps: Vec<str>) -> Option<Proposal>
+    needs { Access, Fetch }
+{
+    if s.dep.pin.is_none() && !config.pins(s.dep.ecosystem) { return .None }
+    let kind = if s.dep.pin.is_none() { UpdateType.Pin } else { UpdateType.Digest }
+    if !s.dep.ecosystem.repins(s.dep, s.releases) { return .None }
+    let pin = s.dep.ecosystem.pin_of(s.dep, s.current)
+    noted(pin, mut gaps)
+    let .Value(now_at) = pin else { return .None }
+    if s.dep.pin == .Some(now_at.clone()) { return .None }
+    let release = Release { version: s.current.clone(), pin: .Some(now_at.clone()), date: .None, withdrawn: false }
+    for r in s.releases {
+        if r.version == s.current { release.date = r.date.clone() }
+    }
+    let one = s.judge(release, .Some(kind), config, now, mut gaps)
+    one.pin = pin.clone()
+    .Some(one)
+}
+
+/// The advisories that `release` still has.
+priv fn Subject.affecting_of(s: Subject, release: Release) -> Signal<Vec<Advisory>> {
+    let moved = s.dep.clone()
+    moved.version = .Some(release.version.clone())
+    moved.pin = release.pin.clone()
+    affecting(s.known, moved.ecosystem.exact_version(moved, s.releases), release.pin, UNMATCHED)
+}
+
+/// The update to `release`, of the type that the versions say unless `kind` is given. Leaves the pin out.
+pub fn Subject.judge(
+    s: Subject, release: Release, kind: Option<UpdateType>, config: Config, now: std.time.Timestamp, mut gaps: Vec<str>,
+) -> Proposal
+    needs { Access, Fetch }
+{
+    let ecosystem = s.dep.ecosystem
+    let date = date_of(s.dep, release.version, s.releases, .None, now)
+    noted(date, mut gaps)
+    let left = s.affecting_of(release)
+    let fixed = only_in(s.affecting, left)
+    let update_type = kind ?? ecosystem.update_type(s.current, release.version)
+    let facts: Map<Key, Fact> = Map.new()
+    facts.insert(.Age, age(date, now))
+    facts.insert(.UpdateType, .Kind(update_type))
+    facts.insert(.Withdrawn, if ecosystem.osv_name().is_some() { .Bool(release.withdrawn) } else { .NotApplicable })
+    facts.insert(.IntroducesVulnerability, fact_of(only_in(left, s.affecting)) { some => .Bool(!some.is_empty()) })
+    facts.insert(.FixesExploited, fact_of(fixed) { some => any_exploited(some) })
+    add_advisory_facts(mut facts, s.known, left)
+    let verdict = evaluate(config.rules, .Candidate, ecosystem, s.dep.name, facts)
+    let eligible_on: Option<str> = .None
+    if date is .Value(dated) && wait_days(config.rules, verdict) is .Some(days) && days <= 3_000_000 {
+        let on = std.time.add_days_checked(std.time.utc(dated.at).date, days.to_i64())
+        if on is .Some(day) { eligible_on = .Some(std.time.format_date(day)) }
+    }
+    Proposal {
+        version: release.version.clone(), pin: .NotApplicable, update_type, facts, verdict, eligible_on,
+        fixes: if fixed is .Value(all) { [a.id.clone() for a in all] } else { [] },
+    }
+}
+
+priv fn Subject.pin(s: Subject, release: Release, config: Config, mut gaps: Vec<str>) -> Signal<str>
+    needs { Access, Fetch }
+{
+    // An update of a lock file entry is written with its checksum.
+    let pinned = s.dep.pin_source == .Some(PinSource.Inline) || s.dep.locked.is_some()
+    if !pinned && !config.pins(s.dep.ecosystem) { return .NotApplicable }
+    if release.pin is .Some(pin) { return .Value(pin.clone()) }
+    let pin = s.dep.ecosystem.pin_of(s.dep, release.version)
+    noted(pin, mut gaps)
+    pin
+}
+
+/// Adds to the report of a vulnerable transitive package the update that fixes it, or why there is none.
+/// What it says of the version in use stays.
+pub fn add_fix(mut one: Assessed, dep: Dependency, config: Config, now: std.time.Timestamp)
+    needs { Access, Fetch, std.Log }
+{
+    let ecosystem = dep.ecosystem
+    let releases = ecosystem.releases(dep) catch {
+        e => {
+            one.report.unfixed = .Some(e.text())
+            one.gaps.push(e.text())
+            return
+        }
+    }
+    // Before OSV is asked about a name that may be another package's.
+    if ecosystem.listed_as_another(dep, releases) is .Some(why) {
+        one.report.unfixed = .Some(why.clone())
+        return
+    }
+    let known = ecosystem.advisories(dep)
+    noted(known, mut one.gaps)
+    if known is .Value(all) && (all.any { a => a.exploited.is_none() }) { one.kev_missing = true }
+    let in_use = affecting(known, ecosystem.exact_version(dep, releases), dep.pin, UNMATCHED)
+    let .Value(flaws) = in_use else {
+        one.report.unfixed = .Some(if in_use is .Unknown(why) { why.clone() } else { UNMATCHED.clone() })
+        return
+    }
+    let current = dep.version.clone() ?? ""
+    let s = Subject { dep: dep.clone(), current, releases: releases.clone(), known, affecting: in_use.clone() }
+    // Each with the number of advisories it leaves: the fewest first, then the lowest version.
+    let better: Vec<(u64, u64)> = []
+    let newer = ecosystem.candidates(s.current, releases)
+    newer.reverse()
+    for n in 0..newer.len() {
+        let .Value(left) = s.affecting_of(releases[newer[n]]) else { continue }
+        if left.len() < flaws.len() { better.push((left.len(), n)) }
+    }
+    better.sort()
+    let usable: Vec<u64> = []
+    let left_by: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    let too_new: Option<(u64, u64)> = .None
+    for (left, n) in better {
+        let release = releases[newer[n]].clone()
+        if !ecosystem.in_range(s.current, release.version) { continue }
+        if release.unusable.is_none() {
+            usable.push(newer[n])
+            left_by.insert(release.version.clone(), left)
+        } else if too_new.is_none() {
+            too_new = .Some((left, newer[n]))
+        }
+    }
+    let choice = s.first_allowed(usable, config, now, mut one.gaps)
+    let left: Option<u64> = if choice.proposal is .Some(p) { left_by.get_cloned(p.version) } else { .None }
+    // What is held back is the first one.
+    if choice.held_back is .Some(h) && left == left_by.get_cloned(h.version) { choice.held_back = .None }
+    if too_new is .Some(best) && best.0 < (left ?? std.u64.MAX) {
+        one.report.newer_rust = s.newer_rust(releases[best.1], choice.proposal, config, now, mut one.gaps)
+    }
+    if choice.proposal.is_some() || choice.held_back.is_some() {
+        one.report.dependency.locked = dep.locked.clone()
+    } else if one.report.newer_rust.is_none() {
+        one.report.unfixed = .Some(if better.is_empty() {
+            "no newer version that can be proposed is known to fix it"
+        } else {
+            let does = if better[0].0 == 0 { "fixes it" } else { "leaves fewer advisories" }
+            let version = releases[newer[better[0].1]].version.clone()
+            "$version $does, in another range: a package that needs ${dep.name} must change"
+        })
+    }
+    one.report.candidates_capped = choice.proposal.is_none() && usable.len() > CANDIDATE_CAP
+    one.report.proposal = choice.proposal.clone()
+    one.report.held_back = choice.held_back.clone()
+}
+
+/// The verdict on the update of `dep` to `version`, as `plan` judges its candidates, or the first source
+/// that failed.
+pub fn judge_update(dep: Dependency, version: str, config: Config, now: std.time.Timestamp) -> Verdict
+    needs { Access, Fetch, std.Log }
+    fails { ReportError }
+{
+    if dep.fixed_rule() is .Some(rule) { return not_assessed(dep, rule).finding.clone() }
+    let releases = dep.ecosystem.releases(dep) catch {
+        e => fail ReportError { scope: dep.name.clone(), message: e.text() }
+    }
+    for release in releases {
+        if release.version != version { continue }
+        let gaps: Vec<str> = []
+        let known = dep.ecosystem.advisories(dep)
+        noted(known, mut gaps)
+        let in_use = affecting(known, dep.ecosystem.exact_version(dep, releases), dep.pin, UNMATCHED)
+        let s = Subject {
+            dep: dep.clone(), current: dep.version.clone() ?? "", releases: releases.clone(), known, affecting: in_use,
+        }
+        let verdict = s.judge(release, .None, config, now, mut gaps).verdict.clone()
+        gaps.sort()
+        if !gaps.is_empty() { fail ReportError { scope: dep.name.clone(), message: gaps[0].clone() } }
+        return verdict
+    }
+    fail ReportError { scope: dep.name.clone(), message: UNLISTED }
+}

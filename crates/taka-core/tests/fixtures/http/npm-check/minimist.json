@@ -1,0 +1,31 @@
+{
+ "name": "minimist",
+ "versions": {
+  "0.0.8": {
+   "dist": {
+    "integrity": "sha512-miQKw5Hv4NS1Psg2517mV4e4dYNaO3++hjAvLOAzKqZ61rH8NS1SK+vbfBWZ5PY/Me/bEWhUwqMghEW5Fb9T7Q=="
+   }
+  },
+  "1.2.5": {
+   "dist": {
+    "integrity": "sha512-FM9nNUYrRBAELZQT3xeZQ7fmMOBg6nWNmJKTcgsJeaLstP/UODVpGsr5OhXhhXg6f+qtJ8uiZ+PUxkDWcgIXLw=="
+   }
+  },
+  "1.2.6": {
+   "dist": {
+    "integrity": "sha512-Jsjnk4bw3YJqYzbdyBiNsPWHPfO++UGG749Cxs6peCu5Xg4nrena6OVxOYxrQTqww0Jmwt+Ref8rggumkTLz9Q=="
+   }
+  },
+  "1.2.8": {
+   "dist": {
+    "integrity": "sha512-2yyAR8qBkN3YuheJanUpWC5U3bb5osDywNB8RzDVlDwDHbocAJveqqj1u8+SVD7jkWT4yvsHCpWqqWqAxb0zCA=="
+   }
+  }
+ },
+ "time": {
+  "0.0.8": "2014-02-21T04:46:49.997Z",
+  "1.2.5": "2020-03-12T22:16:19.463Z",
+  "1.2.6": "2022-03-22T02:50:30.352Z",
+  "1.2.8": "2023-02-09T20:59:49.233Z"
+ }
+}

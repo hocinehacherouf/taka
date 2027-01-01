@@ -9,9 +9,10 @@ on:
     paths:
       - .github/workflows/release.yml
       - packaging/**
-      - "**/Cargo.toml"
-      - Cargo.lock
-      - rust-toolchain.toml
+      - package.blood
+      - package.lock
+      - scripts/build-static.sh
+      - scripts/install-blood.sh
   workflow_dispatch:
 
 permissions:
@@ -31,11 +32,9 @@ jobs:
         include:
           - target: aarch64-apple-darwin
             os: macos-15
-          - target: x86_64-apple-darwin
-            os: macos-15-intel
-          - target: x86_64-unknown-linux-musl
+          - target: x86_64-unknown-linux-gnu
             os: ubuntu-24.04
-          - target: aarch64-unknown-linux-musl
+          - target: aarch64-unknown-linux-gnu
             os: ubuntu-24.04-arm
     runs-on: ${{ matrix.os }}
     permissions:
@@ -57,29 +56,30 @@ jobs:
       - name: Check that the tagged commit is on main
         if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
         run: git merge-base --is-ancestor "$GITHUB_SHA" origin/main
-      - name: Install the Rust toolchain (rust-toolchain.toml)
-        run: rustup show
-      - run: rustup target add "$TARGET"
-      - name: Install the musl C compiler (aws-lc-rs)
-        if: runner.os == 'Linux'
+      - name: Install Blood (the version package.blood names)
         run: |
-          sudo apt-get update
-          sudo apt-get install -y musl-tools
-          echo "CC_x86_64_unknown_linux_musl=musl-gcc" >> "$GITHUB_ENV"
-          echo "CC_aarch64_unknown_linux_musl=musl-gcc" >> "$GITHUB_ENV"
-      # Debug profile: the end-to-end CLI tests only exist there.
-      - run: cargo test --workspace --locked --target "$TARGET"
-      - run: cargo build --release --locked --target "$TARGET"
-      - name: Check that the binary is statically linked
-        if: runner.os == 'Linux'
+          if [ "$RUNNER_OS" = Linux ]; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends clang lld
+          fi
+          scripts/install-blood.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - run: blood pkg fetch
+      - run: blood test
+      - name: Build
         run: |
-          kind="$(file -b "target/$TARGET/release/taka")"
-          echo "$kind"
-          grep -Eq 'statically linked|static-pie linked' <<<"$kind"
+          if [ "$RUNNER_OS" = Linux ]; then
+            # It checks that the binary is static.
+            docker run --rm -v "$PWD:/taka" -w /taka "$DEBIAN" scripts/build-static.sh /taka/taka
+          else
+            blood build --release --frozen src/main.blood -o taka
+          fi
+        env:
+          DEBIAN: debian:trixie@sha256:db311a288aef4e4e0a3c2c1de9a948150774c7a16ac449fc117c899faff8902c
       - name: Check an image over the network (TLS works)
         run: |
           status=0
-          out="$("target/$TARGET/release/taka" check docker alpine:3.21)" || status=$?
+          out="$(./taka check docker alpine:3.21)" || status=$?
           echo "$out"
           # 0: allowed. 3: judged and refused (end of life, for one). 1: the check could not be done.
           case "$status" in 0 | 3) ;; *) exit 1 ;; esac
@@ -87,14 +87,14 @@ jobs:
       - name: Check that the version matches the tag
         if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
         run: |
-          version="$("target/$TARGET/release/taka" --version)"
+          version="$(./taka --version)"
           echo "$version"
           [ "$version" = "taka ${GITHUB_REF_NAME#v}" ]
       - name: Package
         run: |
           name="taka-$TARGET"
           # COPYFILE_DISABLE: no "._*" entries from the macOS tar.
-          COPYFILE_DISABLE=1 tar -czf "$name.tar.gz" LICENSE README.md -C "target/$TARGET/release" taka
+          COPYFILE_DISABLE=1 tar -czf "$name.tar.gz" LICENSE README.md taka
           shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"
       - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
@@ -116,10 +116,10 @@ jobs:
       matrix:
         include:
           - arch: amd64
-            target: x86_64-unknown-linux-musl
+            target: x86_64-unknown-linux-gnu
             os: ubuntu-24.04
           - arch: arm64
-            target: aarch64-unknown-linux-musl
+            target: aarch64-unknown-linux-gnu
             os: ubuntu-24.04-arm
     runs-on: ${{ matrix.os }}
     permissions:
@@ -142,6 +142,7 @@ jobs:
         run: |
           mkdir context
           tar -xzf "dist/taka-$TARGET.tar.gz" -C context taka
+          install -m 644 /etc/ssl/certs/ca-certificates.crt context/
           docker build -f packaging/Dockerfile -t taka:test context
       - name: Try the image, read-only and without network
         run: |
@@ -157,6 +158,8 @@ jobs:
           report="$(try scan --offline --format json)" || echo "scan exit code: $?"
           echo "$report"
           jq -e '.dependencies | length > 0' <<<"$report"
+      - name: Try the image over the network (names and certificates)
+        run: docker run --rm taka:test check cargo serde@1.0.200
       - name: Push the image
         if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
         env:
@@ -187,7 +190,7 @@ jobs:
           fake="$(mktemp -d)"
           hash="$(printf '%064d' 0)"
           reset() {
-            for target in aarch64-apple-darwin x86_64-apple-darwin aarch64-unknown-linux-musl x86_64-unknown-linux-musl; do
+            for target in aarch64-apple-darwin aarch64-unknown-linux-gnu x86_64-unknown-linux-gnu; do
               echo "$hash  taka-$target.tar.gz" > "$fake/taka-$target.tar.gz.sha256"
             done
           }
@@ -197,10 +200,10 @@ jobs:
           }
           reset
           packaging/homebrew-formula.sh 0.0.0 "$fake" | ruby -c
-          rm "$fake/taka-x86_64-unknown-linux-musl.tar.gz.sha256"
+          rm "$fake/taka-x86_64-unknown-linux-gnu.tar.gz.sha256"
           refused
           reset
-          echo "${hash:1}" > "$fake/taka-x86_64-unknown-linux-musl.tar.gz.sha256"
+          echo "${hash:1}" > "$fake/taka-x86_64-unknown-linux-gnu.tar.gz.sha256"
           refused
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -210,7 +213,7 @@ jobs:
       - name: Generate the formula
         run: |
           # The build job checks that a tag matches this version.
-          version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
+          version="$(sed -n 's/^ *version: "\(.*\)"$/\1/p' package.blood)"
           mkdir formula
           packaging/homebrew-formula.sh "$version" dist > formula/taka.rb
           ruby -c formula/taka.rb
@@ -221,27 +224,11 @@ jobs:
           path: formula/taka.rb
           if-no-files-found: error
 
-  # The crates build as packaged, without asking crates.io whether the version exists.
-  package:
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: read
-    steps:
-      - uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
-        with:
-          egress-policy: audit
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Install the Rust toolchain (rust-toolchain.toml)
-        run: rustup show
-      - run: cargo package --workspace --locked
-
   # The GitHub release. A re-run adds the assets it lacks and never replaces one.
   release:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    # Also the checks that publish nothing: no release while the image or the packaged crates fail.
-    needs: [build, formula, image, package]
+    # Also the checks that publish nothing: no release while the image fails.
+    needs: [build, formula, image]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -393,61 +380,3 @@ jobs:
           git add Formula/taka.rb
           git commit -m "taka ${GITHUB_REF_NAME#v}"
           git push
-
-  # The crates, with a token that lives for this job (Trusted Publishing).
-  crates:
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    needs: release
-    runs-on: ubuntu-24.04
-    environment: release
-    permissions:
-      contents: read
-      id-token: write
-    steps:
-      - uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
-        with:
-          egress-policy: audit
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Find the crates to publish
-        id: find
-        run: |
-          # Prints 200 or 404; anything else is a failure.
-          status() {
-            code="$(curl -sS -o /dev/null -w '%{http_code}' -A taka-release-workflow "https://crates.io/api/v1/crates/$1")"
-            case "$code" in
-              200 | 404) echo "$code" ;;
-              *) echo "crates.io answered $code for $1" >&2; return 1 ;;
-            esac
-          }
-          crates=""
-          for name in taka-core taka; do
-            crate="$(status "$name")"
-            if [ "$crate" = 404 ]; then
-              echo "first publish of $name is manual"
-              continue
-            fi
-            published="$(status "$name/${GITHUB_REF_NAME#v}")"
-            if [ "$published" = 200 ]; then
-              echo "$name is already published"
-              continue
-            fi
-            crates="$crates $name"
-          done
-          echo "crates=$crates" >> "$GITHUB_OUTPUT"
-      # Only when there is something to publish: it fails while no crate trusts this workflow.
-      - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
-        id: auth
-        if: steps.find.outputs.crates != ''
-      - name: Publish
-        if: steps.find.outputs.crates != ''
-        env:
-          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
-          CRATES: ${{ steps.find.outputs.crates }}
-        run: |
-          rustup show
-          # One at a time, taka-core first: taka depends on it.
-          for name in $CRATES; do
-            cargo publish -p "$name" --locked
-          done

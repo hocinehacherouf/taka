@@ -1,0 +1,194 @@
+namespace taka
+
+const HOUR: i64 = 3600
+
+/// Answers the same thing to everything, or nothing at all.
+priv layer OneAnswer(status: u16, move body: str): Fetch {
+    fn send(_req: Request) -> Response fails { FetchError } {
+        if status == 0 { fail .Timeout }
+        Response { status, headers: [], body: std.bytes.of_str(body) }
+    }
+}
+
+priv layer At(seconds: i64): std.sys.Clock {
+    fn now() -> u64 { 0 }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: seconds * 1_000_000_000 } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(_d: std.time.Duration) {}
+}
+
+priv fn asked(status: u16, body: str, at: i64, offline: bool, req: Request) -> Option<u16> needs { std.sys.Fs } {
+    provide { std.Log.Null, At(at), OneAnswer(status, body.clone()) } {
+        let got: Option<Response> = try cached("/cache/taka", offline, req)
+        if got is .Some(r) { .Some(r.status) } else { .None }
+    }
+}
+
+test "the cache keeps an answer for its time, a 404 for one hour, and serves any age offline" {
+    provide { std.sys.MemFs } {
+        let page = Request { url: "https://a/page", ttl: 86_400 }
+        assert asked(200, "x", 0, false, page) == .Some(200)
+        assert asked(0, "", 23 * HOUR, false, page) == .Some(200)
+        assert asked(0, "", 25 * HOUR, false, page) == .None
+        assert asked(0, "", 99 * HOUR, true, page) == .Some(200)
+        let missing = Request { url: "https://a/missing", ttl: 86_400 }
+        assert asked(404, "", 0, false, missing) == .Some(404)
+        assert asked(0, "", 2 * HOUR, false, missing) == .None
+        let other = Request { url: "https://a/other", ttl: 0 }
+        assert asked(200, "x", 0, false, other) == .Some(200)
+        assert asked(0, "", 0, true, other) == .None
+        // A damaged time is not a reason to stop.
+        let damaged = Request { url: "https://a/damaged", ttl: 60 }
+        std.sys.write_text("/cache/taka/${cache_name(damaged)}", "{\"at\":-9223372036854775808,\"status\":200,\"headers\":[]}\nx")?
+        assert asked(0, "", 0, false, damaged) == .None
+    }
+}
+
+test "a token is never written, and its answer is not served without it" {
+    provide { std.sys.MemFs } {
+        let secret = Request { url: "https://a/p", ttl: 60, headers: [("Authorization", "Bearer s3cret")] }
+        assert asked(200, "private", 0, false, secret) == .Some(200)
+        for file in std.sys.Fs.list("/cache/taka")? {
+            assert !std.sys.Fs.read_text("/cache/taka/${file.name}")?.contains("s3cret")
+        }
+        assert asked(0, "", 0, true, Request { url: "https://a/p", ttl: 60 }) == .None
+    }
+}
+
+priv fn osv_says(body: str) -> Option<u64> {
+    provide { OneAnswer(200, body.clone()), std.Log.Null } {
+        let found: Option<Vec<Advisory>> = try advisories_of(.Cargo, "a")
+        if found is .Some(all) { .Some(all.len()) } else { .None }
+    }
+}
+
+test "an answer of another shape is never read as no advisory" {
+    assert osv_says("{}") == .Some(0)
+    assert osv_says("{\"vulns\": [{\"id\": \"A\"}, {\"id\": \"B\", \"withdrawn\": \"2024-01-01T00:00:00Z\"}]}") == .Some(1)
+    for body in ["[]", "null", "", "{\"vulns\": null}", "{\"vulns\": {}}", "{\"vulns\": [{}]}", "{\"vulns\": [{\"id\": \"\"}]}"] {
+        assert osv_says(body) == .None
+    }
+    // A next page without end.
+    assert osv_says("{\"next_page_token\": \"x\"}") == .None
+}
+
+priv fn osv_with(id: str, affected: str) -> Vec<Advisory> fails { SourceError } {
+    let body = "{\"vulns\":[{\"id\":\"$id\",\"affected\":[{\"package\":{\"ecosystem\":\"crates.io\",\"name\":\"a\"},$affected}]}]}"
+    provide { OneAnswer(200, body), std.Log.Null } { advisories_of(.Cargo, "a")? }
+}
+
+test "which versions an advisory affects" {
+    let ranges = "\"ranges\":[{\"type\":\"SEMVER\",\"events\":[{\"introduced\":\"1.0.0\"},{\"fixed\":\"1.2.0\"},{\"introduced\":\"2.0.0\"},{\"last_affected\":\"2.1.0\"}]}],\"versions\":[\"3.0.0\"]"
+    let found = osv_with("GHSA-1", ranges)?
+    for (version, want) in [
+        ("0.9.0", false), ("1.0.0", true), ("1.1.9", true), ("1.2.0-rc.1", true), ("1.2.0", false), ("1.2.0+b", false),
+        ("2.0.0", true), ("2.1.0", true), ("2.1.1", false), ("3.0.0", true), ("3.0.0+b", true), ("3.0.1", false),
+    ] {
+        assert found[0].affects(.Some(version.clone()), .None) == want
+    }
+    // Without an end, and from before any pre-release.
+    let open = osv_with("GHSA-2", "\"ranges\":[{\"type\":\"SEMVER\",\"events\":[{\"introduced\":\"0\"}]}]")?
+    assert open[0].affects(.Some("0.0.0-alpha"), .None) && open[0].affects(.Some("99.0.0"), .None)
+}
+
+priv fn facts_of(move known: Vec<Advisory>, move version: str) -> [Fact; 3] {
+    let facts: Map<Key, Fact> = Map.new()
+    add_advisory_facts(mut facts, .Value(known.clone()), affecting(.Value(known), .Some(version), .None, "gap"))
+    [facts.get_cloned(.Vulnerabilities) ?? .NotApplicable, facts.get_cloned(.Malicious) ?? .NotApplicable, facts.get_cloned(.Exploited) ?? .NotApplicable]
+}
+
+test "what is known of a version, and what is not" {
+    assert facts_of([], "1.0.0") == [Fact.Count(0), .Bool(false), .Bool(false)]
+    // The catalogue answered with something else: whether it is exploited is not known.
+    let malicious = osv_with("MAL-1", "\"versions\":[\"1.0.0\"]")?
+    assert facts_of(malicious.clone(), "1.0.0") == [Fact.Count(1), .Bool(true), .Unknown(NO_KEV)]
+    assert facts_of(malicious, "1.0.1") == [Fact.Count(0), .Bool(false), .Bool(false)]
+    // An advisory that names no version may be about this one.
+    let mute = osv_with("GHSA-1", "\"versions\":[]")?
+    assert facts_of(mute, "1.0.0") == [Fact.Unknown("gap"), .Unknown("gap"), .Unknown("gap")]
+}
+
+test "a crate the project takes from elsewhere is not asked about" {
+    for (file, text, routed) in [
+        ("Cargo.toml", "[dependencies]\na = '1'\nb = { path = 'b' }", false),
+        ("Cargo.toml", "[dependencies]\na = { path = 'a' }", true),
+        ("Cargo.toml", "[target.x.dependencies]\nz = { package = 'a', git = 'https://x' }", true),
+        ("Cargo.toml", "[patch.crates-io]\na = { path = 'a' }", true),
+        ("Cargo.toml", "[dependencies]\na = { version = '1', registry = 'crates-io' }", false),
+        ("Cargo.toml", "[dependencies]\na = { version = '1', registry = 'mine' }", true),
+        // Nothing to trust in these.
+        ("Cargo.toml", "[dependencies", true), ("Cargo.toml", "dependencies = 1", true), ("Cargo.toml", "target = 1", true),
+        ("Cargo.toml", "target.x = 1", true), ("Cargo.toml", "workspace = 1", true),
+        (".cargo/config.toml", "[source.crates-io]\nreplace-with = 'mine'", true),
+        (".cargo/config.toml", "[net]\nretry = 1", false),
+    ] {
+        provide { std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("/r/.cargo")?
+            std.sys.write_text("/r/$file", text)?
+            assert crate_routed("/r", "a").is_some() == routed
+        }
+    }
+}
+
+test "the exit code says an incomplete check before a refusal" {
+    let .Some(dependency) = crate_of("a@1.0.0") else { assert false; return }
+    let verdict = Verdict { action: .Allow, rule: "r", origin: "o" }
+    let one = DependencyReport {
+        dependency, exact_version: .None, release_date: .NotAssessed, facts: Map.new(),
+        finding: verdict, adoption: .None, advisories: [], newest: .None, libyears: .None,
+    }
+    let report = Report { command: "check", generated_at: std.time.Timestamp { ns: 0 }, dependencies: [one], errors: [] }
+    assert check_code(report) == 0
+    report.dependencies[0].finding.action = .Block
+    assert check_code(report) == 3
+    report.errors.push(ReportError { scope: "a", message: "x" })
+    assert check_code(report) == 1
+    assert clean("a\x1b[2K\u{202e}b") == "a\u{fffd}[2K\u{fffd}b"
+}
+
+test "an entry that names no version leaves the others unproven" {
+    let two = "\"versions\":[\"1.0.0\"]},{\"package\":{\"ecosystem\":\"crates.io\",\"name\":\"a\"}"
+    for body in [two, "\"versions\":[\"bogus\"]"] {
+        let found = osv_with("GHSA-1", body)?
+        assert facts_of(found, "2.0.0")[0] == .Unknown("gap")
+    }
+}
+
+test "the next page of a listing, however its link is written" {
+    for link in ["</b>; rel=next", "</a>; rel=\"prev\", </b>; rel=\"next\"", "</b>;Rel=\"last next\"", "</a>; rel=prev,</b>; rel=next"] {
+        assert next_page("https://r.example", [("Link", link.clone())])? == .Some("https://r.example/b")
+    }
+    assert next_page("https://r.example", [("Link", "</a>; rel=\"prev\"")])?.is_none()
+    for away in ["<https://r.example.evil/b>; rel=next", "<https://evil/b>; rel=next"] {
+        let found: Option<Option<str>> = try next_page("https://r.example", [("Link", away.clone())])
+        assert found is .None
+    }
+}
+
+test "what does not show is escaped in JSON, and the value stays" {
+    let text = "a\u{9b}\u{202e}\u{e0041}é"
+    let json = escape_hidden(std.json.Value.Str(text.clone()).encode())
+    assert json == "\"a\\u009b\\u202e\\udb40\\udc41é\"" && std.json.decode<str>(json)? == text
+    assert clean("a\u{61c}b") == "a\u{fffd}b"
+}
+
+/// A batch that names GHSA-1, and `record` for it.
+priv layer OneRecord(move record: str): Fetch {
+    fn send(req: Request) -> Response fails { FetchError } {
+        let body = if req.method == Method.Post { "{\"results\": [{\"vulns\": [{\"id\": \"GHSA-1\"}]}]}" } else { record.clone() }
+        Response { status: 200, headers: [], body: std.bytes.of_str(body) }
+    }
+}
+
+test "an advisory of a locked package whose record cannot be read stays, and says so" {
+    let package = LockedPackage { ecosystem: .Cargo, name: "a", version: "1.0.0" }
+    for (record, advisories, gap) in [
+        ("{\"id\": \"GHSA-1\", \"withdrawn\": \"2024-01-01T00:00:00Z\"}", 0u64, false),
+        ("{\"id\": \"GHSA-2\", \"withdrawn\": \"2024-01-01T00:00:00Z\"}", 1, true), ("[]", 1, true),
+    ] {
+        provide { std.tasks.PoolTasks, std.Log.Null, OneRecord(record.clone()) } {
+            let known = advisories_of_locked([package.clone()])
+            assert known[0].advisories.len() == advisories && known[0].gap.is_some() == gap
+        }
+    }
+}

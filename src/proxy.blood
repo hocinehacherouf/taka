@@ -1,0 +1,258 @@
+/// The proxy that the environment names. The client of `http` knows none: it is given a made-up address
+/// for each host, and a connection to one of them is a tunnel that the proxy opens to that host. TLS is
+/// between taka and the host, so the proxy reads nothing and no token reaches it.
+namespace taka
+
+const PROXY_VARIABLES: [str; 6] = ["ALL_PROXY", "all_proxy", "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"]
+const MAX_PROXY_ANSWER: u64 = 8192
+/// How long the proxy has to answer, in steps of 5 ms.
+const PROXY_STEPS: u64 = 1000
+
+/// No `Show`: it holds a password.
+pub struct Proxy {
+    pub host: str
+    pub port: u16
+    /// The value of `Proxy-Authorization`.
+    pub auth: Option<str>
+}
+
+/// `[http://][user:password@]host[:port]`.
+pub fn Proxy.parse(text: str) -> Option<Proxy> {
+    let at: Option<u64> = try text.find("://")
+    let rest = match at {
+        .Some(i) => {
+            if !std.text.eq_ignore_ascii_case(text[..i], "http") { return .None }
+            text[i + 3..].clone()
+        }
+        .None => text.clone()
+    }
+    let place = rest.split("/")[0].clone()
+    let auth: Option<str> = .None
+    let sign: Option<u64> = try std.text.rfind(place, "@")
+    if sign is .Some(i) {
+        let user = place[..i].clone()
+        let decoded: Option<Vec<u8>> = try std.enc.percent_decode_bytes(std.bytes.of_str(user))
+        // Without a password, the colon is still sent.
+        let pair = decoded?
+        if !user.contains(":") { pair.push(':') }
+        auth = .Some("Basic ${std.enc.base64_str(pair, .Standard)}")
+        place = place[i + 1..].clone()
+    }
+    let url: Option<http.Url> = try http.parse_url("http://$place/")
+    let url = url?
+    .Some(Proxy { host: url.host.clone(), port: url.port, auth })
+}
+
+/// Whether `NO_PROXY` names `host`: exactly, by its end (`.example.com`, `*.example.com`) or by its start.
+pub fn without_proxy(list: str, host: str) -> bool {
+    let host = std.text.ascii_lower_str(host)
+    std.text.ascii_lower_str(list).split(",").any { one =>
+        let one = std.text.trim(one)
+        if one.starts_with("*") {
+            host.ends_with(one[1..])
+        } else if one.starts_with(".") {
+            host.ends_with(one)
+        } else if one.ends_with("*") {
+            host.starts_with(one[..one.len() - 1])
+        } else {
+            !one.is_empty() && unbracketed(one) == unbracketed(host)
+        }
+    }
+}
+
+priv fn unbracketed(host: str) -> str {
+    if host.starts_with("[") && host.ends_with("]") { host[1..host.len() - 1].clone() } else { host.clone() }
+}
+
+/// The network through the proxy. `setting` is that of `proxy_setting`, and `skipped` the value of `NO_PROXY`.
+pub layer Tunnels(move setting: Option<(str, Option<Proxy>)>, move skipped: str): std.sys.Net, http.HostLookup
+    needs { std.sys.Net, std.sys.Dns, std.sys.Clock }
+{
+    /// The address of each is `made_up` of its place.
+    let hosts: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new<Vec<str>>([])
+    /// The addresses of the hosts that `skipped` names: the only ones reached without the proxy.
+    let direct: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new<Vec<str>>([])
+    /// The hosts the proxy gave no answer for. Asked once, as the other requests wait meanwhile.
+    let silent: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new<Vec<str>>([])
+
+    fn resolve(host: str) -> Vec<str> fails { http.FetchError } {
+        // An address stays what it is, for the client to refuse a private one.
+        let bare = unbracketed(host)
+        let literal = http.parse_ip(bare).is_some()
+        if literal {
+            // One spelling for each address: `connect_start` is given that one.
+            let ip = std.sys.IpAddr.parse(bare) catch { _ => fail http.FetchError.BadAddress { addr: bare.clone() } }
+            bare = ip.text()
+        }
+        if setting.is_none() || without_proxy(skipped, host) {
+            let found: Vec<str> = [bare.clone()]
+            if !literal {
+                found = std.sys.Dns.resolve(host) catch { _ => fail http.FetchError.NoAddress { host: host.clone() } }
+            }
+            if setting.is_some() {
+                direct.with { all => for ip in found { if !(all.any { one => one == ip }) { all.push(ip.clone()) } } }
+            }
+            return found
+        }
+        if is_localhost(host) {
+            // That of the proxy.
+            fail http.FetchError.PrivateAddress { host: host.clone(), addr: bare }
+        }
+        let n = hosts.with { all =>
+            let known: Option<u64> = .None
+            for i in 0..all.len() { if all[i] == bare { known = .Some(i) } }
+            if known is .Some(i) {
+                i
+            } else {
+                all.push(bare.clone())
+                all.len() - 1
+            }
+        }
+        if literal { [bare] } else { [made_up(n)] }
+    }
+
+    fn connect_start(addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } {
+        let ip = addr.ip().text()
+        let host = hosts.with { all =>
+            let found: Option<str> = .None
+            for i in 0..all.len() {
+                // A made-up address first: a repository can name an image `5.0.0.1/x`.
+                if made_up(i) == ip { return Option<str>.Some(all[i].clone()) }
+                if all[i] == ip { found = .Some(ip.clone()) }
+            }
+            found
+        }
+        if host is .Some(host) && setting is .Some((name, proxy)) {
+            // Never the value: it can hold a password.
+            let .Some(proxy) = proxy else {
+                fail std.sys.IoError { kind: .Invalid, path: "$name: expected http://host:port" }
+            }
+            let to = "$host ${addr.port()}"
+            if (silent.with { all => all.any { one => one == to } }) {
+                fail std.sys.IoError { kind: .TimedOut, path: "the proxy" }
+            }
+            let opened: Result<std.os.Fd, std.sys.IoError> = try tunnel(proxy, host, addr.port())
+            match move opened {
+                .Ok(fd) => return .Connected { fd }
+                .Err(e) => {
+                    if e.kind is .TimedOut { silent.with { all => all.push(to.clone()) } }
+                    fail e
+                }
+            }
+        }
+        // Nothing goes round the proxy unasked.
+        if setting.is_some() && !(direct.with { all => all.any { one => one == ip } }) {
+            fail std.sys.IoError { kind: .Denied, path: "$ip without the proxy" }
+        }
+        std.sys.Net.connect_start(addr)?
+    }
+
+    fn socket(family: std.sys.IpFamily, kind: std.sys.SockKind) -> std.os.Fd fails { std.sys.IoError } { std.sys.Net.socket(family, kind)? }
+    fn listen(addr: std.sys.SocketAddr, options: std.sys.ListenOptions) -> std.os.Fd fails { std.sys.IoError } { std.sys.Net.listen(addr, options)? }
+    fn accept(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { std.sys.Net.accept(listener)? }
+    fn accept_nonblocking(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { std.sys.Net.accept_nonblocking(listener)? }
+    fn connect(addr: std.sys.SocketAddr, timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } { std.sys.Net.connect(addr, timeout)? }
+    fn connect_finish(fd: std.os.Fd) fails { std.sys.IoError } { std.sys.Net.connect_finish(fd)? }
+    fn set_nonblocking(fd: std.os.Fd, on: bool) fails { std.sys.IoError } { std.sys.Net.set_nonblocking(fd, on)? }
+    fn local_port(fd: std.os.Fd) -> u16 fails { std.sys.IoError } { std.sys.Net.local_port(fd)? }
+    fn send(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } { std.sys.Net.send(fd, bytes)? }
+    fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, r#from: u64) -> u64 fails { std.sys.IoError } { std.sys.Net.send_from(fd, tx, r#from)? }
+    fn send_vectored2(fd: std.os.Fd, a: [u8], b: [u8]) -> u64 fails { std.sys.IoError } { std.sys.Net.send_vectored2(fd, a, b)? }
+    fn try_sendfile_os(fd: std.os.Fd, file: std.sys.NativeFileFd, offset: u64, len: u64) -> Option<u64> fails { std.sys.IoError } { std.sys.Net.try_sendfile_os(fd, file, offset, len)? }
+    fn native_fd(fd: std.os.Fd) -> Option<std.sys.NativeSocketFd> { std.sys.Net.native_fd(fd) }
+    fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } { std.sys.Net.recv_upto(fd, mut into, max_bytes)? }
+    fn readable(fd: std.os.Fd) -> u64 fails { std.sys.IoError } { std.sys.Net.readable(fd)? }
+    fn shutdown_write(fd: std.os.Fd) fails { std.sys.IoError } { std.sys.Net.shutdown_write(fd)? }
+    fn bind(fd: std.os.Fd, addr: std.sys.SocketAddr) fails { std.sys.IoError } { std.sys.Net.bind(fd, addr)? }
+    fn send_to(fd: std.os.Fd, addr: std.sys.SocketAddr, bytes: [u8]) -> u64 fails { std.sys.IoError } { std.sys.Net.send_to(fd, addr, bytes)? }
+    fn recv_from(fd: std.os.Fd, mut into: std.bytes.Bytes, max: u64) -> std.sys.DatagramInfo fails { std.sys.IoError } { std.sys.Net.recv_from(fd, mut into, max)? }
+    fn local_addrs() -> Vec<std.sys.Ipv4Addr> fails { std.sys.IoError } { std.sys.Net.local_addrs()? }
+    fn join_multicast_v4(_fd: std.os.Fd, _multiaddr: std.sys.Ipv4Addr, _interface: std.sys.Ipv4Addr) fails { std.sys.IoError } { std.sys.Net.join_multicast_v4(_fd, _multiaddr, _interface)? }
+    fn set_mark(_fd: std.os.Fd, _mark: u32) fails { std.sys.IoError } { std.sys.Net.set_mark(_fd, _mark)? }
+    fn set_broadcast(_fd: std.os.Fd, _on: bool) fails { std.sys.IoError } { std.sys.Net.set_broadcast(_fd, _on)? }
+    fn set_v6_only(_fd: std.os.Fd, _on: bool) fails { std.sys.IoError } { std.sys.Net.set_v6_only(_fd, _on)? }
+    fn connect_fd(_fd: std.os.Fd, _addr: std.sys.SocketAddr) fails { std.sys.IoError } { std.sys.Net.connect_fd(_fd, _addr)? }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } { std.sys.Net.close(move fd)? }
+}
+
+/// The first variable that is set, with its proxy if it can be read.
+pub fn proxy_setting() -> Option<(str, Option<Proxy>)> needs { std.sys.Env } {
+    for name in PROXY_VARIABLES {
+        if std.sys.Env.var_non_empty(name) is .Some(value) { return .Some((name.clone(), Proxy.parse(value))) }
+    }
+    .None
+}
+
+/// Never dialled, and public for the client, which refuses others.
+priv fn made_up(n: u64) -> str {
+    "5.0.${n / 250}.${n % 250 + 1}"
+}
+
+/// `localhost` and the names under it.
+pub fn is_localhost(host: str) -> bool {
+    let name = std.text.ascii_lower_str(host)
+    if name.ends_with(".") { name = name[..name.len() - 1].clone() }
+    name == "localhost" || name.ends_with(".localhost")
+}
+
+/// A connection to the proxy itself, at the first of its addresses that answers.
+priv fn dial(proxy: Proxy) -> std.os.Fd from {} needs { std.sys.Net, std.sys.Dns } fails { std.sys.IoError } {
+    let found = std.sys.Dns.resolve(unbracketed(proxy.host)) catch {
+        _ => fail std.sys.IoError { kind: .NotFound, path: "the proxy ${proxy.host}" }
+    }
+    let last = std.sys.IoError { kind: .NotFound, path: "the proxy ${proxy.host}" }
+    for text in found {
+        let ip = std.sys.IpAddr.parse(text) catch { _ => continue }
+        let made: Result<std.os.Fd, std.sys.IoError> =
+            try std.sys.Net.connect(std.sys.SocketAddr.from_ip(ip, proxy.port), .Some(std.os.Timespec { sec: 3, nsec: 0 }))
+        match move made {
+            .Ok(fd) => return fd
+            .Err(e) => last = e
+        }
+    }
+    fail last
+}
+
+/// A connection to `host` that `proxy` relays.
+///
+/// shortcut: the other requests wait while the proxy answers. Make it a state of its own if many hosts are
+/// asked through a slow proxy.
+priv fn tunnel(proxy: Proxy, host: str, port: u16) -> std.os.Fd from {}
+    needs { std.sys.Net, std.sys.Dns, std.sys.Clock }
+    fails { std.sys.IoError }
+{
+    let fd = dial(proxy)?
+    let opened: Result<(), std.sys.IoError> = try {
+        let to = if host.contains(":") { "[$host]:$port" } else { "$host:$port" }
+        let login = if proxy.auth is .Some(auth) { "Proxy-Authorization: $auth\r\n" } else { "" }
+        std.sys.Net.send(fd, std.bytes.of_str("CONNECT $to HTTP/1.1\r\nHost: $to\r\n$login\r\n"))?
+        std.sys.Net.set_nonblocking(fd, true)?
+        let answer = std.bytes.Bytes.new()
+        let left = PROXY_STEPS
+        // Byte by byte: what follows the blank line belongs to the host.
+        while !std.bytes.ends_with(answer.view_of(), "\r\n\r\n") {
+            let read: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(fd, mut answer, 1)
+            match read {
+                .Ok(0) => fail std.sys.IoError { kind: .UnexpectedEof, path: "the proxy" }
+                .Ok(_) => if answer.len() > MAX_PROXY_ANSWER { fail std.sys.IoError { kind: .Invalid, path: "the proxy" } }
+                .Err(e) => {
+                    if !(e.kind is .WouldBlock) { fail e.clone() }
+                    if left == 0 { fail std.sys.IoError { kind: .TimedOut, path: "the proxy" } }
+                    left -= 1
+                    std.sys.Clock.sleep(std.time.millis(5))
+                }
+            }
+        }
+        let status = std.text.from_utf8_lossy(answer.view_of()).split("\r\n")[0].split(" ")
+        let code: Option<u64> = if status.len() < 2 { .None } else { try std.num.parse_u64(status[1]) }
+        if code != .Some(200) {
+            fail std.sys.IoError { kind: .Denied, path: "the proxy answered ${code ?? 0}" }
+        }
+    }
+    if opened is .Err(e) {
+        let why = e.clone()
+        let _: Result<(), std.sys.IoError> = try std.sys.Net.close(move fd)
+        fail why
+    }
+    fd
+}

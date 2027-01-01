@@ -1,0 +1,446 @@
+/// Container images: references, the OCI distribution API and release dates. Only manifests, tag lists
+/// and the image config are asked for, never a layer.
+namespace taka
+
+const DOCKER_HUB: str = "docker.io"
+const REGISTRY_TTL: u64 = 3600
+/// For what is fetched by digest, which cannot change.
+const DIGEST_TTL: u64 = 2_592_000
+const MANIFEST_TYPES: str = "application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json"
+const MAX_TAG_PAGES: u64 = 20
+const MAX_PACKAGE_PAGES: u64 = 5
+const PACKAGES_PER_PAGE: u64 = 100
+/// 2013-01-01: no image is older than Docker itself; reproducible builds often say 1970.
+const OLDEST_IMAGE_NS: i64 = 1_356_998_400_000_000_000
+
+/// `[registry/]repository[:tag][@sha256:digest]`.
+@derive(Eq, Show)
+struct Image {
+    registry: str
+    repository: str
+    tag: Option<str>
+    digest: Option<str>
+}
+
+// The answers, with only what is used of them.
+
+@derive(std.Json)
+struct TagPage { tags: Vec<str> }
+
+@derive(std.Json)
+struct TokenAnswer { token: Option<str>, access_token: Option<str> }
+
+@derive(std.Json)
+struct ImageManifest {
+    manifests: Option<Vec<ManifestEntry>>
+    config: Option<ManifestConfig>
+}
+
+@derive(std.Json)
+struct ManifestEntry { digest: Option<str>, platform: Option<ManifestPlatform> }
+
+@derive(std.Json)
+struct ManifestPlatform { os: str = "", architecture: str = "" }
+
+@derive(std.Json)
+struct ManifestConfig { digest: Option<str> }
+
+@derive(std.Json)
+struct ImageConfig { created: Option<str> }
+
+@derive(std.Json)
+struct HubTag { tag_last_pushed: Option<str> }
+
+@derive(std.Json)
+struct PackageVersion { created_at: Option<str>, metadata: Option<PackageMetadata> }
+
+@derive(std.Json)
+struct PackageMetadata { container: Option<PackageContainer> }
+
+@derive(std.Json)
+struct PackageContainer { tags: Option<Vec<str>> }
+
+priv fn valid_tag(tag: str) -> bool {
+    made_of(tag, "_.-") && !tag.starts_with(".") && !tag.starts_with("-")
+}
+
+priv fn dot_segment(part: str) -> bool {
+    part == "." || part == ".."
+}
+
+/// `.None` for anything else: the parts end up in registry URLs.
+priv fn Image.parse(s: str) -> Option<Image> {
+    let name = s.clone()
+    let digest: Option<str> = .None
+    let at: Option<u64> = try s.find("@")
+    if at is .Some(i) {
+        let after = s[i + 1..].clone()
+        if !after.starts_with("sha256:") || !made_of(after[7..], "") { return .None }
+        digest = .Some(after)
+        name = s[..i].clone()
+    }
+    // A colon before the last `/` belongs to the registry's port.
+    let tag: Option<str> = .None
+    let colons = name.split(":")
+    let last = colons[colons.len() - 1].clone()
+    if colons.len() > 1 && !last.contains("/") {
+        if !valid_tag(last) { return .None }
+        name = name[..name.len() - last.len() - 1].clone()
+        tag = .Some(last)
+    }
+    let registry = DOCKER_HUB.clone()
+    let repository = name.clone()
+    let slash: Option<u64> = try name.find("/")
+    if slash is .Some(i) {
+        let host = name[..i].clone()
+        if host == "localhost" || host.contains(".") || host.contains(":") {
+            registry = host
+            repository = name[i + 1..].clone()
+        }
+    }
+    // Docker Hub's other names.
+    if registry == "index.docker.io" || registry == "registry-1.docker.io" { registry = DOCKER_HUB.clone() }
+    let parts = repository.split("/")
+    if dot_segment(registry) || !made_of(registry, ".:-[]")
+        || !(parts.all { p => made_of(p, "._-") && !dot_segment(p) })
+    {
+        return .None
+    }
+    if registry == DOCKER_HUB && !repository.contains("/") { repository = "library/$repository" }
+    if tag.is_none() && digest.is_none() { tag = .Some("latest") }
+    .Some(Image { registry, repository, tag, digest })
+}
+
+/// Where the registry answers.
+priv fn Image.host(image: Image) -> str {
+    if image.registry == DOCKER_HUB { "registry-1.docker.io" } else { image.registry.clone() }
+}
+
+priv fn Image.url(image: Image, path: str) -> str {
+    "https://${image.host()}/v2/${image.repository}/$path"
+}
+
+/// What `raw` names. A variable, or a text that is not an image, is unresolved.
+pub fn image_dependency(raw: str, location: Option<Location>) -> Dependency {
+    let .Some(image) = Image.parse(raw) else {
+        return Dependency {
+            ecosystem: .Docker, name: raw.clone(), version: .None, pin: .None, pin_source: .None, raw: raw.clone(),
+            foreign: .None, location: location.clone(), unresolved: true,
+        }
+    }
+    let pin_source: Option<PinSource> = if image.digest.is_some() { .Some(.Inline) } else { .None }
+    Dependency {
+        ecosystem: .Docker, name: "${image.registry}/${image.repository}", version: image.tag.clone(),
+        pin: image.digest.clone(), pin_source, raw: raw.clone(), foreign: .None, location: location.clone(),
+    }
+}
+
+/// `line` with the reference `raw` moved to `tag`, and to `digest` or to no digest.
+pub fn image_rewrite(raw: str, line: str, tag: str, digest: Option<str>) -> str fails { Refused } {
+    let good = match digest {
+        .Some(d) => d.starts_with("sha256:") && made_of(d[7..], "")
+        .None => true
+    }
+    if !valid_tag(tag) || !good { fail Refused { why: "not a tag or a digest" } }
+    let (before, after) = around(line, raw)?
+    let name = raw.split("@")[0].clone()
+    // A colon before the last `/` is the port of the registry.
+    let last = name.split("/")
+    let parts = last[last.len() - 1].split(":")
+    if parts.len() > 1 { name = name[..name.len() - parts[parts.len() - 1].len() - 1].clone() }
+    let pinned = if digest is .Some(d) { "@$d" } else { "" }
+    "$before$name:$tag$pinned$after"
+}
+
+/// An image named on the command line.
+pub fn image_of_arg(arg: str) -> Option<Dependency> {
+    let found = image_dependency(arg, .None)
+    if found.unresolved { .None } else { .Some(found) }
+}
+
+priv fn image_of(name: str) -> Image fails { SourceError } {
+    let .Some(image) = Image.parse(name) else { fail .Unexpected("not an image reference: $name") }
+    image
+}
+
+/// A token is added only to an URL on the registry it came from.
+priv fn registry_request(
+    host: str, method: Method, url: str, accept: Option<str>, ttl: u64, token: Option<str>,
+) -> Request {
+    let headers: Vec<(str, str)> = []
+    if token is .Some(t) && url.starts_with("https://$host/") { headers.push(("Authorization", "Bearer $t")) }
+    if accept is .Some(a) { headers.push(("Accept", a.clone())) }
+    Request { method, url: url.clone(), headers, ttl }
+}
+
+/// Sends the request, answering one `Bearer` challenge.
+priv fn registry_send(image: Image, method: Method, url: str, accept: Option<str>, ttl: u64) -> Response
+    needs { Access, Fetch }
+    fails { SourceError }
+{
+    let host = image.host()
+    let token = Access.bearer(host, image.repository)
+    let response = Fetch.send(registry_request(host, method, url, accept, ttl, token)) catch {
+        FetchError.Offline => {
+            if token.is_some() { fail transport_error(host, .Offline) }
+            // The cache key records that a token was there, not which one: this finds what an
+            // authenticated run stored. Offline, nothing is sent.
+            Fetch.send(registry_request(host, method, url, accept, ttl, .Some("offline"))) catch {
+                e => fail transport_error(host, e)
+            }
+        }
+        e => fail transport_error(host, e)
+    }
+    // After a redirect, the challenge is not the registry's: its realm must not get the login.
+    if response.status == 401 && !response.url.is_empty() && !response.url.starts_with("https://$host/") {
+        fail .AuthRequired
+    }
+    if response.status == 401 && header(response.headers, "www-authenticate") is .Some(challenge) {
+        let fresh = registry_token(host, challenge)?
+        Access.keep_bearer(host, image.repository, fresh)
+        let again = Fetch.send(registry_request(host, method, url, accept, ttl, .Some(fresh))) catch {
+            e => fail transport_error(host, e)
+        }
+        return ok_status(host, move again)?
+    }
+    ok_status(host, move response)?
+}
+
+priv fn challenge_param(challenge: str, name: str) -> Option<str> {
+    let key = "$name=\""
+    let at: Option<u64> = try challenge.find(key)
+    let .Some(i) = at else { return .None }
+    let rest = challenge[i + key.len()..].clone()
+    .Some(rest.split("\"")[0].clone())
+}
+
+/// Everything but ASCII letters and digits escaped, as the Rust taka writes it.
+priv fn escaped(value: str) -> str {
+    std.enc.percent_encode(value, .Component)
+        .replace("-", "%2D").replace(".", "%2E").replace("_", "%5F").replace("~", "%7E")
+}
+
+priv fn is_https(url: str) -> bool {
+    let parsed: Option<std.url.Url> = try std.url.parse(url)
+    parsed is .Some(u) && u.scheme == "https"
+}
+
+/// The token the realm of a challenge gives for `host`.
+priv fn registry_token(host: str, challenge: str) -> str needs { Access, Fetch } fails { SourceError } {
+    let bearer = challenge.len() >= 7 && challenge.is_char_boundary(7)
+        && std.text.eq_ignore_ascii_case(challenge[..7], "bearer ")
+    let .Some(url) = challenge_param(challenge, "realm") else { fail .AuthRequired }
+    if !bearer { fail .AuthRequired }
+    let separator = if url.contains("?") { "&" } else { "?" }
+    for name in ["service", "scope"] {
+        if challenge_param(challenge, name) is .Some(value) {
+            url = "$url$separator$name=${escaped(value)}"
+            separator = "&"
+        }
+    }
+    // The registry names its realm, so its login goes there and nowhere else, and only over HTTPS.
+    let headers: Vec<(str, str)> = []
+    if Access.registry_login(host) is .Some(login) && is_https(url) {
+        let encoded = std.enc.base64_str(std.bytes.of_str(login), .Standard)
+        headers.push(("Authorization", "Basic $encoded"))
+    }
+    let realm = host_of(url)
+    let body = ask(Request { url, headers, ttl: 0 })?
+    // Not the reason: it could quote the token.
+    let answer = std.json.decode_bytes<TokenAnswer>(body) catch {
+        std.json.Bad { .. } => fail .Unexpected("$realm: invalid JSON")
+    }
+    let token = match answer.token {
+        .Some(t) => Option.Some(t.clone())
+        .None => answer.access_token.clone()
+    }
+    let .Some(found) = token else { fail .Unexpected("$host: no token in the answer") }
+    found
+}
+
+priv fn registry_json<T: std.Json>(image: Image, path: str, accept: Option<str>, ttl: u64) -> T
+    needs { Access, Fetch }
+    fails { SourceError }
+{
+    let response = registry_send(image, .Get, image.url(path), accept, ttl)?
+    let host = image.host()
+    small_json<T>(host, response.body)?
+}
+
+/// Every tag of the image `name`.
+pub fn docker_releases(name: str) -> Vec<Release> needs { Access, Fetch } fails { SourceError } {
+    let image = image_of(name)?
+    let base = "https://${image.host()}"
+    let url = image.url("tags/list?n=1000")
+    let found: Vec<Release> = []
+    let size: u64 = 0
+    for _ in 0..MAX_TAG_PAGES {
+        let response = registry_send(image, .Get, url, .None, REGISTRY_TTL)?
+        size += response.body.len()
+        if size > MAX_BODY { fail .Unexpected("${host_of(base)}: response larger than 32 MiB") }
+        let page = decode_json<TagPage>(host_of(base), response.body)?
+        for tag in page.tags {
+            if valid_tag(tag) {
+                found.push(Release { version: tag.clone(), pin: .None, date: .None, withdrawn: false })
+            }
+        }
+        match next_page(base, response.headers)? {
+            .Some(next) => url = next.clone()
+            .None => return found
+        }
+    }
+    // A cut list could hide the newest version: no answer rather than a wrong one.
+    fail .Unexpected("${host_of(base)}: more than $MAX_TAG_PAGES pages of tags")
+}
+
+/// A digest the registry sent, checked before it goes into a URL or a report.
+priv fn checked_digest(host: str, digest: Option<str>) -> str fails { SourceError } {
+    if digest is .Some(d) {
+        let colon: Option<u64> = try d.find(":")
+        if colon is .Some(i) && made_of(d[..i], "") && made_of(d[i + 1..], "") { return d.clone() }
+    }
+    fail .Unexpected("$host: missing or invalid digest")
+}
+
+/// The digest `tag` points to now.
+pub fn docker_pin(name: str, tag: str) -> Signal<str> needs { Access, Fetch } {
+    let digest = tag_digest(name, tag) catch { e => return .Unknown(e.text()) }
+    .Value(digest)
+}
+
+priv fn tag_digest(name: str, tag: str) -> str needs { Access, Fetch } fails { SourceError } {
+    let image = image_of(name)?
+    let url = image.url("manifests/$tag")
+    let response = registry_send(image, .Head, url, .Some(MANIFEST_TYPES), REGISTRY_TTL)?
+    checked_digest(image.host(), header(response.headers, "docker-content-digest"))?
+}
+
+priv fn date_text(field: Option<str>) -> Option<std.time.Timestamp> {
+    let .Some(text) = field else { return .None }
+    let at: Option<std.time.Timestamp> = try std.time.parse_rfc3339(text)
+    at
+}
+
+/// The `created` field of the image config, set by whoever built the image.
+priv fn config_created(image: Image, tag: str, now: std.time.Timestamp) -> Option<std.time.Timestamp>
+    needs { Access, Fetch }
+    fails { SourceError }
+{
+    let manifest = registry_json<ImageManifest>(image, "manifests/$tag", .Some(MANIFEST_TYPES), REGISTRY_TTL)?
+    if manifest.manifests is .Some(entries) {
+        let chosen: u64 = 0
+        for i in 0..entries.len() {
+            if entries[i].platform is .Some(p) && p.os == "linux" && p.architecture == "amd64" {
+                chosen = i
+                break
+            }
+        }
+        let wanted: Option<str> = if entries.is_empty() { .None } else { entries[chosen].digest.clone() }
+        let digest = checked_digest(image.registry, wanted)?
+        manifest = registry_json<ImageManifest>(image, "manifests/$digest", .Some(MANIFEST_TYPES), DIGEST_TTL)?
+    }
+    let wanted: Option<str> = match manifest.config {
+        .Some(c) => c.digest.clone()
+        .None => .None
+    }
+    let digest = checked_digest(image.registry, wanted)?
+    // A small JSON document: the only blob ever asked for, never a layer.
+    let config = registry_json<ImageConfig>(image, "blobs/$digest", .None, DIGEST_TTL)?
+    let .Some(at) = date_text(config.created) else { return .None }
+    if at.ns < OLDEST_IMAGE_NS || at.ns > now.ns { return .None }
+    .Some(at)
+}
+
+priv fn hub_date(image: Image, tag: str) -> Option<std.time.Timestamp> needs { Fetch } fails { SourceError } {
+    let parts = image.repository.split("/")
+    if parts.len() < 2 { return .None }
+    let namespace_ = parts[0].clone()
+    let name = image.repository[namespace_.len() + 1..].clone()
+    let url = "https://hub.docker.com/v2/namespaces/$namespace_/repositories/$name/tags/$tag"
+    date_text(ask_json<HubTag>(Request { url, ttl: REGISTRY_TTL })?.tag_last_pushed)
+}
+
+priv fn packages_page(url: str) -> Vec<PackageVersion> needs { Access, Fetch } fails { SourceError } {
+    small_json<Vec<PackageVersion>>(host_of(url), github_get(url, REGISTRY_TTL)?.body)?
+}
+
+/// By the GitHub Packages API, the only way to a server-side date on `ghcr.io`.
+priv fn ghcr_date(image: Image, tag: str) -> Option<std.time.Timestamp> needs { Access, Fetch } fails { SourceError } {
+    let parts = image.repository.split("/")
+    if parts.len() < 2 { return .None }
+    let owner = parts[0].clone()
+    let under = image.repository[owner.len() + 1..].clone()
+    let name = under.replace("/", "%2F")
+    let base = github_base()?
+    let kind = "orgs"
+    for number in 1..=MAX_PACKAGE_PAGES {
+        let path = "packages/container/$name/versions?per_page=$PACKAGES_PER_PAGE&page=$number"
+        let answer = try packages_page("$base/$kind/$owner/$path")
+        if number == 1 && answer is .Err(.NotFound) {
+            kind = "users"
+            answer = try packages_page("$base/$kind/$owner/$path")
+        }
+        let versions = match move answer {
+            .Ok(v) => v
+            .Err(e) => fail e
+        }
+        for version in versions {
+            if version.metadata is .Some(m) && m.container is .Some(c) && c.tags is .Some(tags)
+                && (tags.any { t => t == tag })
+            {
+                return date_text(version.created_at)
+            }
+        }
+        if versions.len() < PACKAGES_PER_PAGE { break }
+    }
+    .None
+}
+
+/// The registry's own date, when it has a way to give one.
+priv fn registry_date(image: Image, tag: str) -> Option<std.time.Timestamp>
+    needs { Access, Fetch }
+    fails { SourceError }
+{
+    if image.registry == DOCKER_HUB { return hub_date(image, tag)? }
+    if image.registry == "ghcr.io" && Access.github_token().is_some() { return ghcr_date(image, tag)? }
+    .None
+}
+
+/// The registry's own date, or the publisher's when the registry has none. A registry that fails to
+/// answer gives an unknown date: the publisher can write any.
+pub fn docker_date(name: str, tag: str, now: std.time.Timestamp) -> Signal<Dated> needs { Access, Fetch } {
+    let image = image_of(name) catch { e => return .Unknown(e.text()) }
+    let answer: Result<Option<std.time.Timestamp>, SourceError> = try registry_date(image, tag)
+    let none = match answer {
+        .Ok(at) => at.is_none()
+        .Err(.NotFound) => true
+        // A token without `read:packages` is common.
+        .Err(.AuthRequired) => image.registry == "ghcr.io"
+        .Err(_) => false
+    }
+    let origin: DateOrigin = .Registry
+    if none {
+        origin = .Publisher
+        answer = try config_created(image, tag, now)
+    }
+    match answer {
+        .Ok(.Some(at)) => .Value(Dated { at, origin })
+        .Ok(.None) => .Unknown(NO_RELEASE_DATE)
+        .Err(e) => .Unknown(e.text())
+    }
+}
+
+/// Whether the tag's release line is past its end of life. Not assessed when the tag, such as `latest`
+/// or `bookworm`, does not name a line the source lists.
+pub fn docker_eol(name: str, tag: Option<str>, now: std.time.Timestamp) -> Fact needs { Fetch } {
+    let image = image_of(name) catch { e => return .Unknown(e.text()) }
+    let parts = image.repository.split("/")
+    if image.registry != DOCKER_HUB || parts.len() != 2 || parts[0] != "library" { return .NotApplicable }
+    let .Some(product) = eol_product(parts[1]) else { return .NotApplicable }
+    let .Some(version) = Tag.parse(tag ?? "") else { return .NotAssessed }
+    let ended = eol_cycle(product, version.parts, now) catch { e => return .Unknown(e.text()) }
+    match ended {
+        .Some(yes) => .Bool(yes)
+        .None => .NotAssessed
+    }
+}

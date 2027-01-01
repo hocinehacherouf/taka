@@ -1,0 +1,519 @@
+/// What a crate asks for: a member of the workspace, by its manifest, or a version that the index lists.
+namespace taka
+
+/// Where a requirement is taken from.
+@derive(Eq)
+enum CrateOrigin {
+    CratesIo
+    /// As the lock file writes it, without the commit: `git+URL?tag=v1`.
+    Git(str)
+    /// Another registry: the manifest gives a name, the lock file an address.
+    Registry
+    Path
+}
+
+struct CrateNeed {
+    /// What the features call it.
+    key: str
+    name: str
+    /// `.None` for a path or a git package without a version: even a pre-release fits.
+    wants: Option<semver.VersionReq>
+    dev: bool
+    optional: bool
+    default: bool
+    features: Vec<str>
+    origin: CrateOrigin
+}
+
+pub struct CratePackage {
+    needs: Vec<CrateNeed>
+    /// Each feature and what it turns on, with those that optional dependencies are.
+    features: std.BTreeMap<str, Vec<str>>
+    links: Option<str>
+    /// `.None` for a member.
+    checksum: Option<str> = .None
+}
+
+/// The features asked of a package.
+@derive(Eq)
+struct AskedFeatures {
+    /// The default ones, which it may not have.
+    default: bool = false
+    /// By name.
+    names: std.BTreeSet<str> = std.BTreeSet.new()
+}
+
+pub fn CrateOrigin.is_of(o: CrateOrigin, id: CrateId) -> bool {
+    match o {
+        // Cargo writes the sparse source as the other.
+        .CratesIo => id.source == .Some(CRATES_IO[0])
+        .Git(url) => if id.source is .Some(source) { cargo_without_commit(source) == url } else { false }
+        .Registry => if id.source is .Some(source) { !id.listed() && !source.starts_with("git+") } else { false }
+        .Path => id.source.is_none()
+    }
+}
+
+/// Why the lock file does not have what `by` needs.
+pub fn CrateNeed.unmet(n: CrateNeed, by: CrateId, why: str) -> Refused {
+    let wants = if n.wants is .Some(w) { " ${w.to_str()}" } else { "" }
+    Refused { why: "${by.label()} needs ${n.name}$wants, $why" }
+}
+
+pub fn crate_requirement(text: str) -> semver.VersionReq fails { Refused } {
+    semver.VersionReq.parse(text) catch { semver.Error { .. } => fail Refused { why: "`$text`, which does not parse" } }
+}
+
+priv fn crate_package(needs: Vec<CrateNeed>, features: std.BTreeMap<str, Vec<str>>, links: Option<str>) -> CratePackage {
+    // An optional dependency that no `dep:` names is also a feature.
+    let explicit: std.BTreeSet<str> = std.BTreeSet.new()
+    features.for_each { _, values =>
+        for value in values {
+            if value.starts_with("dep:") { let _ = explicit.insert(value[4..].clone()) }
+        }
+    }
+    let all = features.clone()
+    for n in needs {
+        if n.optional && !explicit.contains(n.key) && !all.contains(n.key) { all.insert(n.key.clone(), ["dep:${n.key}"]) }
+    }
+    CratePackage { needs: needs.clone(), features: all, links: links.clone() }
+}
+
+/// What a value of a feature turns on.
+enum FeatureValue {
+    Feature(str)
+    /// `dep:d`.
+    Dependency(str)
+    /// `d/f`, or `d?/f`, which is `weak`.
+    OfDependency { key: str, feature: str, weak: bool }
+}
+
+priv fn feature_value(text: str) -> FeatureValue {
+    let parts = std.text.splitn(text, "/", 2)
+    if parts.len() == 2 {
+        let weak = parts[0].ends_with("?")
+        let key = if weak { parts[0][..parts[0].len() - 1].clone() } else { parts[0].clone() }
+        return .OfDependency { key, feature: parts[1].clone(), weak }
+    }
+    if text.starts_with("dep:") { .Dependency(text[4..].clone()) } else { .Feature(text.clone()) }
+}
+
+/// Refused when cargo skips an index line with these features, as it is not valid. The development
+/// dependencies count.
+priv fn CratePackage.check_features(p: CratePackage) fails { Refused } {
+    let every: std.BTreeSet<str> = std.BTreeSet.new()
+    let optional: std.BTreeSet<str> = std.BTreeSet.new()
+    for n in p.needs {
+        if !made_of(n.key, "-_") { fail Refused { why: "`${n.key}` is not the name of a dependency" } }
+        let _ = every.insert(n.key.clone())
+        if n.optional { let _ = optional.insert(n.key.clone()) }
+    }
+    let named: std.BTreeSet<str> = std.BTreeSet.new()
+    let features = p.features.keys_cloned()
+    for feature in features {
+        // Cargo allows more letters than these.
+        if !made_of(feature, "-_+.") || feature.starts_with("-") || feature.starts_with("+") || feature.starts_with(".") {
+            fail Refused { why: "taka does not read the feature name `$feature`" }
+        }
+        for value in p.features.get_cloned(feature) ?? [] {
+            let valid = match feature_value(value) {
+                .OfDependency { key, feature: of, weak } => {
+                    let _ = named.insert(key.clone())
+                    (if weak { optional.contains(key) } else { every.contains(key) }) && !of.contains("/")
+                }
+                .Dependency(key) => {
+                    let _ = named.insert(key.clone())
+                    optional.contains(key)
+                }
+                // One that names itself is refused only when asked for, but serves nothing.
+                .Feature(other) => other != feature && p.features.contains(other)
+            }
+            if !valid { fail Refused { why: "its feature `$feature` cannot turn on `$value`" } }
+        }
+    }
+    for key in optional.to_vec_cloned() {
+        if !named.contains(key) { fail Refused { why: "no feature turns on its dependency `$key`" } }
+    }
+}
+
+/// The first of the features `asked` that it does not have, `default` apart.
+pub fn CratePackage.lacks(p: CratePackage, asked: [str]) -> Option<str> {
+    for name in asked {
+        if name != "default" && !p.features.contains(name) { return .Some(name.clone()) }
+    }
+    .None
+}
+
+/// The dependencies in use when `asked` is, as places in `needs`, each with the features asked of it by
+/// name.
+pub fn CratePackage.used(p: CratePackage, asked: AskedFeatures) -> Vec<(u64, std.BTreeSet<str>)> fails { Refused } {
+    let optional: std.BTreeSet<str> = std.BTreeSet.new()
+    for n in p.needs {
+        if n.optional { let _ = optional.insert(n.key.clone()) }
+    }
+    let next = asked.names.to_vec_cloned()
+    if asked.default && p.features.contains("default") { next.push("default") }
+    let on: std.BTreeSet<str> = std.BTreeSet.new()
+    let used: std.BTreeMap<str, std.BTreeSet<str>> = std.BTreeMap.new()
+    while !next.is_empty() {
+        let feature = next.pop() catch { _ => break }
+        if !on.insert(feature.clone()) { continue }
+        let .Some(values) = p.features.get_cloned(feature) else { fail Refused { why: "has no feature `$feature`" } }
+        for value in values {
+            match feature_value(value) {
+                .OfDependency { key, feature: of, weak } => {
+                    // `d?/f` does not turn on the feature `d`, but cargo locks the dependency too.
+                    if !weak && optional.contains(key) && p.features.contains(key) { next.push(key.clone()) }
+                    let all = used.remove(key) ?? std.BTreeSet.new()
+                    let _ = all.insert(of.clone())
+                    used.insert(key.clone(), all)
+                }
+                .Dependency(key) => if !used.contains(key) { used.insert(key.clone(), std.BTreeSet.new()) }
+                .Feature(other) => next.push(other.clone())
+            }
+        }
+    }
+    let found: Vec<(u64, std.BTreeSet<str>)> = []
+    for i in 0..p.needs.len() {
+        if p.needs[i].optional && !used.contains(p.needs[i].key) { continue }
+        let features = used.get_cloned(p.needs[i].key) ?? std.BTreeSet.new()
+        for own in p.needs[i].features { let _ = features.insert(own.clone()) }
+        found.push((i, features))
+    }
+    found
+}
+
+// Members.
+
+pub struct CargoMembers {
+    packages: Vec<(CrateId, CratePackage)>
+    /// The lowest rust-version that a member declares.
+    rust: Option<semver.Version>
+    /// What `[patch.crates-io]` of the root manifest puts in the place of each name, or why taka does not
+    /// read its patches: the members and their Rust are known all the same.
+    patches: Result<std.BTreeMap<str, Vec<CrateOrigin>>, Refused>
+}
+
+/// A dependency as a manifest writes it.
+struct CrateSpec {
+    version: Option<str> = .None
+    package: Option<str> = .None
+    path: Option<str> = .None
+    git: Option<str> = .None
+    branch: Option<str> = .None
+    tag: Option<str> = .None
+    rev: Option<str> = .None
+    registry: Option<str> = .None
+    registry_index: Option<str> = .None
+    optional: bool = false
+    features: Vec<str> = []
+    default: Option<bool> = .None
+}
+
+priv fn spec_text(table: toml.Value, key: str) -> Option<str> fails { Refused } {
+    match table.get(key) {
+        .None => .None
+        .Some(.Str(text)) => .Some(text.clone())
+        .Some(_) => fail Refused { why: "`$key` is not a text" }
+    }
+}
+
+priv fn spec_bool(table: toml.Value, key: str) -> Option<bool> fails { Refused } {
+    match table.get(key) {
+        .None => .None
+        .Some(.Bool(yes)) => .Some(yes)
+        .Some(_) => fail Refused { why: "`$key` is not a boolean" }
+    }
+}
+
+priv fn spec_texts(table: toml.Value, key: str) -> Vec<str> fails { Refused } {
+    let .Some(value) = table.get(key) else { return [] }
+    texts_of(value, key)?
+}
+
+priv fn texts_of(value: toml.Value, key: str) -> Vec<str> fails { Refused } {
+    let all: Vec<str> = []
+    let .Array(items) = value else { fail Refused { why: "`$key` is not a list" } }
+    for item in items {
+        let .Str(text) = item else { fail Refused { why: "`$key` is not a list of texts" } }
+        all.push(text.clone())
+    }
+    all
+}
+
+/// The entries of the table under `key`, by name.
+priv fn spec_table(table: toml.Value, key: str) -> Vec<toml.Entry> fails { Refused } {
+    let value = table.get(key)
+    if value is .Some(v) && !(v is .Table(_)) { fail Refused { why: "`$key` is not a table" } }
+    cargo_table(value)
+}
+
+priv fn crate_spec(value: toml.Value) -> CrateSpec fails { Refused } {
+    if value is .Str(version) { return CrateSpec { version: .Some(version.clone()) } }
+    if !(value is .Table(_)) { fail Refused { why: "neither a text nor a table" } }
+    let default = spec_bool(value, "default-features")?
+    CrateSpec {
+        version: spec_text(value, "version")?, package: spec_text(value, "package")?, path: spec_text(value, "path")?,
+        git: spec_text(value, "git")?, branch: spec_text(value, "branch")?, tag: spec_text(value, "tag")?,
+        rev: spec_text(value, "rev")?, registry: spec_text(value, "registry")?,
+        registry_index: spec_text(value, "registry-index")?, optional: spec_bool(value, "optional")? ?? false,
+        features: spec_texts(value, "features")?,
+        default: if default.is_some() { default } else { spec_bool(value, "default_features")? },
+    }
+}
+
+priv fn CrateSpec.origin(s: CrateSpec) -> CrateOrigin fails { Refused } {
+    if s.path.is_some() { return .Path }
+    if s.git is .Some(url) {
+        let given: Vec<str> = []
+        for (kind, name) in [("branch", s.branch.clone()), ("tag", s.tag.clone()), ("rev", s.rev.clone())] {
+            if name is .Some(name) { given.push("?$kind=$name") }
+        }
+        if given.len() > 1 { fail Refused { why: "it has more than one of `branch`, `tag` and `rev`" } }
+        return .Git("git+$url${std.text.join(given, "")}")
+    }
+    // `crates-io` is the name cargo gives crates.io itself.
+    let named = s.registry.is_some() && s.registry != .Some("crates-io")
+    if named || s.registry_index.is_some() { .Registry } else { .CratesIo }
+}
+
+/// The dependency `key` of a package, with what it takes from `base`, that of its workspace.
+priv fn crate_need(key: str, value: toml.Value, dev: bool, base: Option<CrateSpec>) -> CrateNeed fails { Refused } {
+    let own = crate_spec(value)?
+    // Beside `workspace = true`, cargo ignores these.
+    let named = base.clone() ?? own.clone()
+    let origin = named.origin()?
+    let wants: Option<semver.VersionReq> = .None
+    if named.version.is_some() || !(origin is .Path | .Git(_)) {
+        wants = .Some(crate_requirement(named.version.clone() ?? "*")?)
+    }
+    // A package cannot turn off what its workspace leaves on.
+    let default = if own.default == .Some(true) { true } else { named.default ?? true }
+    let features: Vec<str> = if base is .Some(shared) { shared.features.clone() } else { [] }
+    features.append_cloned(own.features)
+    CrateNeed {
+        key: key.clone(), name: named.package.clone() ?? key.clone(), wants, dev, optional: own.optional, default,
+        features, origin,
+    }
+}
+
+/// A `rust-version`: `1` and `1.70` are allowed.
+pub fn crate_rust(text: str) -> semver.Version fails { Refused } {
+    let full = text.clone()
+    while std.text.count(full, ".") < 2 { full = "$full.0" }
+    crate_version(full)?
+}
+
+/// `[patch.crates-io]`, by the name of the package.
+priv fn crate_patches(tables: [toml.Entry]) -> std.BTreeMap<str, Vec<CrateOrigin>> fails { Refused } {
+    let patches: std.BTreeMap<str, Vec<CrateOrigin>> = std.BTreeMap.new()
+    for of in tables {
+        if of.key != "crates-io" { fail Refused { why: "taka does not read `[patch.\"${of.key}\"]`" } }
+        if !(of.value is .Table(_)) { fail Refused { why: "`[patch.crates-io]` is not a table" } }
+        for e in cargo_table(.Some(of.value.clone())) {
+            let named = "the patch of `${e.key}`"
+            let spec = crate_spec(e.value) catch { Refused { why } => fail Refused { why: "$named: $why" } }
+            let origin = spec.origin() catch { Refused { why } => fail Refused { why: "$named: $why" } }
+            if !(origin is .Git(_) | .Path) { fail Refused { why: "$named: it is neither from git nor from a path" } }
+            push_under(mut patches, spec.package.clone() ?? e.key.clone(), origin)
+        }
+    }
+    patches
+}
+
+/// `package.version` or `package.rust-version`, maybe that of the workspace.
+priv fn package_text(package: toml.Value, shared: Option<toml.Value>, key: str) -> Option<str> fails { Refused } {
+    let .Some(own) = package.get(key) else { return .None }
+    let value: Option<toml.Value> = .Some(own.clone())
+    if own.get("workspace").is_some() { value = if shared is .Some(all) { all.get(key) } else { .None } }
+    if value is .Some(.Str(text)) && text.len() <= 256 { return .Some(text.clone()) }
+    fail Refused { why: "a version is not a text of at most 256 bytes" }
+}
+
+/// Taken from `[workspace.dependencies]`, in bytes.
+///
+/// shortcut: at most 4 MiB, which a crafted manifest can take thousands of times. Raise it if a real
+/// workspace has more.
+const MAX_SHARED: u64 = 4_194_304
+
+priv fn CrateSpec.size(s: CrateSpec) -> u64 {
+    let size: u64 = 0
+    for text in s.features { size += text.len() + 1 }
+    for text in [s.version.clone(), s.package.clone(), s.path.clone(), s.git.clone(), s.branch.clone(), s.tag.clone(), s.rev.clone()] {
+        if text is .Some(text) { size += text.len() + 1 }
+    }
+    size
+}
+
+/// The packages that cargo takes as members of the workspace at `root`, the directory of the lock file,
+/// among the `manifests` it covers, each a path and its text.
+pub fn cargo_members(root: str, manifests: [(str, str)]) -> CargoMembers fails { Refused } {
+    let top = if root.is_empty() { "Cargo.toml" } else { "$root/Cargo.toml" }
+    let unread: std.BTreeMap<str, (str, str)> = std.BTreeMap.new()
+    for (path, text) in manifests { unread.insert(cargo_dir(path), (path.clone(), text.clone())) }
+    let first: Option<toml.Value> = .None
+    for (path, text) in manifests {
+        if path == top { first = .Some(toml_value(text)?) }
+    }
+    let .Some(first) = first else { fail Refused { why: "$top was not read" } }
+    let shared: std.BTreeMap<str, Result<CrateSpec, Refused>> = std.BTreeMap.new()
+    let listed: Option<CargoListed> = .None
+    let about: Option<toml.Value> = .None
+    if first.get("workspace") is .Some(workspace) {
+        for e in spec_table(workspace, "dependencies")? {
+            let spec: Result<CrateSpec, Refused> = try crate_spec(e.value)
+            shared.insert(e.key.clone(), spec)
+        }
+        listed = .Some(cargo_listed(root, workspace))
+        about = workspace.get("package")
+    }
+    let patch_tables = spec_table(first, "patch")?
+    let patches: Result<std.BTreeMap<str, Vec<CrateOrigin>>, Refused> = try crate_patches(patch_tables)
+
+    let next: Vec<str> = []
+    if listed is .Some(l) {
+        for (path, _) in manifests {
+            if l.takes(root, cargo_dir(path)) { next.push(cargo_dir(path)) }
+        }
+    }
+    next.push(root.clone())
+    let found = CargoMembers { packages: [], rust: .None, patches }
+    let names: std.BTreeSet<str> = std.BTreeSet.new()
+    let left = MAX_SHARED
+    while !next.is_empty() {
+        let dir = next.pop() catch { _ => break }
+        let .Some((path, text)) = unread.remove(dir) else { continue }
+        let of: Result<(), Refused> = try {
+            let manifest = toml_value(text)?
+            let .Some(package) = manifest.get("package") else { continue }
+            if !(package is .Table(_)) { fail Refused { why: "`package` is not a table" } }
+            let version = crate_version(package_text(package, about, "version")? ?? "0.0.0")?
+            if package_text(package, about, "rust-version")? is .Some(least) {
+                let rust = crate_rust(least)?
+                let lower = found.rust.is_none() || (found.rust is .Some(known) && rust < known)
+                if lower { found.rust = .Some(rust) }
+            }
+            let tables: Vec<toml.Value> = [manifest.clone()]
+            for target in spec_table(manifest, "target")? { tables.push(target.value.clone()) }
+            let needs: Vec<CrateNeed> = []
+            for table in tables {
+                for (kind, old, dev) in [
+                    ("dependencies", "", false), ("build-dependencies", "build_dependencies", false),
+                    ("dev-dependencies", "dev_dependencies", true),
+                ] {
+                    let entries = spec_table(table, kind)?
+                    if !old.is_empty() { entries.append_cloned(spec_table(table, old)?) }
+                    for e in entries {
+                        let base: Option<CrateSpec> = .None
+                        if e.value.get("workspace").is_some() {
+                            let spec = shared.get_cloned(e.key) ?? Result<CrateSpec, Refused>.Err(
+                                Refused { why: "the workspace does not declare it" })
+                            match spec {
+                                .Ok(spec) => {
+                                    if spec.size() > left { fail Refused { why: "the workspace gives its members too much" } }
+                                    left -= spec.size()
+                                    base = .Some(spec.clone())
+                                }
+                                .Err(e2) => fail Refused { why: "`${e.key}`: ${e2.why}" }
+                            }
+                        }
+                        let taken: Option<str> = if base is .Some(shared) {
+                            if shared.path is .Some(at) { cargo_inside(root, at) } else { .None }
+                        } else if e.value.get_str("path") is .Some(at) {
+                            cargo_inside(dir, at)
+                        } else {
+                            .None
+                        }
+                        // What a member takes from a path in the workspace is one too.
+                        if taken is .Some(at) && listed is .Some(l) && cargo_under(at, root) && !l.excludes(at) {
+                            next.push(at.clone())
+                        }
+                        let need = crate_need(e.key, e.value, dev, base) catch {
+                            Refused { why } => fail Refused { why: "`${e.key}`: $why" }
+                        }
+                        needs.push(need)
+                    }
+                }
+            }
+            let .Some(name) = spec_text(package, "name")? else { fail Refused { why: "the package has no name" } }
+            // Whatever their versions: cargo refuses the workspace.
+            if !names.insert(name.clone()) { fail Refused { why: "two manifests are of $name" } }
+            let features: std.BTreeMap<str, Vec<str>> = std.BTreeMap.new()
+            if spec_table(manifest, "features")?.len() > 0 && manifest.get("features") is .Some(table) {
+                for e in cargo_table(.Some(table.clone())) { features.insert(e.key.clone(), texts_of(e.value, e.key)?) }
+            }
+            let package = crate_package(needs, features, spec_text(package, "links")?)
+            found.packages.push((CrateId { name, version, source: .None }, package))
+        }
+        if of is .Err(e) { fail Refused { why: "$path: ${e.why}" } }
+    }
+    found
+}
+
+/// Whether cargo takes the package of `dir` in by what is listed: a member written without a pattern is
+/// one even under an excluded directory.
+priv fn CargoListed.takes(l: CargoListed, root: str, dir: str) -> bool {
+    (cargo_under(dir, root) && l.has(root, dir)) || (l.named.any { named => named == .Some(dir.clone()) })
+}
+
+// The index.
+
+@derive(std.Json)
+struct CrateLine {
+    vers: str
+    cksum: str
+    yanked: bool = false
+    rust_version: Option<str>
+    /// The format of the line: cargo skips one above 2.
+    v: Option<u64>
+    deps: Option<Vec<CrateLineNeed>>
+    features: std.BTreeMap<str, Vec<str>> = std.BTreeMap.new()
+    /// The features in a newer syntax, added to `features`.
+    features2: Option<std.BTreeMap<str, Vec<str>>>
+    links: Option<str>
+}
+
+@derive(std.Json)
+struct CrateLineNeed {
+    name: str
+    /// The crate, when `name` renames it.
+    package: Option<str>
+    req: str
+    kind: Option<str>
+    optional: bool = false
+    /// On when left out.
+    default_features: Option<bool>
+    features: Vec<str> = []
+    registry: Option<str>
+}
+
+/// What the version on `line` asks for, without the development dependencies.
+pub fn crate_of_line(line: CrateLine) -> CratePackage fails { Refused } {
+    if (line.v ?? 1) > 2 { fail Refused { why: "it is in a newer index format" } }
+    let .Some(all) = line.deps else { fail Refused { why: "the index does not list its dependencies" } }
+    let needs: Vec<CrateNeed> = []
+    for dep in all {
+        let name = dep.package.clone() ?? dep.name.clone()
+        if dep.registry.is_some() { fail Refused { why: "it requires $name, $NOT_CRATES_IO" } }
+        let wants = crate_requirement(dep.req) catch { Refused { why } => fail Refused { why: "it requires $name $why" } }
+        needs.push(CrateNeed {
+            key: dep.name.clone(), name, wants: .Some(wants), dev: dep.kind == .Some("dev"), optional: dep.optional,
+            default: dep.default_features ?? true, features: dep.features.clone(), origin: .CratesIo,
+        })
+    }
+    let features = line.features.clone()
+    if line.features2 is .Some(more) {
+        more.for_each { name, on =>
+            let all = features.remove(name) ?? []
+            all.append_cloned(on)
+            features.insert(name.clone(), all)
+        }
+    }
+    let package = crate_package(needs, features, line.links)
+    // shortcut: at most 2,500 features, as each one asked for starts the package again. web-sys has 1,727.
+    // Raise it if a real crate has more.
+    if package.features.len() > 2500 { fail Refused { why: "it has more than 2,500 features" } }
+    package.check_features()?
+    package.needs = [n.clone() for n in package.needs if !n.dev]
+    package.checksum = .Some(line.cksum.clone())
+    package
+}

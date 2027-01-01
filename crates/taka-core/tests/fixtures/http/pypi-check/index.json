@@ -1,0 +1,210 @@
+[
+ {
+  "method": "GET",
+  "url": "https://pypi.org/simple/requests/",
+  "status": 200,
+  "body_file": "../pypi/requests.json"
+ },
+ {
+  "method": "POST",
+  "url": "https://api.osv.dev/v1/query",
+  "body_contains": "\"requests\"",
+  "status": 200,
+  "body_file": "../pypi/query-requests.json"
+ },
+ {
+  "method": "GET",
+  "url": "https://pypi.org/simple/zope-interface/",
+  "status": 200,
+  "body_file": "zope-interface.json"
+ },
+ {
+  "method": "POST",
+  "url": "https://api.osv.dev/v1/query",
+  "body_contains": "\"zope-interface\"",
+  "status": 200,
+  "body_file": "osv-zope-interface.json"
+ },
+ {
+  "method": "GET",
+  "url": "https://pypi.org/simple/evil/",
+  "status": 200,
+  "body_file": "evil.json"
+ },
+ {
+  "method": "POST",
+  "url": "https://api.osv.dev/v1/query",
+  "body_contains": "\"evil\"",
+  "status": 200,
+  "body_file": "osv-evil.json"
+ },
+ {
+  "method": "GET",
+  "url": "https://pypi.org/simple/empty/",
+  "status": 200,
+  "body_file": "empty.json"
+ },
+ {
+  "method": "POST",
+  "url": "https://api.osv.dev/v1/query",
+  "body_contains": "\"empty\"",
+  "status": 200,
+  "body": "{}"
+ },
+ {
+  "method": "GET",
+  "url": "https://pypi.org/simple/down/",
+  "status": 500,
+  "body_file": "down.json"
+ },
+ {
+  "method": "POST",
+  "url": "https://api.osv.dev/v1/query",
+  "body_contains": "\"down\"",
+  "status": 200,
+  "body": "{}"
+ },
+ {
+  "method": "GET",
+  "url": "https://pypi.org/simple/denied/",
+  "status": 403
+ },
+ {
+  "method": "POST",
+  "url": "https://api.osv.dev/v1/query",
+  "body_contains": "\"denied\"",
+  "status": 200,
+  "body": "{}"
+ },
+ {
+  "method": "GET",
+  "url": "https://pypi.org/simple/slow/",
+  "status": 200,
+  "error": "timeout"
+ },
+ {
+  "method": "POST",
+  "url": "https://api.osv.dev/v1/query",
+  "body_contains": "\"slow\"",
+  "status": 200,
+  "body": "{}"
+ },
+ {
+  "method": "GET",
+  "url": "https://pypi.org/simple/gone/",
+  "status": 404
+ },
+ {
+  "method": "POST",
+  "url": "https://api.osv.dev/v1/query",
+  "body_contains": "\"gone\"",
+  "status": 200,
+  "body": "{}"
+ },
+ {
+  "method": "GET",
+  "url": "https://pypi.org/simple/nofiles/",
+  "status": 200,
+  "body_file": "nofiles.json"
+ },
+ {
+  "method": "POST",
+  "url": "https://api.osv.dev/v1/query",
+  "body_contains": "\"nofiles\"",
+  "status": 200,
+  "body": "{}"
+ },
+ {
+  "method": "GET",
+  "url": "https://pypi.org/simple/nullfiles/",
+  "status": 200,
+  "body_file": "nullfiles.json"
+ },
+ {
+  "method": "POST",
+  "url": "https://api.osv.dev/v1/query",
+  "body_contains": "\"nullfiles\"",
+  "status": 200,
+  "body": "{}"
+ },
+ {
+  "method": "GET",
+  "url": "https://pypi.org/simple/nullhashes/",
+  "status": 200,
+  "body_file": "nullhashes.json"
+ },
+ {
+  "method": "POST",
+  "url": "https://api.osv.dev/v1/query",
+  "body_contains": "\"nullhashes\"",
+  "status": 200,
+  "body": "{}"
+ },
+ {
+  "method": "GET",
+  "url": "https://pypi.org/simple/baddate/",
+  "status": 200,
+  "body_file": "baddate.json"
+ },
+ {
+  "method": "POST",
+  "url": "https://api.osv.dev/v1/query",
+  "body_contains": "\"baddate\"",
+  "status": 200,
+  "body": "{}"
+ },
+ {
+  "method": "GET",
+  "url": "https://pypi.org/simple/html/",
+  "status": 200,
+  "body_file": "html.json"
+ },
+ {
+  "method": "POST",
+  "url": "https://api.osv.dev/v1/query",
+  "body_contains": "\"html\"",
+  "status": 200,
+  "body": "{}"
+ },
+ {
+  "method": "GET",
+  "url": "https://pypi.org/simple/paged/",
+  "status": 200,
+  "headers": {
+   "Link": "</simple/paged/?p=2>; rel=\"next\""
+  },
+  "body_file": "paged.json"
+ },
+ {
+  "method": "POST",
+  "url": "https://api.osv.dev/v1/query",
+  "body_contains": "\"paged\"",
+  "status": 200,
+  "body": "{}"
+ },
+ {
+  "method": "GET",
+  "url": "https://pypi.org/simple/noosv/",
+  "status": 200,
+  "body_file": "noosv.json"
+ },
+ {
+  "method": "POST",
+  "url": "https://api.osv.dev/v1/query",
+  "body_contains": "\"noosv\"",
+  "status": 500,
+  "body": "{}"
+ },
+ {
+  "method": "GET",
+  "url": "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json",
+  "status": 200,
+  "body_file": "../advisories/kev.json"
+ },
+ {
+  "method": "GET",
+  "url": "https://api.first.org/data/v1/epss?cve=CVE-2024-35195",
+  "status": 200,
+  "body": "{\"data\":[{\"cve\":\"CVE-2024-35195\",\"epss\":\"0.00123\"}]}"
+ }
+]

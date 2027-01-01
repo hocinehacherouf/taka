@@ -1,0 +1,28 @@
+namespace taka
+
+test "a proxy is an http address, with its password encoded" {
+    let .Some(p) = Proxy.parse("http://user:p%40ss@proxy.example:3128/") else { assert false
+        return }
+    assert p.host == "proxy.example" && p.port == 3128 && p.auth == .Some("Basic dXNlcjpwQHNz")
+    let .Some(p) = Proxy.parse("10.1.2.3") else { assert false
+        return }
+    assert p.host == "10.1.2.3" && p.port == 80 && p.auth.is_none()
+    // Not reached without one: that would go round the proxy.
+    for text in ["https://proxy.example", "socks5://proxy.example", "", "http://", "http://a b"] {
+        assert Proxy.parse(text).is_none()
+    }
+}
+
+test "the machine of the proxy is not asked for" {
+    for host in ["localhost", "LOCALHOST.", "a.localhost"] { assert is_localhost(host) }
+    for host in ["localhost.example", "notlocalhost", "a.b"] { assert !is_localhost(host) }
+}
+
+test "NO_PROXY names hosts exactly, by their end or by their start" {
+    let list = "localhost, .example.com,*.corp,10.*,[::1]"
+    for host in ["LOCALHOST", "a.example.com", "x.y.corp", "10.0.0.1", "::1"] { assert without_proxy(list, host) }
+    for host in ["example.com", "localhost.evil", "badexample.com", "110.0.0.1", "corp"] {
+        assert !without_proxy(list, host)
+    }
+    assert without_proxy("*", "any") && !without_proxy("", "any") && !without_proxy(",", "any")
+}

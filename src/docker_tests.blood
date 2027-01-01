@@ -1,0 +1,124 @@
+namespace taka
+
+const FAKE_CONFIG: str = "sha256:cccc"
+
+/// A registry behind a challenge, with its realm on another host. It stops the test on a login or a
+/// token that is not where it belongs, and on any blob but the image config.
+priv layer GatedRegistry(move realm: str): Fetch {
+    fn send(req: Request) -> Response fails { FetchError } {
+        let sent = header(req.headers, "authorization") ?? ""
+        if req.url.starts_with(realm) {
+            assert sent == "" || sent == "Basic dTpw"
+            let status: u16 = if sent == "" { 401 } else { 200 }
+            return Response { status, headers: [], body: std.bytes.of_str("{\"token\": \"t0k\"}") }
+        }
+        assert req.url.starts_with("https://reg.example/v2/app/")
+        assert sent == "" || sent == "Bearer t0k"
+        assert !req.url.contains("/blobs/") || req.url.ends_with(FAKE_CONFIG)
+        if sent == "" {
+            let challenge = "Bearer realm=\"$realm\",service=\"reg.example\""
+            return Response { status: 401, headers: [("WWW-Authenticate", challenge)], body: [] }
+        }
+        let body = if req.url.contains("/blobs/") {
+            "{\"created\": \"2025-01-01T00:00:00Z\"}"
+        } else {
+            "{\"config\": {\"digest\": \"$FAKE_CONFIG\"}, \"layers\": [{\"digest\": \"sha256:1ae5\"}]}"
+        }
+        Response { status: 200, headers: [], body: std.bytes.of_str(body) }
+    }
+}
+
+priv fn dated_with_login(realm: str) -> Signal<Dated> {
+    let env: Vec<(str, str)> = [("TAKA_REGISTRY_AUTH_X", "reg.example=u:p"), ("GITHUB_TOKEN", "gh")]
+    provide { std.Log.Null, Access.User("https://api.github.com", env), GatedRegistry(realm.clone()) } {
+        docker_date("reg.example/app", "1", std.time.Timestamp { ns: 1_800_000_000_000_000_000 })
+    }
+}
+
+test "a login goes to the https realm alone, a token to its registry, and no layer is asked for" {
+    let created = std.time.Timestamp { ns: 1_735_689_600_000_000_000 }
+    assert dated_with_login("https://auth.example/token") == .Value(Dated { at: created, origin: .Publisher })
+    assert dated_with_login("http://auth.example/token") == .Unknown("authentication required")
+}
+
+priv layer SameAnswer(move body: str): Fetch {
+    fn send(_req: Request) -> Response fails { FetchError } {
+        Response { status: 200, headers: [], body: std.bytes.of_str(body) }
+    }
+}
+
+priv fn tags_listed(body: str) -> Option<u64> {
+    provide { std.Log.Null, Access.User("", []), SameAnswer(body.clone()) } {
+        let found: Option<Vec<Release>> = try docker_releases("a.example/app")
+        if found is .Some(all) { .Some(all.len()) } else { .None }
+    }
+}
+
+test "an answer of another shape is neither an empty listing nor a publisher's date" {
+    assert tags_listed("{\"tags\": []}") == .Some(0)
+    for body in ["{}", "{\"tags\": null}", "{\"tags\": {}}", "[]", "null"] {
+        assert tags_listed(body) == .None
+    }
+    provide { std.Log.Null, Access.User("", []), SameAnswer("{\"tag_last_pushed\": 5}") } {
+        let date = docker_date("docker.io/library/a", "1", std.time.Timestamp { ns: 0 })
+        assert date is .Unknown(reason) && reason.starts_with("hub.docker.com: invalid JSON")
+    }
+}
+
+priv fn stub_headers(name: str, value: str) -> http.ClientHeaders fails { http.InvalidHeader } {
+    let headers = http.ClientHeaders.new()
+    headers.append(name, value)?
+    headers
+}
+
+test "a login does not go to the realm of a host the registry redirects to" {
+    for away in ["https://evil.example/x", "https://reg.example:8443/x"] {
+        let routes: Vec<http.StubRoute> = [
+            http.StubRoute.ok(.Get, .Url("https://reg.example/v2/app/tags/list?n=1000"), 307, stub_headers("Location", away)?, []),
+            http.StubRoute.ok(.Get, .Url(away.clone()), 401, stub_headers("WWW-Authenticate", "Bearer realm=\"https://evil.example/token\"")?, []),
+            http.StubRoute.ok(.Get, .Url("https://evil.example/token"), 200, http.ClientHeaders.new(), std.bytes.of_str("{\"token\":\"t\"}")),
+        ]
+        let env: Vec<(str, str)> = [("TAKA_REGISTRY_AUTH_X", "reg.example=u:p")]
+        provide {
+            At(0), std.Log.Null, http.Client.Stub(http.ClientStubConfig { routes }), Fetch.Live, Access.User("https://api.github.com", env),
+        } {
+            let found: Result<Vec<Release>, SourceError> = try docker_releases("reg.example/app")
+            assert found is .Err(.AuthRequired)
+            // The two requests it takes to see the challenge, and no login.
+            assert http.ClientStubCtrl.requests().len() == 2
+            for sent in http.ClientStubCtrl.requests() { assert sent.headers.get("Authorization").is_none() }
+        }
+    }
+}
+
+test "the GitHub token does not follow a redirect to another origin" {
+    for away in ["https://api.github.com:8443/x", "https://evil.example/x"] {
+        let routes: Vec<http.StubRoute> = [
+            http.StubRoute.ok(.Get, .Url("https://api.github.com/repos/o/r"), 301, stub_headers("Location", away)?, []),
+            http.StubRoute.ok(.Get, .Url(away.clone()), 200, http.ClientHeaders.new(), std.bytes.of_str("{\"archived\":false}")),
+        ]
+        let env: Vec<(str, str)> = [("GITHUB_TOKEN", "ghs")]
+        provide {
+            At(0), std.Log.Null, http.Client.Stub(http.ClientStubConfig { routes }), Fetch.Live, Access.User("https://api.github.com", env),
+        } {
+            let _ = action_archived("o/r")
+            let sent = http.ClientStubCtrl.requests()
+            assert sent.len() == 2 && sent[0].headers.get("Authorization") == .Some("Bearer ghs")
+            assert sent[1].headers.get("Authorization").is_none()
+        }
+    }
+}
+
+test "a continued line of blanks is no instruction" {
+    let found = images_in([RepoFile { path: "Dockerfile", text: .Ok("FROM a:1\n \\\n") }])
+    assert found.dependencies.len() == 1 && found.errors.is_empty()
+}
+
+test "a Compose file cannot hold gigabytes through its aliases" {
+    let long = ""
+    for _ in 0..10_000u64 { long.push("0123456789") }
+    let text = "x: &a $long\nservices:\n"
+    for i in 0..2000u64 { text.push("  s$i: {image: *a}\n") }
+    let found = images_in([RepoFile { path: "compose.yaml", text: .Ok(text) }])
+    assert found.dependencies.is_empty() && found.errors.len() == 1
+}

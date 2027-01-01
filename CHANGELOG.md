@@ -8,6 +8,20 @@ Each breaking change is listed here.
 Scan and plan without changing any file, then apply a plan. The first release: the entries below
 follow the order the work was done in, the latest first.
 
+- taka is written in Blood instead of Rust. The commands, the configuration, the JSON report and the
+  plan file are the same. What changes:
+  - there is no build for macOS on x86-64, for which Blood has no compiler, and no crate;
+  - the root certificates are those of the system, no longer a list inside the binary;
+  - a proxy is an HTTP one: `https://` proxies are refused;
+  - registries on private addresses are not reached;
+  - a name that one declaration takes from elsewhere is no longer sent for the others that no lock
+    file speaks for (`source-not-assessed`);
+  - the `dev-dependencies` of `[tool.uv]` are read, and pip's abbreviated index options seen;
+  - the locked package that several lock files or manifests share is given to the first by path: it
+    was the first on the disk, so the report changed from one system to the next;
+  - `apply` looks at the files again just before it writes, and refuses what changed while it ran;
+  - a `Cargo.lock` with a source longer than 1,024 bytes is not written;
+  - the messages for a file that cannot be parsed have other words.
 - `plan` proposes, and `plan` and `apply` write, the fix of a vulnerable transitive crates.io
   package of a Cargo lock file: a version of its own semver range that leaves fewer advisories, the
   lowest of those that leave the fewest. The direct updates come first. `apply` now accepts a

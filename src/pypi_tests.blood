@@ -1,0 +1,46 @@
+namespace taka
+
+test "a list of files over the 8 MiB of other answers is still read" {
+    let padding = std.text.repeat(" ", 9_000_000)
+    let body = "{\"files\": [{\"filename\": \"a-1.0.tar.gz\"}]$padding}"
+    provide { OneAnswer(200, body.clone()) } {
+        let found: Option<Vec<Release>> = try python_releases("a")
+        assert found is .Some(all) && all.len() == 1
+    }
+}
+
+test "what a requirements file installs and taka does not read may name an index" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/p")?
+        std.sys.write_text("/p/requirements.txt", "a==1\n")?
+        assert python_routed("/p", "requests").is_none()
+        // Even a lock file that is there.
+        std.sys.write_text("/p/uv.lock", "version = 1\n")?
+        std.sys.write_text("/p/requirements.txt", "-r uv.lock\n")?
+        assert python_routed("/p", "requests").is_some()
+    }
+}
+
+test "each way pip and uv have to take a name elsewhere" {
+    for (file, text, routed) in [
+        ("requirements.txt", "--index https://x", true), ("requirements.txt", "--extra-index=https://x", true),
+        ("requirements.txt", "--req https://x/r.txt", true), ("requirements.txt", "--edit git+https://x/requests", true),
+        ("requirements.txt", "--pre\n--no-binary :all:\n--require-hashes\na==1", false),
+        ("pyproject.toml", "[tool.uv]\noverride-dependencies = ['requests @ https://x/r.whl']", true),
+        ("pyproject.toml", "[tool.uv]\ndev-dependencies = ['requests @ https://x/r.whl']", true),
+        ("pyproject.toml", "[tool.uv]\ndev-dependencies = ['requests>=2']", false),
+        ("uv.toml", "constraint-dependencies = ['requests @ https://x/r.whl']", true),
+        ("uv.toml", "constraint-dependencies = ['requests>=2']", false),
+    ] {
+        provide { std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("/p")?
+            std.sys.write_text("/p/$file", text)?
+            assert python_routed("/p", "requests").is_some() == routed
+        }
+    }
+}
+
+test "a path no project has is not followed" {
+    assert py_inside("", "${std.text.repeat("a/", 200)}x.txt").is_none()
+    assert py_inside("", "a/../b.txt") == .Some("b.txt")
+}

@@ -1,0 +1,205 @@
+/// A YAML document that knows the line of each of its values.
+namespace taka
+
+pub struct Yaml {
+    priv text: str
+    priv doc: yaml.Doc
+    /// Four buffers as long as the text: together, the bytes at `i` are the line of byte `i`.
+    priv lines: Vec<Vec<u8>>
+    priv last_line: u64
+}
+
+/// What is wrong, and on which line. Line 0 when it is not known.
+@derive(Eq, Show)
+pub struct YamlError {
+    line: u64
+    message: str
+}
+
+/// The first document of `text`. Bounds nesting, aliases and size: the file is not trusted.
+pub fn Yaml.parse(move text: str) -> Yaml fails { YamlError } { Yaml.read(move text, .Single)? }
+
+/// Every document of `text`.
+pub fn Yaml.parse_all(move text: str) -> Yaml fails { YamlError } { Yaml.read(move text, .Stream)? }
+
+priv fn Yaml.read(move text: str, documents: yaml.Documents) -> Yaml fails { YamlError } {
+    let doc = yaml.Doc.new()
+    let scratch = yaml.ParseScratch.new()
+    let options = yaml.Options { allow_duplicate_keys: false, validate_aliases: true, documents }
+    doc.parse_view_into(text, mut scratch, options) catch {
+        yaml.Error { line, msg, .. } => fail YamlError { line, message: "$msg at line $line" }
+    }
+    // Only an anchor can make a file hold more than it is long.
+    if text.contains("&") { expands(doc, text)? }
+    let lines = lines_of(text)
+    let last_line = text.split("\n").len()
+    Yaml { text, doc, lines, last_line }
+}
+
+/// The most a file holds once its aliases are written out: values beside its own, and bytes of text.
+const MAX_YAML_VALUES: u64 = 1_000_000
+const MAX_YAML_BYTES: u64 = 64 * 1024 * 1024
+
+/// Refuses a document whose aliases make it too large to walk.
+pub fn expands(doc: yaml.Doc, text: [u8]) fails { YamlError } {
+    let values: u64 = 0
+    let bytes: u64 = 0
+    let pending: Vec<yaml.NodeId> = []
+    for i in 0..doc.doc_count() {
+        if doc.doc_root(i) is .Some(root) { pending.push(root) }
+    }
+    while !pending.is_empty() {
+        let at = pending[pending.len() - 1]
+        pending.truncate(pending.len() - 1)
+        let .Some(id) = doc.resolve(at) else { continue }
+        values += 1
+        if doc.kind(id) is .Scalar {
+            bytes += if doc.as_bytes_with(text, id) is .Some(raw) { raw.len() } else { 0 }
+        } else {
+            let child = doc.first_child(id)
+            while child is .Some(one) {
+                pending.push(one)
+                child = doc.next_child(id, one)
+            }
+        }
+        if values + pending.len() > MAX_YAML_VALUES + text.len() || bytes > MAX_YAML_BYTES {
+            fail YamlError { line: 0, message: "aliases expand to too much" }
+        }
+    }
+}
+
+priv fn lines_of(bytes: [u8]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    for shift in [0u32, 8, 16, 24] {
+        let one = Vec.with_capacity<u8>(bytes.len())
+        let line: u64 = 1
+        for b in bytes {
+            one.push(((line >> shift) & 0xff).to_u8())
+            if b == '\n' { line += 1 }
+        }
+        out.push(move one)
+    }
+    out
+}
+
+pub fn Yaml.root(y: Yaml) -> Option<yaml.NodeId> {
+    y.doc.resolve(y.doc.doc_root(0)?)
+}
+
+/// The value of each document that is not empty.
+pub fn Yaml.roots(y: Yaml) -> Vec<yaml.NodeId> {
+    let found: Vec<yaml.NodeId> = []
+    for i in 0..y.doc.doc_count() {
+        if y.doc.doc_root(i) is .Some(top) && y.doc.resolve(top) is .Some(root) && !y.is_null(root) { found.push(root) }
+    }
+    found
+}
+
+pub fn Yaml.kind(y: Yaml, id: yaml.NodeId) -> yaml.NodeKind { y.doc.kind(id) }
+
+pub fn Yaml.style(y: Yaml, id: yaml.NodeId) -> yaml.ScalarStyle { y.doc.scalar_style(id) }
+
+/// As written, `!!str`, or as it expands.
+pub fn Yaml.tag(y: Yaml, id: yaml.NodeId) -> Option<str> {
+    let raw = y.doc.tag_with(y.text, id)?
+    let text = std.text.from_utf8_slice(raw) catch { std.Malformed { .. } => return .None }
+    .Some(text)
+}
+
+pub fn Yaml.is_null(y: Yaml, id: yaml.NodeId) -> bool { y.doc.is_null_with(y.text, id) }
+
+pub fn Yaml.as_bool(y: Yaml, id: yaml.NodeId) -> Option<bool> {
+    y.doc.as_bool_with(y.text, id)
+}
+
+pub fn Yaml.as_str(y: Yaml, id: yaml.NodeId) -> Option<str> {
+    if y.is_null(id) { return .None }
+    y.doc.as_str_with(y.text, id)
+}
+
+/// The 1-based line of a scalar. `.None` for an empty one, and for one whose text is not in the
+/// file as it reads, such as a quoted one with an escape.
+///
+/// shortcut: the parser keeps its offsets to itself, but reads any buffer as long as the text, so
+/// that one which holds lines answers with the line. Use its offsets once it gives them.
+pub fn Yaml.line(y: Yaml, id: yaml.NodeId) -> Option<u64> {
+    let raw = y.doc.as_bytes_with(y.text, id)?
+    if raw.is_empty() { return .None }
+    let line: u64 = 0
+    for i in 0..4u64 {
+        let got = y.doc.as_bytes_with(y.lines[3 - i], id)?
+        line = line * 256 + got[0].to_u64()
+    }
+    // What the parser decoded apart is not read from the buffers: each gives the same byte.
+    if line == 0 || line > y.last_line { .None } else { .Some(line) }
+}
+
+/// The keys and values of a map, aliases followed.
+pub fn Yaml.pairs(y: Yaml, id: yaml.NodeId) -> Vec<(yaml.NodeId, yaml.NodeId)> {
+    let out: Vec<(yaml.NodeId, yaml.NodeId)> = []
+    let at = y.doc.first_child(id)
+    while at is .Some(key) {
+        let .Some(value) = y.doc.next_child(id, key) else { break }
+        if y.doc.resolve(value) is .Some(target) { out.push((y.doc.resolve(key) ?? key, target)) }
+        at = y.doc.next_child(id, value)
+    }
+    out
+}
+
+pub fn Yaml.items(y: Yaml, id: yaml.NodeId) -> Vec<yaml.NodeId> {
+    let out: Vec<yaml.NodeId> = []
+    let at = y.doc.first_child(id)
+    while at is .Some(item) {
+        if y.doc.resolve(item) is .Some(target) { out.push(target) }
+        at = y.doc.next_child(id, item)
+    }
+    out
+}
+
+test "every value has its line" {
+    let y = Yaml.parse("a: 1\nb:\n  - x\n  - 'y z'\n  - \"q\\n\"\nc: &k v\nd: *k\n")?
+    let pairs = y.pairs(y.root() ?? yaml.NodeId { idx: 0 })
+    assert [y.line(k.0) ?? 0 for k in pairs] == [1, 2, 6, 7]
+    let items = y.items(pairs[1].1)
+    assert y.line(items[0]) == .Some(3) && y.line(items[1]) == .Some(4) && y.line(items[2]) == .None
+    assert y.as_str(pairs[3].1) == .Some("v")
+}
+
+const MAX_MERGES: u64 = 10_000
+
+/// The keys and values of a map, with those its `<<` brings in and does not have itself. Anything else
+/// than a map is refused.
+pub fn Yaml.fields(y: Yaml, id: yaml.NodeId) -> Vec<(yaml.NodeId, yaml.NodeId)> fails { YamlError } {
+    let out: Vec<(yaml.NodeId, yaml.NodeId)> = []
+    let seen: std.BTreeSet<str> = std.BTreeSet.new()
+    // A stack: what a merged map brings in itself comes before the next one of the list.
+    let pending: Vec<yaml.NodeId> = [id]
+    let read: u64 = 0
+    while !pending.is_empty() {
+        // What an alias brings in can bring in more, over and over.
+        if read > MAX_MERGES { fail YamlError { line: 0, message: "too many merge keys" } }
+        read += 1
+        let map = pending[pending.len() - 1]
+        pending.truncate(pending.len() - 1)
+        if !(y.kind(map) is .Map) {
+            let line = y.line(map) ?? 0
+            fail YamlError { line, message: "line $line: expected a map" }
+        }
+        let merged: Vec<yaml.NodeId> = []
+        for (key, value) in y.pairs(map) {
+            let name = y.as_str(key) ?? ""
+            if name != "<<" {
+                if name.is_empty() || seen.insert(name) { out.push((key, value)) }
+            } else if y.kind(value) is .Map {
+                merged.push(value)
+            } else if y.kind(value) is .Seq {
+                for one in y.items(value) { merged.push(one) }
+            } else if !y.is_null(value) {
+                let line = y.line(value) ?? y.line(key) ?? 0
+                fail YamlError { line, message: "line $line: expected a map" }
+            }
+        }
+        for i in 0..merged.len() { pending.push(merged[merged.len() - 1 - i]) }
+    }
+    out
+}

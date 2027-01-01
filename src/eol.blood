@@ -1,0 +1,65 @@
+/// endoflife.date: whether a release line still gets fixes.
+namespace taka
+
+const EOL_TTL: u64 = 86_400
+
+/// Docker Hub official image name to endoflife.date product: `presets/eol-map.yaml`.
+const EOL_MAP: str = r#"# Docker Hub official image name to endoflife.date product.
+nginx: nginx
+node: nodejs
+python: python
+postgres: postgresql
+redis: redis
+alpine: alpine-linux
+debian: debian
+ubuntu: ubuntu
+golang: go
+php: php
+ruby: ruby
+mysql: mysql
+mariadb: mariadb
+mongo: mongodb
+"#
+
+/// The product of a Docker Hub official image.
+pub fn eol_product(image: str) -> Option<str> {
+    for line in EOL_MAP.split("\n") {
+        let parts = line.split(": ")
+        if parts.len() == 2 && parts[0] == image { return .Some(parts[1].clone()) }
+    }
+    .None
+}
+
+/// Whether the release line of `parts` is past its end of life; `.None` when endoflife.date lists no
+/// such line.
+pub fn eol_cycle(product: str, parts: [u64], now: std.time.Timestamp) -> Option<bool>
+    needs { Fetch }
+    fails { SourceError }
+{
+    let answer = ask_json<std.json.Value>(Request { url: "https://endoflife.date/api/$product.json", ttl: EOL_TTL })?
+    let unusable = "endoflife.date: unusable $product data"
+    let .List(cycles) = answer else { fail .Unexpected(unusable) }
+    // `24.04` is the parts 24 and 4, compared as numbers. Two parts before one.
+    for n in [2u64, 1] {
+        if parts.len() < n { continue }
+        for i in 0..cycles.len() {
+            let cycle = cycles[i].clone()
+            let .Some(name) = cycle.get_view("cycle") else { continue }
+            let .Str(text) = name else { continue }
+            let .Some(tag) = Tag.parse(text) else { continue }
+            if tag.parts != parts[..n].to_vec() { continue }
+            let .Some(eol) = cycle.get_view("eol") else { fail .Unexpected(unusable) }
+            match eol {
+                .Bool(ended) => return .Some(ended)
+                .Str(date) => {
+                    let at = std.time.parse_rfc3339("${date}T00:00:00Z") catch {
+                        std.Malformed { .. } => fail .Unexpected(unusable)
+                    }
+                    return .Some(at.ns <= now.ns)
+                }
+                _ => fail .Unexpected(unusable)
+            }
+        }
+    }
+    .None
+}

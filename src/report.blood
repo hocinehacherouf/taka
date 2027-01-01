@@ -1,0 +1,402 @@
+/// The result every renderer reads, and its JSON form.
+namespace taka
+
+/// Changes only when the JSON report breaks its readers.
+pub const SCHEMA_VERSION: u64 = 1
+
+pub struct Report {
+    pub command: str
+    pub generated_at: std.time.Timestamp
+    pub dependencies: Vec<DependencyReport>
+    pub errors: Vec<ReportError>
+    /// For each lock file that an update can be written to, the manifests it answers for. Not shown.
+    pub manifests: std.BTreeMap<str, Vec<str>> = std.BTreeMap.new()
+    /// The versions that updates bring into a lock file beside their own, each as `check` judges it.
+    pub entering: Vec<DependencyReport> = []
+    /// Only `plan` writes one.
+    pub plan: Option<Plan> = .None
+}
+
+pub struct DependencyReport {
+    pub dependency: Dependency
+    pub exact_version: Option<str>
+    pub release_date: Signal<Dated>
+    pub facts: Map<Key, Fact>
+    pub finding: Verdict
+    /// Whether to adopt the dependency at all. Only `check` answers.
+    pub adoption: Option<Verdict>
+    /// Those that affect the version in use.
+    pub advisories: Vec<Advisory>
+    /// `.None` when the versions could not be listed.
+    pub newest: Option<str>
+    pub proposal: Option<Proposal> = .None
+    /// The newest candidate, when it is not the proposal. For a transitive package, the version that leaves
+    /// the fewest advisories, when that is fewer than the proposal.
+    pub held_back: Option<Proposal> = .None
+    /// The newest version newer than the proposal that the project's Rust is too old for. For a transitive
+    /// package, the one that leaves the fewest advisories.
+    pub newer_rust: Option<NewerRust> = .None
+    /// Why no update is proposed for a vulnerable transitive package.
+    pub unfixed: Option<str> = .None
+    pub candidates_capped: bool = false
+    /// No source but the advisories was asked: a transitive package.
+    pub advisories_only: bool = false
+    /// How many years behind the newest version, when both are dated.
+    pub libyears: Option<f64>
+}
+
+pub struct Proposal {
+    pub version: str
+    pub pin: Signal<str>
+    pub update_type: UpdateType
+    pub facts: Map<Key, Fact>
+    pub verdict: Verdict
+    /// The day when a `wait` verdict ends.
+    pub eligible_on: Option<str>
+    /// Ids of the advisories that affect what is in use and not this version.
+    pub fixes: Vec<str>
+}
+
+/// A version left out of the candidates: `--accept` cannot select it.
+pub struct NewerRust {
+    pub version: str
+    /// The Rust it needs, and the one declared.
+    pub reason: str
+    /// What the rules say of it otherwise.
+    pub verdict: Verdict
+    /// Ids of the advisories that it fixes and the proposal, if any, does not.
+    pub fixes: Vec<str>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ReportError {
+    /// A file path, a dependency name or a source name.
+    pub scope: str
+    pub message: str
+}
+
+/// The stricter of the finding and the adoption verdict; the finding when they tie.
+pub fn DependencyReport.verdict(r: DependencyReport) -> Verdict {
+    if r.adoption is .Some(adoption) && adoption.action > r.finding.action {
+        adoption.clone()
+    } else {
+        r.finding.clone()
+    }
+}
+
+/// The facts for which `wanted` holds, by name.
+pub fn facts_that(facts: Map<Key, Fact>, wanted: Fact -> bool) -> Vec<str> {
+    let found: Vec<str> = []
+    for key in facts.keys_view() {
+        if facts.get_cloned(key) is .Some(fact) && wanted(fact) { found.push(key.name()) }
+    }
+    found.sort()
+    found
+}
+
+// One function per object of the format, its keys in the order they are written.
+
+pub fn Report.json(r: Report) -> str {
+    let o = std.json.object()
+    o.push("schema_version", std.json.Value.from_u64(SCHEMA_VERSION))
+    o.push("command", .Str(r.command.clone()))
+    o.push("generated_at", time_json(r.generated_at))
+    o.push("summary", r.summary_json())
+    let dependencies: Vec<std.json.Value> = []
+    for d in r.dependencies { dependencies.push(d.json()) }
+    o.push("dependencies", list_json(move dependencies))
+    if !r.entering.is_empty() {
+        let entering: Vec<std.json.Value> = []
+        for d in r.entering { entering.push(d.json()) }
+        o.push("entering", list_json(move entering))
+    }
+    let errors: Vec<std.json.Value> = []
+    for e in r.errors {
+        let one = std.json.object()
+        one.push("scope", .Str(e.scope.clone()))
+        one.push("message", .Str(e.message.clone()))
+        errors.push(one.finish())
+    }
+    o.push("errors", list_json(move errors))
+    if r.plan is .Some(plan) {
+        let value = std.json.decode<std.json.Value>(std.json.encode(plan)) catch { _ => std.json.Value.Null }
+        o.push("plan", value)
+    }
+    "${escape_hidden(pretty_json(o.finish()))}\n"
+}
+
+/// The totals of a report.
+pub struct Summary {
+    pub unresolved: u64
+    /// How many of each, from the mildest. None is left out.
+    pub findings: Vec<(Action, u64)>
+    /// Verdicts on the proposals and on what was held back.
+    pub proposals: Vec<(Action, u64)>
+    /// `<ecosystem>: <fact>`, once each.
+    pub not_assessed: Vec<str>
+    pub libyears: Vec<(Ecosystem, f64)>
+    pub libyears_total: f64
+    /// Dependencies left out of the libyears for want of a date.
+    pub undated: u64
+    pub advisories_only: u64
+}
+
+pub fn Report.summary(r: Report) -> Summary {
+    let not_assessed: Vec<str> = []
+    for d in r.dependencies {
+        for key in (facts_that(d.facts) { f => f is .NotAssessed }) { not_assessed.push("${d.dependency.ecosystem.name()}: $key") }
+    }
+    not_assessed.sort()
+    not_assessed.dedup()
+    let findings: Vec<(Action, u64)> = []
+    let proposals: Vec<(Action, u64)> = []
+    for action in ACTIONS {
+        let n = r.dependencies.count { d => d.finding.action == action }
+        if n > 0 { findings.push((action, n)) }
+        let shown = r.dependencies.count { d => d.proposal is .Some(p) && p.verdict.action == action }
+        shown += r.dependencies.count { d => d.held_back is .Some(p) && p.verdict.action == action }
+        if shown > 0 { proposals.push((action, shown)) }
+    }
+    let total = 0.0
+    let libyears: Vec<(Ecosystem, f64)> = []
+    for e in ECOSYSTEMS {
+        let years: Vec<f64> = []
+        for d in r.dependencies {
+            if d.dependency.ecosystem == e && d.libyears is .Some(one) { years.push(one) }
+        }
+        let sum = 0.0
+        for one in years { sum += one }
+        total += sum
+        if !years.is_empty() { libyears.push((e, two_decimals(sum))) }
+    }
+    Summary {
+        unresolved: r.dependencies.count { d => d.dependency.unresolved }, findings, proposals, not_assessed, libyears,
+        libyears_total: two_decimals(total), undated: r.dependencies.count { d => d.libyears.is_none() },
+        advisories_only: r.dependencies.count { d => d.advisories_only },
+    }
+}
+
+priv fn Report.summary_json(r: Report) -> std.json.Value {
+    let sums = r.summary()
+    let findings = std.json.object()
+    for (action, n) in sums.findings { findings.push(action.name(), std.json.Value.from_u64(n)) }
+    let proposals = std.json.object()
+    for (action, n) in sums.proposals { proposals.push(action.name(), std.json.Value.from_u64(n)) }
+    let libyears = std.json.object()
+    for (e, years) in sums.libyears { libyears.push(e.name(), std.json.Value.from_f64(years)) }
+    let o = std.json.object()
+    o.push("dependencies", std.json.Value.from_u64(r.dependencies.len()))
+    o.push("unresolved", std.json.Value.from_u64(sums.unresolved))
+    o.push("findings", findings.finish())
+    o.push("proposals", proposals.finish())
+    o.push("not_assessed", strings_json(sums.not_assessed))
+    o.push("libyears", libyears.finish())
+    o.push("libyears_total", std.json.Value.from_f64(sums.libyears_total))
+    o.push("undated", std.json.Value.from_u64(sums.undated))
+    o.push("advisories_only", std.json.Value.from_u64(sums.advisories_only))
+    o.finish()
+}
+
+priv fn DependencyReport.json(d: DependencyReport) -> std.json.Value {
+    let advisories: Vec<std.json.Value> = []
+    for a in d.advisories { advisories.push(a.json()) }
+    let o = std.json.object()
+    o.push("dependency", d.dependency.json())
+    o.push("exact_version", text_json(d.exact_version))
+    o.push("release_date", date_json(d.release_date))
+    o.push("facts", facts_json(d.facts))
+    o.push("finding", d.finding.json())
+    o.push("adoption", match d.adoption {
+        .Some(v) => v.json()
+        .None => .Null
+    })
+    o.push("advisories", list_json(move advisories))
+    o.push("newest", text_json(d.newest))
+    for (key, one) in [("proposal", d.proposal.clone()), ("held_back", d.held_back.clone())] {
+        o.push(key, match one {
+            .Some(p) => p.json()
+            .None => .Null
+        })
+    }
+    if d.newer_rust is .Some(newer) {
+        let one = std.json.object()
+        one.push("version", .Str(newer.version.clone()))
+        one.push("reason", .Str(newer.reason.clone()))
+        one.push("verdict", newer.verdict.json())
+        one.push("fixes", strings_json(newer.fixes))
+        o.push("newer_rust", one.finish())
+    }
+    if d.unfixed is .Some(why) { o.push("unfixed", .Str(why.clone())) }
+    o.push("candidates_capped", .Bool(d.candidates_capped))
+    o.finish()
+}
+
+priv fn Proposal.json(p: Proposal) -> std.json.Value {
+    let o = std.json.object()
+    o.push("version", .Str(p.version.clone()))
+    o.push("pin", match p.pin {
+        .Value(pin) => state_json("value", "value", .Str(pin.clone()))
+        .Unknown(reason) => state_json("unknown", "reason", .Str(reason.clone()))
+        .NotApplicable => state_json("not_applicable", "", .Null)
+        .NotAssessed => state_json("not_assessed", "", .Null)
+    })
+    o.push("update_type", .Str(p.update_type.name()))
+    o.push("facts", facts_json(p.facts))
+    o.push("verdict", p.verdict.json())
+    o.push("eligible_on", text_json(p.eligible_on))
+    o.push("fixes", strings_json(p.fixes))
+    o.finish()
+}
+
+priv fn facts_json(facts: Map<Key, Fact>) -> std.json.Value {
+    let o = std.json.object()
+    for name in (facts_that(facts) { _f => true }) {
+        if Key.named(name) is .Some(key) && facts.get_cloned(key) is .Some(fact) { o.push(name, fact_json(fact)) }
+    }
+    o.finish()
+}
+
+priv fn Dependency.json(d: Dependency) -> std.json.Value {
+    let reference = std.json.object()
+    reference.push("version", text_json(d.version))
+    reference.push("pin", text_json(d.pin))
+    let source: Option<str> = match d.pin_source {
+        .Some(s) => .Some(s.name())
+        .None => .None
+    }
+    reference.push("pin_source", text_json(source))
+    reference.push("unresolved", .Bool(d.unresolved))
+    let o = std.json.object()
+    o.push("ecosystem", .Str(d.ecosystem.name()))
+    o.push("name", .Str(d.name.clone()))
+    o.push("reference", reference.finish())
+    o.push("location", match d.location {
+        .Some(at) => at.json()
+        .None => .Null
+    })
+    o.push("raw", .Str(d.raw.clone()))
+    o.push("transitive", .Bool(d.transitive))
+    if d.unresolved_reason is .Some(why) { o.push("unresolved_reason", .Str(why.clone())) }
+    if d.foreign is .Some(why) { o.push("foreign", .Str(why.clone())) }
+    if d.locked is .Some(entry) { o.push("locked", entry.json()) }
+    o.finish()
+}
+
+priv fn Location.json(at: Location) -> std.json.Value {
+    let o = std.json.object()
+    o.push("path", .Str(at.path.clone()))
+    o.push("line", std.json.Value.from_u64(at.line))
+    o.finish()
+}
+
+priv fn LockEntry.json(entry: LockEntry) -> std.json.Value {
+    let o = std.json.object()
+    o.push("at", entry.at.json())
+    match entry.declared {
+        .Ok(all) => {
+            let list: Vec<std.json.Value> = []
+            for one in all {
+                let declared = std.json.object()
+                declared.push("path", .Str(one.path.clone()))
+                declared.push("requirement", .Str(one.requirement.clone()))
+                list.push(declared.finish())
+            }
+            o.push("declared", list_json(move list))
+        }
+        .Err(why) => {
+            let unknown = std.json.object()
+            unknown.push("unknown", .Str(why.clone()))
+            o.push("declared", unknown.finish())
+        }
+    }
+    o.finish()
+}
+
+priv fn Advisory.json(a: Advisory) -> std.json.Value {
+    let o = std.json.object()
+    o.push("id", .Str(a.id.clone()))
+    o.push("aliases", strings_json(a.aliases))
+    o.push("summary", .Str(a.summary.clone()))
+    o.push("exploited", match a.exploited {
+        .Some(b) => .Bool(b)
+        .None => .Null
+    })
+    o.push("epss", match a.epss {
+        .Some(score) => std.json.Value.from_f64(score)
+        .None => .Null
+    })
+    o.push("fixed_in", strings_json(a.fixed_in()))
+    o.finish()
+}
+
+priv fn Verdict.json(v: Verdict) -> std.json.Value {
+    let o = std.json.object()
+    o.push("action", .Str(v.action.name()))
+    o.push("rule", .Str(v.rule.clone()))
+    o.push("origin", .Str(v.origin.clone()))
+    o.finish()
+}
+
+/// `{"state": ...}`, with a `value` or a `reason`.
+priv fn state_json(state: str, key: str, extra: std.json.Value) -> std.json.Value {
+    let o = std.json.object()
+    o.push("state", .Str(state.clone()))
+    if !key.is_empty() { o.push(key, extra) }
+    o.finish()
+}
+
+priv fn date_json(date: Signal<Dated>) -> std.json.Value {
+    match date {
+        .Value(dated) => {
+            let o = std.json.object()
+            o.push("at", time_json(dated.at))
+            o.push("origin", .Str(dated.origin.name()))
+            state_json("value", "value", o.finish())
+        }
+        .Unknown(reason) => state_json("unknown", "reason", .Str(reason.clone()))
+        .NotApplicable => state_json("not_applicable", "", .Null)
+        .NotAssessed => state_json("not_assessed", "", .Null)
+    }
+}
+
+priv fn fact_json(fact: Fact) -> std.json.Value {
+    match fact {
+        .Bool(b) => state_json("value", "value", .Bool(b))
+        .Count(n) => state_json("value", "value", std.json.Value.from_u64(n))
+        .Kind(kind) => state_json("value", "value", .Str(kind.name()))
+        .Age { days, origin } => {
+            let o = std.json.object()
+            o.push("days", std.json.Value.from_u64(days))
+            o.push("origin", .Str(origin.name()))
+            state_json("value", "value", o.finish())
+        }
+        .Unknown(reason) => state_json("unknown", "reason", .Str(reason.clone()))
+        .NotApplicable => state_json("not_applicable", "", .Null)
+        .NotAssessed => state_json("not_assessed", "", .Null)
+    }
+}
+
+priv fn time_json(at: std.time.Timestamp) -> std.json.Value {
+    .Str(std.time.format_rfc3339(at))
+}
+
+priv fn text_json(text: Option<str>) -> std.json.Value {
+    match text {
+        .Some(t) => .Str(t.clone())
+        .None => .Null
+    }
+}
+
+priv fn strings_json(all: [str]) -> std.json.Value {
+    let items: Vec<std.json.Value> = []
+    for s in all { items.push(.Str(s.clone())) }
+    list_json(move items)
+}
+
+priv fn list_json(move items: Vec<std.json.Value>) -> std.json.Value {
+    .List(items.items)
+}
+
+priv fn two_decimals(years: f64) -> f64 {
+    std.f64.round(years * 100.0) / 100.0
+}

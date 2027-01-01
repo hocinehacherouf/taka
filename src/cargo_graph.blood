@@ -1,0 +1,261 @@
+/// Whether cargo would keep a `Cargo.lock` as it is, by the manifests and the index alone.
+namespace taka
+
+/// What taka knows of a lock file.
+pub struct KnownCrates {
+    /// The members, every entry from crates.io, the new version, and what the search brings in.
+    pub packages: std.BTreeMap<CrateId, CratePackage>
+    pub patches: std.BTreeMap<str, Vec<CrateOrigin>>
+}
+
+/// What cargo finds of a package from the members.
+struct ReachedCrate {
+    asked: AskedFeatures = AskedFeatures {}
+    /// The packages it takes, each with the needs it is taken for, as places in those of the package.
+    takes: std.BTreeMap<CrateId, Vec<u64>> = std.BTreeMap.new()
+}
+
+/// A dependency that nothing in the entry of `by` fits, and the features asked of it.
+struct UnmetNeed {
+    by: CrateId
+    need: CrateNeed
+    features: Vec<str>
+}
+
+/// What cargo finds, and the first dependency not met.
+struct WalkedGraph {
+    found: std.BTreeMap<CrateId, ReachedCrate>
+    unmet: Option<UnmetNeed> = .None
+}
+
+/// Not from crates.io, and no manifest says what it needs.
+pub fn KnownCrates.fixed(k: KnownCrates, id: CrateId) -> bool { !id.listed() && !k.packages.contains(id) }
+
+/// The fixed packages of `g` and all they reach: what they need of it is not known, so it stays as it is.
+pub fn KnownCrates.cone(k: KnownCrates, g: CrateGraph) -> std.BTreeSet<CrateId> { g.reach_of() { id => k.fixed(id) } }
+
+priv fn KnownCrates.links(k: KnownCrates, id: CrateId) -> Option<str> {
+    if k.packages.get_view(id) is .Some(p) { p.links.clone() } else { .None }
+}
+
+priv fn silent_crate(id: CrateId) -> Refused { Refused { why: "nothing says what ${id.label()} needs" } }
+
+pub fn CrateNeed.fits(n: CrateNeed, id: CrateId, patches: std.BTreeMap<str, Vec<CrateOrigin>>) -> bool {
+    if id.name != n.name { return false }
+    if n.wants is .Some(wants) && !wants.matches(id.version) { return false }
+    if n.origin.is_of(id) { return true }
+    if !(n.origin is .CratesIo) { return false }
+    if patches.get_view(id.name) is .Some(origins) { origins.any { o => o.is_of(id) } } else { false }
+}
+
+/// Those of `among` that fit, in their order, all from one source.
+pub fn CrateNeed.fitting(n: CrateNeed, among: [CrateId], patches: std.BTreeMap<str, Vec<CrateOrigin>>) -> Vec<CrateId>
+    fails { Refused }
+{
+    let fit = [id.clone() for id in among if n.fits(id, patches)]
+    if (fit.any { id => id.source != fit[0].source }) {
+        fail Refused { why: "${n.name} is locked from two sources that fit" }
+    }
+    fit
+}
+
+/// What cargo finds, first in first out from the members. A fixed package is not opened.
+pub fn KnownCrates.walk(k: KnownCrates, g: CrateGraph) -> WalkedGraph fails { Refused } {
+    let walked = WalkedGraph { found: std.BTreeMap.new() }
+    let next: std.VecDeque<CrateId> = std.VecDeque.new()
+    // The members, with every feature.
+    for id in g.packages.keys_cloned() {
+        if id.source.is_some() || k.fixed(id) { continue }
+        let .Some(package) = k.packages.get_view(id) else { fail silent_crate(id) }
+        let one = ReachedCrate {}
+        for feature in package.features.keys_cloned() { let _ = one.asked.names.insert(feature.clone()) }
+        walked.found.insert(id.clone(), one)
+        next.push_back(id.clone())
+    }
+    while next.pop_front() is .Some(id) {
+        if k.fixed(id) { continue }
+        let .Some(entry) = g.packages.get_view(id) else { fail Refused { why: "an entry is not locked" } }
+        let .Some(package) = k.packages.get_view(id) else { fail silent_crate(id) }
+        let asked = if walked.found.get_view(id) is .Some(one) { one.asked.clone() } else { AskedFeatures {} }
+        let used = package.used(asked) catch { Refused { why } => fail Refused { why: "${id.label()} $why" } }
+        let among = entry.needs.to_vec_cloned()
+        let takes: std.BTreeMap<CrateId, Vec<u64>> = std.BTreeMap.new()
+        for (i, features) in used {
+            // The first is the lowest, which is the one cargo takes.
+            let fit = package.needs[i].fitting(among, k.patches)?
+            if fit.is_empty() {
+                if walked.unmet.is_none() {
+                    walked.unmet = .Some(UnmetNeed {
+                        by: id.clone(), need: package.needs[i].clone(), features: features.to_vec_cloned(),
+                    })
+                }
+                continue
+            }
+            let to = fit[0].clone()
+            let by = takes.remove(to) ?? []
+            by.push(i)
+            takes.insert(to.clone(), by)
+            let more = !walked.found.contains(to)
+            let one = walked.found.remove(to) ?? ReachedCrate {}
+            features.for_each { name => if one.asked.names.insert(name.clone()) { more = true } }
+            if package.needs[i].default && !one.asked.default {
+                one.asked.default = true
+                more = true
+            }
+            walked.found.insert(to.clone(), one)
+            if more { next.push_back(to) }
+        }
+        let one = walked.found.remove(id) ?? ReachedCrate {}
+        one.takes = takes
+        walked.found.insert(id.clone(), one)
+    }
+    walked
+}
+
+/// The needs for which `id` takes `to`, as places.
+priv fn taken_for(found: std.BTreeMap<CrateId, ReachedCrate>, id: CrateId, to: CrateId) -> Option<Vec<u64>> {
+    if found.get_view(id) is .Some(one) { one.takes.get_cloned(to) } else { .None }
+}
+
+/// What the walk finds, when `g` is a lock file that cargo would keep as far as taka can tell.
+pub fn KnownCrates.check(k: KnownCrates, g: CrateGraph) -> std.BTreeMap<CrateId, ReachedCrate> fails { Refused } {
+    let own = [id.clone() for id in k.packages.keys_cloned() if id.source.is_none()]
+    for id in own {
+        if !g.packages.contains(id) { fail Refused { why: "${id.label()} is not locked" } }
+    }
+    let ids = g.packages.keys_cloned()
+    for id in ids {
+        if k.fixed(id) { continue }
+        let .Some(package) = k.packages.get_view(id) else { fail silent_crate(id) }
+        if g.packages.get_view(id) is .Some(entry) && entry.checksum != package.checksum {
+            fail Refused { why: "the checksum of ${id.label()} is not that of the index" }
+        }
+    }
+    let patched = k.patches.keys_cloned()
+    for name in patched {
+        let origins = k.patches.get_cloned(name) ?? []
+        let named = [id.clone() for id in ids if id.name == name]
+        if !(origins.all { o => named.any { id => o.is_of(id) } }) {
+            fail Refused { why: "no package is locked for the patch of $name" }
+        }
+        // A path is locked without its address: two local packages of one name look the same.
+        let paths = origins.count { o => o is .Path }
+        if paths > 0 && (named.count { id => id.source.is_none() }) > paths {
+            fail Refused { why: "$name is patched by a path, and another local package has its name" }
+        }
+    }
+    let walked = k.walk(g)?
+    if walked.unmet is .Some(unmet) { fail unmet.need.unmet(unmet.by, "which its entry does not name") }
+    let found = walked.found.clone()
+    let cone = k.cone(g)
+    for id in ids {
+        if k.fixed(id) || !(found.contains(id) || cone.contains(id)) { continue }
+        let .Some(entry) = g.packages.get_view(id) else { continue }
+        let .Some(package) = k.packages.get_view(id) else { fail silent_crate(id) }
+        let other: Option<CrateId> = .None
+        entry.needs.for_each { to =>
+            if other.is_none() && taken_for(found, id, to).is_none() {
+                // In the cone, a fixed package may ask for the feature that takes it.
+                let may = cone.contains(id) && (package.needs.any { n => n.fits(to, k.patches) })
+                if !may { other = .Some(to.clone()) }
+            }
+        }
+        if other is .Some(to) {
+            fail Refused { why: "the dependencies of ${id.label()} are not those locked: it does not use ${to.label()}" }
+        }
+    }
+    for id in ids {
+        if !found.contains(id) && !cone.contains(id) { fail Refused { why: "nothing needs ${id.label()}" } }
+    }
+
+    let links: std.BTreeMap<str, CrateId> = std.BTreeMap.new()
+    for id in ids {
+        if k.links(id) is .Some(library) && links.replace(library.clone(), id.clone()) is .Some(other) {
+            fail Refused { why: "${other.label()} and ${id.label()} both link `$library`" }
+        }
+    }
+    let ranges: std.BTreeMap<(str, (u64, u64, u64), str), CrateId> = std.BTreeMap.new()
+    for id in ids {
+        let .Some(source) = id.source else { continue }
+        let place = (id.name.clone(), crate_range(id.version), cargo_without_commit(source))
+        if ranges.replace(place, id.clone()) is .Some(other) {
+            fail Refused { why: "${other.label()} and ${id.label()} are in one range" }
+        }
+    }
+    if k.cycle(g, found) is .Some(id) { fail Refused { why: "${id.label()} is in a cycle, or needed by one" } }
+    found
+}
+
+/// What is left once what nothing left takes, but for development, is taken away. Of an edge that the walk
+/// does not explain, only the lock file tells.
+priv fn KnownCrates.cycle(k: KnownCrates, g: CrateGraph, found: std.BTreeMap<CrateId, ReachedCrate>) -> Option<CrateId> {
+    let taken: std.BTreeMap<CrateId, Vec<CrateId>> = std.BTreeMap.new()
+    let takers: std.BTreeMap<CrateId, u64> = std.BTreeMap.new()
+    let ids = g.packages.keys_cloned()
+    for id in ids {
+        if !takers.contains(id) { takers.insert(id.clone(), 0) }
+        let all: Vec<CrateId> = []
+        if g.packages.get_view(id) is .Some(entry) {
+            entry.needs.for_each { to =>
+                let by = taken_for(found, id, to)
+                let counts = by.is_none()
+                if by is .Some(places) && k.packages.get_view(id) is .Some(p) { counts = places.any { i => !p.needs[i].dev } }
+                if counts { all.push(to.clone()) }
+            }
+        }
+        for to in all { takers.insert(to.clone(), (takers.get_cloned(to) ?? 0) + 1) }
+        taken.insert(id.clone(), all)
+    }
+    let free = [id.clone() for id in ids if takers.get_cloned(id) == .Some(0)]
+    while !free.is_empty() {
+        let id = free.pop() catch { _ => break }
+        let _ = takers.remove(id)
+        for to in taken.get_cloned(id) ?? [] {
+            let .Some(count) = takers.get_cloned(to) else { continue }
+            takers.insert(to.clone(), count - 1)
+            if count == 1 { free.push(to.clone()) }
+        }
+    }
+    let left = takers.keys_cloned()
+    if left.is_empty() { .None } else { .Some(left[0].clone()) }
+}
+
+/// Refused unless the fixed packages, and all they reach, are left as they were. Each side is a lock file
+/// and what `check` finds of it.
+pub fn KnownCrates.leaves(
+    k: KnownCrates, was: CrateGraph, before: std.BTreeMap<CrateId, ReachedCrate>, is_now: CrateGraph, after: std.BTreeMap<CrateId, ReachedCrate>,
+) fails { Refused } {
+    let cone = k.cone(was).to_vec_cloned()
+    if cone.is_empty() { return }
+    let reached = is_now.reach(after.keys_cloned())
+    for id in cone {
+        let label = id.label()
+        let old = before.get_cloned(id)
+        let new = after.get_cloned(id)
+        if k.fixed(id) {
+            if !reached.contains(id) { fail Refused { why: "$label would go" } }
+            let asked: Option<AskedFeatures> = if old is .Some(one) { .Some(one.asked.clone()) } else { .None }
+            let asks: Option<AskedFeatures> = if new is .Some(one) { .Some(one.asked.clone()) } else { .None }
+            if asked != asks { fail Refused { why: "other features are asked of $label" } }
+        }
+        if was.packages.get_cloned(id) != is_now.packages.get_cloned(id) {
+            fail Refused { why: "$label would change, and a package $NOT_CRATES_IO may need it" }
+        }
+        if old is .Some(one) {
+            for to in one.takes.keys_cloned() {
+                if taken_for(after, id, to).is_none() {
+                    fail Refused { why: "nothing shows any more that $label needs ${to.label()}" }
+                }
+            }
+        }
+    }
+    let linked: std.BTreeSet<str> = std.BTreeSet.new()
+    for id in was.packages.keys_cloned() {
+        if k.links(id) is .Some(library) { let _ = linked.insert(library.clone()) }
+    }
+    for id in is_now.packages.keys_cloned() {
+        if k.links(id) is .Some(library) && !linked.contains(library) {
+            fail Refused { why: "${id.label()} links `$library`, which a package $NOT_CRATES_IO may link too" }
+        }
+    }
+}

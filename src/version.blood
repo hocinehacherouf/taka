@@ -1,0 +1,111 @@
+/// How the versions of an ecosystem compare.
+namespace taka
+
+priv fn semver_of(text: str) -> Option<semver.Version> {
+    try semver.Version.parse(text)
+}
+
+/// Whether `text` is a version. Any text can be a tag.
+pub fn Ecosystem.reads(e: Ecosystem, text: str) -> bool {
+    match e {
+        .Cargo | .Npm => semver_of(text).is_some()
+        .Pypi => Pep440.parse(text).is_some()
+        .Docker | .GithubActions => true
+    }
+}
+
+/// `.None` when `a` or `b` is not a version.
+pub fn Ecosystem.compare(e: Ecosystem, a: str, b: str) -> Option<Ordering> {
+    match e {
+        // By precedence, which a build does not change.
+        .Cargo | .Npm => .Some(semver_of(a)?.cmp_precedence(semver_of(b)?))
+        .Pypi => .Some(Pep440.parse(a)?.cmp(Pep440.parse(b)?))
+        .Docker | .GithubActions => .Some(Tag.parse(a)?.parts.cmp(Tag.parse(b)?.parts))
+    }
+}
+
+/// A build of a version, such as `2.0.0+cpu`, has the flaws of that version.
+pub fn Ecosystem.without_build(e: Ecosystem, version: str) -> str {
+    match e {
+        .Cargo | .Npm | .Pypi => version.split("+")[0].clone()
+        .Docker | .GithubActions => version.clone()
+    }
+}
+
+/// Whether `version`, newer than `current`, can take its place. A pre-release only replaces another
+/// one, and a tag only one of its format.
+priv fn Ecosystem.can_follow(e: Ecosystem, current: str, version: str) -> bool {
+    match e {
+        .Cargo | .Npm => if semver_of(current) is .Some(from) && semver_of(version) is .Some(to) {
+            to.pre.is_empty() || !from.pre.is_empty()
+        } else {
+            false
+        }
+        .Pypi => if Pep440.parse(current) is .Some(from) && Pep440.parse(version) is .Some(to) {
+            !to.is_prerelease() || from.is_prerelease()
+        } else {
+            false
+        }
+        .Docker | .GithubActions => if Tag.parse(current) is .Some(from) && Tag.parse(version) is .Some(to) {
+            to.same_format(from) && to.date_like() == from.date_like()
+        } else {
+            false
+        }
+    }
+}
+
+/// Where in `releases` are those that can replace `current`, newest first. A withdrawn one replaces nothing.
+pub fn Ecosystem.candidates(e: Ecosystem, current: str, releases: [Release]) -> Vec<u64> {
+    let found: Vec<u64> = []
+    for i in 0..releases.len() {
+        let version = releases[i].version.clone()
+        if !releases[i].withdrawn && e.can_follow(current, version) && e.compare(version, current) is .Some(.Greater) {
+            found.push(i)
+        }
+    }
+    found.sort_by { a, b => e.compare(releases[b].version, releases[a].version) ?? .Equal }
+    found
+}
+
+/// Between two versions that `compare` reads.
+pub fn Ecosystem.update_type(e: Ecosystem, from: str, to: str) -> UpdateType {
+    if e.family(from) != e.family(to) { return .Major }
+    let (from, to) = (e.parts(from), e.parts(to))
+    // A missing part counts as zero.
+    for i in 0..2u64 {
+        if (from.get_cloned(i) ?? 0) != (to.get_cloned(i) ?? 0) { return if i == 0 { .Major } else { .Minor } }
+    }
+    .Patch
+}
+
+/// Whether `to` can take the place of `from` for what already admits `from`. A requirement such as
+/// `^1.0.0-alpha.1` admits the pre-releases of 1.0.0 alone.
+pub fn Ecosystem.in_range(e: Ecosystem, from: str, to: str) -> bool {
+    if (e is .Cargo | .Npm) && semver_of(from) is .Some(old) && semver_of(to) is .Some(new) {
+        let admitted = new.pre.is_empty() || (!old.pre.is_empty() && e.parts(from) == e.parts(to))
+        return e.family(from) == e.family(to) && admitted
+    }
+    e.update_type(from, to) != UpdateType.Major
+}
+
+priv fn Ecosystem.parts(e: Ecosystem, version: str) -> Vec<u64> {
+    match e {
+        .Cargo | .Npm => if semver_of(version) is .Some(v) { [v.major, v.minor, v.patch] } else { [] }
+        .Pypi => if Pep440.parse(version) is .Some(v) { v.release.clone() } else { [] }
+        .Docker | .GithubActions => if Tag.parse(version) is .Some(t) { t.parts.clone() } else { [] }
+    }
+}
+
+/// What makes an update major whatever the parts say. Cargo locks one version of a crate per range: a
+/// major, or under 0 a minor or a patch. npm's `^` is the same.
+priv fn Ecosystem.family(e: Ecosystem, version: str) -> (u64, u64, u64) {
+    match e {
+        .Cargo | .Npm => if semver_of(version) is .Some(v) {
+            if v.major > 0 { (v.major, 0, 0) } else if v.minor > 0 { (0, v.minor, 0) } else { (0, 0, v.patch) }
+        } else {
+            (0, 0, 0)
+        }
+        .Pypi => if Pep440.parse(version) is .Some(v) { (v.epoch, 0, 0) } else { (0, 0, 0) }
+        .Docker | .GithubActions => (0, 0, 0)
+    }
+}

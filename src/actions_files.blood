@@ -1,0 +1,363 @@
+/// What workflows, `action.yml` files and `actions.lock` name, and whether a pinned tag moved.
+namespace taka
+
+/// The one lock file of a repository.
+const ACTIONS_LOCK: str = ".github/workflows/actions.lock"
+const LOCK_VERSION: str = "v0.0.3"
+
+pub fn is_actions_file(path: str) -> bool {
+    let name = file_name(path)
+    let yaml = name.ends_with(".yml") || name.ends_with(".yaml")
+    let workflow = yaml && path == ".github/workflows/$name" && name != ".yml" && name != ".yaml"
+    path == ACTIONS_LOCK || workflow || name == "action.yml" || name == "action.yaml"
+}
+
+/// The lock file speaks for every workflow of the repository.
+pub fn actions_in(files: [RepoFile]) -> Found {
+    let found = Found {}
+    let lock: Option<str> = .None
+    for file in files {
+        match file.text {
+            .Err(why) => found.errors.push(ReportError { scope: file.path.clone(), message: why.clone() })
+            .Ok(text) => if file.path == ACTIONS_LOCK {
+                lock = .Some(text.clone())
+            } else {
+                let read: Result<Vec<Dependency>, YamlError> = try workflow_dependencies(file.path, text)
+                match read {
+                    .Ok(all) => for one in all { found.dependencies.push(one.clone()) }
+                    .Err(e) => found.errors.push(ReportError { scope: file.path.clone(), message: e.message.clone() })
+                }
+            }
+        }
+    }
+    if lock is .Some(text) {
+        let read: Result<Vec<Locked>, YamlError> = try locked_commits(text)
+        match read {
+            .Ok(all) => apply_lock(mut found.dependencies, all)
+            .Err(e) => found.errors.push(ReportError { scope: ACTIONS_LOCK.clone(), message: e.message.clone() })
+        }
+    }
+    found
+}
+
+/// The value of a map's `name`, with the line of its key.
+priv fn entry(y: Yaml, map: yaml.NodeId, name: str) -> Option<(yaml.NodeId, yaml.NodeId)> fails { YamlError } {
+    if !(y.kind(map) is .Map) { return .None }
+    for (key, value) in y.fields(map)? {
+        if y.as_str(key) == .Some(name.clone()) { return .Some((key, value)) }
+    }
+    .None
+}
+
+/// Whether a plain scalar reads as a boolean or a number, which names nothing.
+priv fn reads_as_other(text: str) -> bool {
+    let word = std.text.ascii_lower_str(text)
+    if (["true", "false", "yes", "no", "on", "off", "y", "n"].any { b => b == word }) { return true }
+    let digits = if text.starts_with("+") || text.starts_with("-") { text[1..].clone() } else { text.clone() }
+    for (prefix, base) in [("0x", "0123456789abcdefABCDEF"), ("0o", "01234567"), ("0b", "01")] {
+        if digits.starts_with(prefix) { return made_of_only(digits[2..], base) }
+    }
+    // `1_000` is a number; `_1`, `1__0` and `1_0.5` are texts.
+    if !digits.starts_with("_") && !digits.ends_with("_") && !digits.contains("__")
+        && made_of_only(digits.replace("_", ""), "0123456789")
+    {
+        return true
+    }
+    let parts = std.text.ascii_lower_str(digits).split("e")
+    let mantissa = parts[0].split(".")
+    let whole = mantissa.len() <= 2 && (mantissa.all { p => p.is_empty() || made_of_only(p, "0123456789") })
+        && (mantissa.any { p => !p.is_empty() })
+    if !whole || parts.len() > 2 { return false }
+    if parts.len() == 1 { return true }
+    let power = if parts[1].starts_with("+") || parts[1].starts_with("-") { parts[1][1..].clone() } else { parts[1].clone() }
+    made_of_only(power, "0123456789")
+}
+
+priv fn made_of_only(text: str, allowed: str) -> bool {
+    if text.is_empty() { return false }
+    for i in 0..text.len() {
+        let found = false
+        for j in 0..allowed.len() {
+            if allowed.byte(j) == text.byte(i) { found = true }
+        }
+        if !found { return false }
+    }
+    true
+}
+
+/// A scalar that is a text, not null, a boolean or a number.
+priv fn text_of(y: Yaml, id: yaml.NodeId) -> Option<str> {
+    if !(y.kind(id) is .Scalar) { return .None }
+    // An empty quoted text is not null.
+    let quoted = !(y.style(id) is .Plain)
+    if y.is_null(id) && !quoted { return .None }
+    let text = y.as_str(id) ?? ""
+    match y.tag(id) {
+        .Some(tag) => {
+            for kind in ["int", "float", "bool", "null"] {
+                if tag == "!!$kind" || tag == "tag:yaml.org,2002:$kind" { return .None }
+            }
+        }
+        .None => if !quoted && reads_as_other(text) { return .None }
+    }
+    .Some(text)
+}
+
+/// The line of a value. The parser gives none for a text that is not in the file as it reads (block,
+/// folded over lines, escaped): it is then where the text starts after its key.
+priv fn value_line(y: Yaml, lines: [str], key: yaml.NodeId, value: yaml.NodeId) -> u64 {
+    if y.line(value) is .Some(line) { return line }
+    let line = y.line(key) ?? 0
+    // An empty text is where its key is.
+    if line == 0 || line > lines.len() || (y.as_str(value) ?? "").is_empty() { return line }
+    // Only its first byte after the colon tells. Without copies: thousands of these can be on one long line.
+    let text: view str = lines[line - 1]
+    let name = y.as_str(key) ?? ""
+    let at: u64 = match (try text.find(name)).ok() {
+        .Some(found) => found + name.len()
+        .None => 0
+    }
+    let rest: Option<u8> = .None
+    if (try text.find_from(":", at)).ok() is .Some(colon) {
+        for i in colon + 1..text.len() {
+            if text.byte(i) == ' ' || text.byte(i) == '\t' || text.byte(i) == '\r' { continue }
+            rest = .Some(text.byte(i))
+            break
+        }
+    }
+    let block = rest == .Some('|') || rest == .Some('>')
+    if rest is .Some(b) && !block && b != '#' && b != '&' && b != '!' { return line }
+    for i in line..lines.len() {
+        let next = trim_spaces(lines[i])
+        if !next.is_empty() && (block || !next.starts_with("#")) { return i + 1 }
+    }
+    line
+}
+
+/// The `v…` of a comment that directly follows the reference on its line.
+priv fn comment_version(uses: str, line_text: str) -> Option<str> {
+    let at: Option<u64> = try line_text.find(uses)
+    let .Some(at) = at else { return .None }
+    let rest = line_text[at + uses.len()..].clone()
+    let from: u64 = 0
+    while from < rest.len() && (["\"", "'", "}", " ", "\t"].any { skip => rest[from..].starts_with(skip) }) { from += 1 }
+    if !rest[from..].starts_with("#") { return .None }
+    let words = words_of(rest[from + 1..])
+    if words.is_empty() { return .None }
+    let word = words[0].clone()
+    if word.len() < 2 || !word.starts_with("v") || !std.text.is_ascii_digit(word.byte(1)) { return .None }
+    .Some(word)
+}
+
+/// `.None` for a local action. What is not `owner/repo[/path]@ref` nor an image is unresolved.
+priv fn used_action(uses: str, line_text: str, at: Location) -> Option<Dependency> {
+    if uses.starts_with("./") { return .None }
+    if uses.starts_with("docker://") { return .Some(image_dependency(uses[9..].clone(), .Some(at.clone()))) }
+    let .Some(found) = action_of(uses) else {
+        return .Some(Dependency {
+            ecosystem: .GithubActions, name: uses.clone(), version: .None, pin: .None, pin_source: .None,
+            raw: uses.clone(), foreign: .None, location: .Some(at.clone()), unresolved: true,
+        })
+    }
+    let dep = found.clone()
+    if dep.pin.is_some() { dep.version = comment_version(uses, line_text) }
+    dep.location = .Some(at.clone())
+    .Some(dep)
+}
+
+/// Every `uses` text, at any depth, with its line. In the order they are written.
+priv fn uses_in(y: Yaml, lines: [str], root: yaml.NodeId) -> Vec<(str, u64)> fails { YamlError } {
+    let found: Vec<(str, u64)> = []
+    // With the key it is under, when that is `uses`.
+    let pending: Vec<(Option<yaml.NodeId>, yaml.NodeId)> = [(.None, root)]
+    while !pending.is_empty() {
+        let (key, id) = pending[pending.len() - 1]
+        pending.truncate(pending.len() - 1)
+        if key is .Some(key) && text_of(y, id) is .Some(text) {
+            found.push((text, value_line(y, lines, key, id)))
+            continue
+        }
+        let children: Vec<(Option<yaml.NodeId>, yaml.NodeId)> = []
+        match y.kind(id) {
+            .Map => for (key, value) in y.fields(id)? {
+                let under: Option<yaml.NodeId> = if y.as_str(key) == .Some("uses") { .Some(key) } else { .None }
+                children.push((under, value))
+            }
+            .Seq => for item in y.items(id) { children.push((.None, item)) }
+            _ => {}
+        }
+        let i = children.len()
+        while i > 0 {
+            i -= 1
+            pending.push(children[i])
+        }
+    }
+    found
+}
+
+/// A container or a service: the image itself, or a mapping with `image`. With its line.
+priv fn image_of_job(y: Yaml, lines: [str], key: yaml.NodeId, value: yaml.NodeId) -> Option<(str, u64)> fails { YamlError } {
+    if text_of(y, value) is .Some(text) { return .Some((text, value_line(y, lines, key, value))) }
+    let .Some((key, image)) = entry(y, value, "image")? else { return .None }
+    let .Some(text) = text_of(y, image) else { return .None }
+    .Some((text, value_line(y, lines, key, image)))
+}
+
+/// The `container` and `services` of every job.
+priv fn job_images(y: Yaml, lines: [str], root: yaml.NodeId) -> Vec<(str, u64)> fails { YamlError } {
+    let found: Vec<(str, u64)> = []
+    let .Some((_, jobs)) = entry(y, root, "jobs")? else { return found }
+    if !(y.kind(jobs) is .Map) { return found }
+    for (_, job) in y.fields(jobs)? {
+        if entry(y, job, "container")? is .Some((key, value)) && image_of_job(y, lines, key, value)? is .Some(one) {
+            found.push(one.clone())
+        }
+        let .Some((key, services)) = entry(y, job, "services")? else { continue }
+        // An expression that gives all the services: not knowing them is reported.
+        if text_of(y, services) is .Some(all) {
+            found.push((all, value_line(y, lines, key, services)))
+        } else if y.kind(services) is .Map {
+            for (key, service) in y.fields(services)? {
+                if image_of_job(y, lines, key, service)? is .Some(one) { found.push(one.clone()) }
+            }
+        }
+    }
+    found
+}
+
+/// The `uses` and images of a workflow or an action.
+priv fn workflow_dependencies(path: str, content: str) -> Vec<Dependency> fails { YamlError } {
+    let y = Yaml.parse_all(content.clone())?
+    let lines = text_lines(content)
+    let found: Vec<Dependency> = []
+    for root in y.roots() {
+        for (uses, line) in uses_in(y, lines, root)? {
+            let text = if line > 0 && line <= lines.len() { lines[line - 1].clone() } else { "" }
+            if used_action(uses, text, Location { path: path.clone(), line }) is .Some(dep) { found.push(dep.clone()) }
+        }
+        for (image, line) in job_images(y, lines, root)? {
+            // An empty image starts no container.
+            if !trim_spaces(image).is_empty() { found.push(image_dependency(image, .Some(Location { path: path.clone(), line }))) }
+        }
+        // Any other value of an action's `runs.image` is a file of the repository.
+        if entry(y, root, "runs")? is .Some((_, runs)) && entry(y, runs, "image")? is .Some((key, image))
+            && text_of(y, image) is .Some(text) && text.starts_with("docker://")
+        {
+            let line = value_line(y, lines, key, image)
+            found.push(image_dependency(text[9..].clone(), .Some(Location { path: path.clone(), line })))
+        }
+    }
+    found.sort_by { a, b => by_location(a.location, b.location) }
+    // Steps that share an anchor are one place in the file.
+    found.dedup()
+    found
+}
+
+// The lock file.
+
+/// `owner/repo@ref`, the 40-hex commit GitHub locked it at, and where it says so.
+struct Locked {
+    name: str
+    commit: str
+    line: u64
+}
+
+priv fn text_entry(y: Yaml, map: yaml.NodeId, name: str) -> (str, u64) fails { YamlError } {
+    let line = y.line(map) ?? 0
+    if !(y.kind(map) is .Map) { fail YamlError { line, message: "line $line: expected a map" } }
+    let .Some((key, value)) = entry(y, map, name)? else { fail YamlError { line, message: "line $line: expected a text" } }
+    let line = y.line(value) ?? y.line(key) ?? 0
+    if !(y.kind(value) is .Scalar) || y.is_null(value) { fail YamlError { line, message: "line $line: expected a text" } }
+    ((y.as_str(value) ?? ""), line)
+}
+
+/// By name, as the Rust version keeps them: a later document wins.
+priv fn locked_commits(content: str) -> Vec<Locked> fails { YamlError } {
+    let y = Yaml.parse_all(content.clone())?
+    // The version first: another one may not have the same layout.
+    let version: Option<str> = .None
+    for root in y.roots() { version = .Some(text_entry(y, root, "version")?.0.clone()) }
+    let .Some(version) = version else { fail YamlError { line: 0, message: "empty actions.lock" } }
+    if version != LOCK_VERSION { fail YamlError { line: 0, message: "unsupported actions.lock version $version" } }
+    let by_name: std.BTreeMap<str, Locked> = std.BTreeMap.new()
+    for root in y.roots() {
+        let .Some((_, all)) = entry(y, root, "dependencies")? else { continue }
+        let here: Vec<Locked> = []
+        for (key, one) in y.fields(all)? {
+            let (commit, line) = text_entry(y, one, "commit")?
+            let .Some(name) = y.as_str(key) else {
+                fail YamlError { line, message: "line $line: expected a text" }
+            }
+            here.push(Locked { name, commit: commit.clone(), line })
+        }
+        here.sort_by { a, b => a.name.cmp(b.name) }
+        for one in here {
+            let line = one.line
+            if !one.commit.starts_with("sha1-") || !is_commit_sha(one.commit[5..]) {
+                fail YamlError { line, message: "line $line: not a sha1 commit" }
+            }
+            by_name.insert(one.name.clone(), Locked { name: one.name.clone(), commit: one.commit[5..].clone(), line })
+        }
+    }
+    let names: Vec<str> = by_name.keys_cloned()
+    let found: Vec<Locked> = []
+    for name in names {
+        if by_name.get_cloned(name) is .Some(one) { found.push(one.clone()) }
+    }
+    found
+}
+
+/// The reference as the lock keys it: what follows the `@`.
+priv fn lock_key(dep: Dependency) -> Option<str> {
+    let git_ref = if dep.pin_source == .Some(.Inline) { dep.pin.clone() } else { dep.version.clone() }
+    let .Some(git_ref) = git_ref else { return .None }
+    .Some("${dep.name}@$git_ref")
+}
+
+/// Pins what the workflows leave unpinned, and adds what only the lock names.
+priv fn apply_lock(mut deps: Vec<Dependency>, lock: [Locked]) {
+    let used: std.BTreeSet<str> = std.BTreeSet.new()
+    for dep in deps {
+        if dep.ecosystem is .GithubActions && lock_key(dep) is .Some(key) { let _ = used.insert(key.clone()) }
+    }
+    for one in lock {
+        if used.contains(one.name) { continue }
+        let at = Location { path: ACTIONS_LOCK.clone(), line: one.line }
+        if used_action(one.name, "", at) is .Some(found) {
+            let dep = found.clone()
+            dep.transitive = true
+            deps.push(dep)
+        }
+    }
+    let commits: std.BTreeMap<str, str> = std.BTreeMap.new()
+    for one in lock { commits.insert(one.name.clone(), one.commit.clone()) }
+    for dep in mut deps {
+        if !(dep.ecosystem is .GithubActions) || dep.pin.is_some() { continue }
+        if lock_key(dep) is .Some(key) && commits.get_cloned(key) is .Some(commit) {
+            dep.pin = .Some(commit.clone())
+            dep.pin_source = .Some(.Lockfile)
+        }
+    }
+}
+
+// The version in use.
+
+/// Whether the exact tag written next to the pinned commit still points to it. Floating tags move by
+/// design.
+pub fn action_moved_tag(dep: Dependency, listed: [Release]) -> Fact needs { Access, Fetch } {
+    let .Some(version) = dep.version else { return .NotApplicable }
+    let .Some(pin) = dep.pin else { return .NotApplicable }
+    if !(Tag.parse(version) is .Some(t) && t.is_exact()) { return .NotApplicable }
+    // An empty list may mean the listing failed: ask again to know which.
+    let tags: Vec<Release> = if listed.is_empty() {
+        action_tags(dep.name) catch { e => return .Unknown(e.text()) }
+    } else {
+        listed.to_vec()
+    }
+    for r in tags {
+        if r.version == version {
+            return .Bool(!(r.pin is .Some(commit) && std.text.eq_ignore_ascii_case(commit, pin)))
+        }
+    }
+    .Bool(true)
+}

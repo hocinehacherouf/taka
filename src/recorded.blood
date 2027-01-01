@@ -1,0 +1,69 @@
+/// A second program, for the tests alone: taka on recorded answers and a fixed clock. The real one
+/// holds no way to fake an answer.
+namespace taka.recorded
+
+/// An entry of `index.json` in the directory `TAKA_TEST_FIXTURES`.
+@derive(std.Json)
+struct Recorded {
+    method: str
+    url: str
+    authorized: Option<bool>
+    body_contains: str = ""
+    status: u16 = 0
+    headers: Map<str, str> = Map.new()
+    body_file: Option<str>
+    body: str = ""
+    error: Option<str>
+}
+
+priv layer FixedClock(now: std.time.Timestamp): std.sys.Clock {
+    fn now() -> u64 { 0 }
+    fn wall() -> std.time.Timestamp { now }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(_d: std.time.Duration) {}
+}
+
+priv layer Answers(move dir: str): taka.Fetch needs { std.sys.Fs } {
+    fn send(req: taka.Request) -> taka.Response fails { taka.FetchError } {
+        answer(dir, req) catch {
+            taka.FetchError.Timeout => fail .Timeout
+            taka.FetchError.TooLarge => fail .TooLarge
+            taka.FetchError.Offline => fail .Offline
+            taka.FetchError.Transport(cause) => fail .Transport(cause)
+            std.sys.IoError { kind, path } => fail .Transport("$path: ${kind.message()}")
+            std.json.Bad { at, .. } => fail .Transport("index.json is not valid at byte $at")
+        }
+    }
+}
+
+priv fn answer(dir: str, req: taka.Request) -> taka.Response
+    needs { std.sys.Fs }
+    fails { taka.FetchError, std.sys.IoError, std.json.Bad }
+{
+    let authorized = taka.header(req.headers, "authorization").is_some()
+    for one in std.json.decode_bytes<Vec<Recorded>>(std.sys.Fs.read(std.path.join(dir, "index.json"))?)? {
+        if one.method != req.method.name() || one.url != req.url { continue }
+        if one.authorized is .Some(want) && want != authorized { continue }
+        if !req.body.contains(one.body_contains) { continue }
+        if one.error.is_some() { fail .Timeout }
+        let headers: Vec<(str, str)> = []
+        for name in one.headers.keys_view() { headers.push((name.clone(), one.headers.get_cloned(name) ?? "")) }
+        let body = match one.body_file {
+            .Some(name) => std.sys.Fs.read(std.path.join(dir, name))?
+            .None => std.bytes.of_str(one.body)
+        }
+        return taka.Response { status: one.status, headers, body }
+    }
+    fail .Transport("no fixture for ${req.method.name()} ${req.url}")
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let now: Option<std.time.Timestamp> = try std.time.parse_rfc3339(std.sys.Env.var("TAKA_TEST_NOW") ?? "")
+        if now is .Some(at) && std.sys.Env.var("TAKA_TEST_FIXTURES") is .Some(dir) {
+            return provide { FixedClock(at), Answers(dir.clone()) } { taka.run() }
+        }
+        std.sys.Stdio.eprintln("TAKA_TEST_NOW and TAKA_TEST_FIXTURES must be set")
+        1
+    }
+}

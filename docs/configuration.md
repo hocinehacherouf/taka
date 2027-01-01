@@ -442,13 +442,18 @@ export TAKA_REGISTRY_AUTH_WORK='registry.example.com=ci:secret'
 
 Without `GITHUB_TOKEN`, GitHub allows few requests per hour.
 
-The libraries taka uses read a few variables too:
+taka reads a few variables that are not its own too:
 
 - `ALL_PROXY`, `HTTPS_PROXY`, `HTTP_PROXY` and `NO_PROXY`, or their lower-case forms: the
   proxy requests go through. The first of the first three that is set, in that order, is
-  used.
+  used. It is an HTTP proxy, `http://[user:password@]host[:port]`, that accepts `CONNECT`; with
+  any other (`https://`, `socks5://`) every request fails, so that none goes round it. `NO_PROXY`
+  lists hosts, separated by commas: `host`, `.example.com`, `*.example.com`, `10.*` or `*`.
 - `NO_COLOR`, `CLICOLOR`, `CLICOLOR_FORCE`, `TERM` and `CI`: colours in the terminal report.
 - `HOME` and, on Linux, `XDG_CACHE_HOME`: where the cache is.
+
+taka trusts the root certificates of the system: on macOS those of the keychain, on Linux those of
+the usual files, such as `/etc/ssl/certs/ca-certificates.crt`.
 
 ## Cache and offline mode
 

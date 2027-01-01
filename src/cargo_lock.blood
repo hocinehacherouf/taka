@@ -1,0 +1,442 @@
+/// `Cargo.lock` as a graph of packages, written back as cargo writes it.
+namespace taka
+
+/// A package, and where it comes from: no source for a path.
+@derive(Eq, Hash)
+pub struct CrateId {
+    pub name: str
+    pub version: semver.Version
+    pub source: Option<str>
+}
+
+/// As cargo orders packages.
+impl std.Ord for CrateId {
+    fn cmp(a: CrateId, b: CrateId) -> Ordering {
+        let by_name = a.name.cmp(b.name)
+        if !(by_name is .Equal) { return by_name }
+        let by_version = a.version.cmp(b.version)
+        if !(by_version is .Equal) { return by_version }
+        crate_source_order(a.source).cmp(crate_source_order(b.source))
+    }
+    fn unordered(_id: CrateId) -> bool { false }
+}
+
+/// By kind, then as text.
+///
+/// shortcut: cargo puts a git `?tag=` source before `?rev=`, taka orders them by text, so a lock file with
+/// the same name and version from both is refused. Order them as cargo when a real project needs it.
+priv fn crate_source_order(source: Option<str>) -> (u64, str) {
+    let .Some(text) = source else { return (0, "") }
+    let kinds = ["registry+", "sparse+", "git+"]
+    for i in 0..kinds.len() {
+        if text.starts_with(kinds[i]) { return (i + 1, text.clone()) }
+    }
+    (4, text.clone())
+}
+
+/// `name version`, as a `LockChange` names a package.
+pub fn CrateId.label(id: CrateId) -> str { "${id.name} ${id.version.to_str()}" }
+
+/// Whether it is locked from crates.io.
+pub fn CrateId.listed(id: CrateId) -> bool {
+    if id.source is .Some(source) { CRATES_IO.any { one => one == source } } else { false }
+}
+
+/// Whether it is locked from git or another registry.
+pub fn CrateId.elsewhere(id: CrateId) -> bool { id.source.is_some() && !id.listed() }
+
+/// Whether both would be one entry of a lock file, which has one version of a crate per range.
+pub fn CrateId.shares_range(a: CrateId, b: CrateId) -> bool {
+    a.name == b.name && crate_range(a.version) == crate_range(b.version)
+}
+
+pub fn crate_range(v: semver.Version) -> (u64, u64, u64) {
+    if v.major > 0 { (v.major, 0, 0) } else if v.minor > 0 { (0, v.minor, 0) } else { (0, 0, v.patch) }
+}
+
+@derive(Eq)
+pub struct LockedCrate {
+    pub checksum: Option<str>
+    pub needs: std.BTreeSet<CrateId>
+}
+
+pub struct CrateGraph {
+    pub packages: std.BTreeMap<CrateId, LockedCrate>
+    /// All up to the `version` line, with it.
+    priv head: str
+    priv ending: str
+}
+
+pub fn crate_version(text: str) -> semver.Version fails { Refused } {
+    // Copied for each dependency that names it: a crafted one can be of megabytes.
+    if text.len() > 256 { fail Refused { why: "a version is longer than 256 bytes" } }
+    semver.Version.parse(text) catch { semver.Error { .. } => fail Refused { why: "`$text` is not a version" } }
+}
+
+/// shortcut: at most 2,000 packages. Raise it if a real project locks more.
+priv fn few_crates(packages: u64) fails { Refused } {
+    if packages > 2000 { fail Refused { why: "taka does not write a lock file of more than 2,000 packages" } }
+}
+
+/// `pin` as a checksum is written. `of` says whose it is.
+priv fn crate_checksum(pin: Option<str>, of: str) -> str fails { Refused } {
+    let text = pin.clone() ?? ""
+    let fits = text.len() == 64
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { fits = false }
+    }
+    if !fits { fail Refused { why: "$of is not 64 lowercase hexadecimal characters" } }
+    text
+}
+
+/// Only a lock file that `text` gives back byte for byte: what an update writes then differs by the update
+/// alone.
+pub fn crate_graph(content: str) -> CrateGraph fails { Refused } {
+    let file = cargo_lock(content)?
+    few_crates(file.packages.len())?
+    if cargo_dangling(file.packages) is .Some(named) {
+        fail Refused { why: "`$named` names no package, or more than one" }
+    }
+    let ids: Vec<CrateId> = []
+    for p in file.packages {
+        // Copied for each dependency that names it, as its version is.
+        if p.name.len() > 256 || (p.source ?? "").len() > 1024 {
+            fail Refused { why: "a name is longer than 256 bytes, or a source than 1024" }
+        }
+        ids.push(CrateId { name: p.name.clone(), version: crate_version(p.version)?, source: p.source.clone() })
+    }
+    // What each spelling of a `dependencies` list stands for. Those without a source last: a path is
+    // written without one, even beside a crate of its name and version.
+    let spelled: std.BTreeMap<CargoNamed, CrateId> = std.BTreeMap.new()
+    for last in [false, true] {
+        for i in 0..ids.len() {
+            if ids[i].source.is_none() != last { continue }
+            for spelling in file.packages[i].spellings() { spelled.insert(spelling.clone(), ids[i].clone()) }
+        }
+    }
+    let packages: std.BTreeMap<CrateId, LockedCrate> = std.BTreeMap.new()
+    for i in 0..ids.len() {
+        let needs: std.BTreeSet<CrateId> = std.BTreeSet.new()
+        for text in file.packages[i].dependencies {
+            // `cargo_dangling` found each of them.
+            if spelled.get_cloned(cargo_named(text)) is .Some(id) { let _ = needs.insert(id) }
+        }
+        packages.insert(ids[i].clone(), LockedCrate { checksum: file.packages[i].checksum.clone(), needs })
+    }
+
+    let not_cargo = "taka would not write this lock file as cargo did"
+    let start: u64 = if content.starts_with("version = ") {
+        0
+    } else {
+        (content.find("\nversion = ") catch { _ => fail Refused { why: not_cargo } }) + 1
+    }
+    let end = (std.text.find_from(content, "\n", start) catch { _ => fail Refused { why: not_cargo } }) + 1
+    let graph = CrateGraph {
+        packages, head: content[..end].clone(), ending: if content.contains("\r\n") { "\r\n" } else { "\n" },
+    }
+    if graph.text() != content { fail Refused { why: not_cargo } }
+    graph
+}
+
+pub fn CrateGraph.text(g: CrateGraph) -> str {
+    let names: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    let versions: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    let ids = g.packages.keys_cloned()
+    for id in ids {
+        names.insert(id.name.clone(), (names.get_cloned(id.name) ?? 0) + 1)
+        versions.insert(id.label(), (versions.get_cloned(id.label()) ?? 0) + 1)
+    }
+    let body = ""
+    for id in ids {
+        let .Some(entry) = g.packages.get_view(id) else { continue }
+        body.push("\n[[package]]\nname = \"${id.name}\"\nversion = \"${id.version.to_str()}\"\n")
+        if id.source is .Some(source) { body.push("source = \"$source\"\n") }
+        if entry.checksum is .Some(checksum) { body.push("checksum = \"$checksum\"\n") }
+        if entry.needs.is_empty() { continue }
+        // As short as is unambiguous. The order is that of name, version as text, then source.
+        let list: Vec<(str, str, u64, str)> = []
+        entry.needs.for_each { to =>
+            if names.get_cloned(to.name) == .Some(1) {
+                list.push((to.name.clone(), "", 0, ""))
+            } else {
+                let one = versions.get_cloned(to.label()) == .Some(1)
+                let (kind, source) = crate_source_order(if one { .None } else { to.source.clone() })
+                list.push((to.name.clone(), to.version.to_str(), kind, cargo_without_commit(source)))
+            }
+        }
+        list.sort()
+        list.dedup()
+        body.push("dependencies = [\n")
+        for (name, version, _, source) in list {
+            let after = if version.is_empty() { "" } else { " $version" }
+            let of = if source.is_empty() { "" } else { " ($source)" }
+            body.push(" \"$name$after$of\",\n")
+        }
+        body.push("]\n")
+    }
+    "${g.head}${if g.ending == "\n" { body } else { body.replace("\n", g.ending) }}"
+}
+
+/// The one entry of that name and version, from crates.io.
+pub fn CrateGraph.entry(g: CrateGraph, name: str, version: str) -> CrateId fails { Refused } {
+    let id = g.only(name, version)?
+    if id.source != .Some(CRATES_IO[0]) { fail Refused { why: NOT_CRATES_IO } }
+    id
+}
+
+/// The one entry of that name and version, from anywhere.
+priv fn CrateGraph.only(g: CrateGraph, name: str, version: str) -> CrateId fails { Refused } {
+    let found: Vec<CrateId> = []
+    g.packages.for_each { id, _ => if id.name == name && id.version.to_str() == version { found.push(id.clone()) } }
+    if found.len() != 1 { fail Refused { why: "`$name $version` is not locked exactly once" } }
+    found[0].clone()
+}
+
+/// `from` and all they need, by the edges of the lock file.
+pub fn CrateGraph.reach(g: CrateGraph, from: [CrateId]) -> std.BTreeSet<CrateId> {
+    let found: std.BTreeSet<CrateId> = std.BTreeSet.new()
+    let next: Vec<CrateId> = []
+    for id in from {
+        if found.insert(id.clone()) { next.push(id.clone()) }
+    }
+    while !next.is_empty() {
+        let id = next.pop() catch { _ => break }
+        let .Some(entry) = g.packages.get_view(id) else { continue }
+        entry.needs.for_each { to => if !found.contains(to) {
+            let _ = found.insert(to.clone())
+            next.push(to.clone())
+        } }
+    }
+    found
+}
+
+/// `reach`, from the packages for which `from` holds.
+pub fn CrateGraph.reach_of(g: CrateGraph, from: CrateId -> bool) -> std.BTreeSet<CrateId> {
+    g.reach([id.clone() for id in g.packages.keys_cloned() if from(id)])
+}
+
+/// The lock file with `old` at `version`, changed as `change` says. Refused unless `change` is what
+/// `changes` finds between the two.
+pub fn CrateGraph.updated(g: CrateGraph, old: CrateId, version: str, pin: Option<str>, change: LockChange) -> CrateGraph
+    fails { Refused }
+{
+    let (new, moves) = g.applied(old, version, pin, change)?
+    if g.changes(new, old, moves) != change { fail Refused { why: "the change is not the one this lock file gives" } }
+    new
+}
+
+/// What `updated` gives, with what moves, and without comparing: `change.removed` is not read. With
+/// `change.kept`, `old` is there beside the new version.
+pub fn CrateGraph.applied(g: CrateGraph, old: CrateId, version: str, pin: Option<str>, change: LockChange)
+    -> (CrateGraph, std.BTreeMap<CrateId, CrateId>)
+    fails { Refused }
+{
+    if old.source != .Some(CRATES_IO[0]) { fail Refused { why: NOT_CRATES_IO } }
+    let .Some(entry) = g.packages.get_cloned(old) else { fail Refused { why: "the entry is not locked" } }
+    if entry.checksum.is_none() { fail Refused { why: "the entry has no checksum" } }
+    let target = crate_version(version)?
+    if !(target.cmp_precedence(old.version) is .Greater) {
+        fail Refused { why: "$version is not newer than ${old.version.to_str()}" }
+    }
+    let checksum = crate_checksum(pin, "the new checksum")?
+    // The manifests of what comes from elsewhere are not known: what it needs stays as it is.
+    let held = g.reach_of() { id => id.elsewhere() }
+    crate_free(held, old)?
+    for other in g.packages.keys_cloned() {
+        if other != old && other.name == old.name && other.listed() && crate_range(other.version) == crate_range(target) {
+            fail Refused { why: "`${other.label()}` is also locked, in the range of ${target.to_str()}" }
+        }
+    }
+    let new = CrateId { name: old.name.clone(), version: target, source: old.source.clone() }
+
+    // Each entry of the change, under the name it has afterwards.
+    few_crates(change.entries.len())?
+    let moves: std.BTreeMap<CrateId, CrateId> = std.BTreeMap.new()
+    moves.insert(old.clone(), new.clone())
+    let pins: Vec<(CrateId, str)> = [(new.clone(), checksum)]
+    let adds: Vec<CrateId> = []
+    let lists: Vec<(CrateId, Vec<str>, Vec<str>)> = [(new.clone(), change.added.clone(), change.dropped.clone())]
+    for one in change.entries {
+        if !is_crate_name(one.name) { fail Refused { why: "`${one.name}` is not a crate name" } }
+        let to = crate_version(one.version)?
+        let id = CrateId { name: one.name.clone(), version: to, source: .Some(CRATES_IO[0]) }
+        if one.from is .Some(from) {
+            let was = g.entry(one.name, from)?
+            crate_free(held, was)?
+            if from != one.version {
+                if change.kept == .Some(true) && was == old {
+                    fail Refused { why: "`${was.label()}` stays: it may only change its dependencies" }
+                }
+                if !(id.version.cmp_precedence(was.version) is .Greater) {
+                    fail Refused { why: "${one.version} is not newer than $from" }
+                }
+                if !id.shares_range(was) { fail Refused { why: "${one.version} is not in the range of $from" } }
+                pins.push((id.clone(), crate_checksum(one.checksum, "the checksum of ${one.name}")?))
+                moves.insert(was, id.clone())
+            }
+        } else {
+            for other in g.packages.keys_cloned() {
+                if other.name == id.name && other.version == id.version {
+                    fail Refused { why: "`${one.name} ${one.version}` is already locked" }
+                }
+            }
+            pins.push((id.clone(), crate_checksum(one.checksum, "the checksum of ${one.name}")?))
+            adds.push(id.clone())
+        }
+        lists.push((id, one.added.clone(), one.dropped.clone()))
+    }
+
+    // The entries that move, what names them following, then those that are added.
+    let stays: Option<CrateId> = if change.kept == .Some(true) { .Some(old.clone()) } else { .None }
+    let packages: std.BTreeMap<CrateId, LockedCrate> = std.BTreeMap.new()
+    for id in g.packages.keys_cloned() {
+        let .Some(locked) = g.packages.get_cloned(id) else { continue }
+        let to = moves.get_cloned(id) ?? id.clone()
+        let places: Vec<CrateId> = [to]
+        if stays == .Some(id.clone()) { places.push(id.clone()) }
+        for under in places {
+            if packages.contains(under) { fail Refused { why: "`${under.label()}` is already locked" } }
+            let needs = followed(under, locked.needs, moves, stays)
+            packages.insert(under.clone(), LockedCrate { checksum: locked.checksum.clone(), needs })
+        }
+    }
+    for id in adds { packages.insert(id.clone(), LockedCrate { checksum: .None, needs: std.BTreeSet.new() }) }
+    // Before the edges, which a crafted plan can have by the million.
+    few_crates(packages.len())?
+    for (id, pin) in pins {
+        if packages.remove(id) is .Some(locked) {
+            packages.insert(id.clone(), LockedCrate { checksum: .Some(pin.clone()), needs: locked.needs })
+        }
+    }
+    let after = CrateGraph { packages, head: g.head.clone(), ending: g.ending.clone() }
+    after.rewire(g, lists)?
+
+    // Ordered by name, then version: two of a range are neighbours.
+    let listed = [id.clone() for id in after.packages.keys_cloned() if id.listed()]
+    for i in 1..listed.len() {
+        if listed[i - 1].shares_range(listed[i]) {
+            let (a, b) = (listed[i - 1].label(), listed[i].version.to_str())
+            fail Refused { why: "`$a` is also locked, in the range of $b" }
+        }
+    }
+
+    let reached = after.reach_of() { id => id.source.is_none() }
+    let before = g.reach_of() { id => id.source.is_none() }
+    let needed = adds.clone()
+    if stays is .Some(id) { needed.push(id.clone()) }
+    if before.contains(old) { needed.push(new) }
+    for id in needed {
+        if !reached.contains(id) { fail Refused { why: "nothing needs ${id.label()}" } }
+    }
+    let gone: Vec<CrateId> = []
+    for id in before.to_vec_cloned() {
+        let to = moves.get_cloned(id) ?? id.clone()
+        if !reached.contains(to) { gone.push(to) }
+    }
+    gone.sort()
+    for id in gone { crate_free(held, id)? }
+    for id in gone { let _ = after.packages.remove(id) }
+    (after, moves)
+}
+
+/// Refused when a package that is not from crates.io, which reaches all `held`, may need `id`.
+priv fn crate_free(held: std.BTreeSet<CrateId>, id: CrateId) fails { Refused } {
+    if held.contains(id) { fail Refused { why: "${id.label()} may be needed by a package not from crates.io" } }
+}
+
+/// What `by` names once `moves` are done, where it named `needs`. `stays` is the version kept beside its new
+/// one: only the project's own packages, which have no source, leave it.
+priv fn followed(by: CrateId, needs: std.BTreeSet<CrateId>, moves: std.BTreeMap<CrateId, CrateId>, stays: Option<CrateId>)
+    -> std.BTreeSet<CrateId>
+{
+    let all: std.BTreeSet<CrateId> = std.BTreeSet.new()
+    needs.for_each { to =>
+        let leaves = by.source.is_none() || stays != .Some(to.clone())
+        let _ = all.insert(if leaves { moves.get_cloned(to) ?? to.clone() } else { to.clone() })
+    }
+    all
+}
+
+/// Adds and drops dependencies, each list for the package it comes with. `was` is the lock file before.
+priv fn CrateGraph.rewire(mut g: CrateGraph, was: CrateGraph, lists: [(CrateId, Vec<str>, Vec<str>)]) fails { Refused } {
+    // Whatever a manifest takes from a path is named: what has no source and is not is the project itself.
+    let needed: std.BTreeSet<CrateId> = std.BTreeSet.new()
+    was.packages.for_each { _, entry => entry.needs.for_each { to => let _ = needed.insert(to.clone()) } }
+    // By name and version. A crafted plan can ask for a million of them.
+    let locked: std.BTreeMap<str, Vec<CrateId>> = std.BTreeMap.new()
+    for id in g.packages.keys_cloned() { push_under(mut locked, id.label(), id.clone()) }
+    for (id, added, dropped) in lists {
+        let of = id.label()
+        let .Some(entry) = g.packages.get_cloned(id) else { fail Refused { why: "`$of` is not locked" } }
+        let leaving: std.BTreeMap<str, u64> = std.BTreeMap.new()
+        for text in dropped { leaving.insert(text.clone(), (leaving.get_cloned(text) ?? 0) + 1) }
+        for to in if dropped.is_empty() { [] } else { entry.needs.to_vec_cloned() } {
+            let label = to.label()
+            let left = leaving.get_cloned(label) ?? 0
+            if left == 0 { continue }
+            leaving.insert(label, left - 1)
+            let _ = entry.needs.remove(to)
+        }
+        for text in dropped {
+            if leaving.get_cloned(text) != .Some(0) { fail Refused { why: "`$text` is not a dependency of $of" } }
+        }
+        for text in added {
+            let found = locked.get_cloned(text) ?? []
+            if found.len() != 1 {
+                let named = if text.contains(" ") { text.clone() } else { "$text " }
+                fail Refused { why: "`$named` is not locked exactly once" }
+            }
+            let to = found[0].clone()
+            let root = to.source.is_none() && !needed.contains(to)
+            if to == id || root || !entry.needs.insert(to) { fail Refused { why: "`$text` cannot be added to $of" } }
+        }
+        g.packages.insert(id.clone(), entry)
+    }
+}
+
+/// What makes `g` into `new`. `moves` has each entry that moves, `old` included.
+pub fn CrateGraph.changes(g: CrateGraph, new: CrateGraph, old: CrateId, moves: std.BTreeMap<CrateId, CrateId>) -> LockChange {
+    let stays: Option<CrateId> = if new.packages.contains(old) { .Some(old.clone()) } else { .None }
+    let change = LockChange { kept: if stays.is_some() { .Some(true) } else { .None } }
+    // Under the name each has afterwards, the one it had.
+    let were: std.BTreeMap<CrateId, CrateId> = std.BTreeMap.new()
+    for id in g.packages.keys_cloned() {
+        let to = moves.get_cloned(id) ?? id.clone()
+        if new.packages.contains(to) { were.insert(to, id.clone()) } else { change.removed.push(id.label()) }
+    }
+    change.removed.sort()
+    if stays is .Some(id) { were.insert(id.clone(), id.clone()) }
+    let target = moves.get_cloned(old) ?? old.clone()
+    for id in new.packages.keys_cloned() {
+        let .Some(entry) = new.packages.get_view(id) else { continue }
+        let was = were.get_cloned(id)
+        let before: std.BTreeSet<CrateId> = std.BTreeSet.new()
+        if was is .Some(from) && g.packages.get_view(from) is .Some(locked) {
+            before = followed(id, locked.needs, moves, stays)
+        }
+        let added = labels_apart(entry.needs, before)
+        let dropped = labels_apart(before, entry.needs)
+        if id == target {
+            change.added = added
+            change.dropped = dropped
+            continue
+        }
+        let same = was == .Some(id.clone())
+        if same && added.is_empty() && dropped.is_empty() { continue }
+        change.entries.push(EntryChange {
+            name: id.name.clone(), version: id.version.to_str(), added, dropped,
+            from: if was is .Some(from) { .Some(from.version.to_str()) } else { .None },
+            checksum: if same { .None } else { entry.checksum.clone() },
+        })
+    }
+    change
+}
+
+/// Those of `of` that are not in `but`.
+priv fn labels_apart(of: std.BTreeSet<CrateId>, but: std.BTreeSet<CrateId>) -> Vec<str> {
+    let labels: Vec<str> = []
+    of.for_each { id => if !but.contains(id) { labels.push(id.label()) } }
+    labels.sort()
+    labels
+}

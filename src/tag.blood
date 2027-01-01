@@ -1,0 +1,42 @@
+/// Tags read as versions.
+namespace taka
+
+/// A tag read as `[v]N[.N]*suffix`.
+@derive(Eq)
+pub struct Tag {
+    pub prefix: str
+    pub parts: Vec<u64>
+    pub suffix: str
+}
+
+/// `.None` without a leading number, or when a part does not fit `u64`.
+pub fn Tag.parse(tag: str) -> Option<Tag> {
+    let prefix = if tag.starts_with("v") { "v" } else { "" }
+    let parts: Vec<u64> = []
+    loop (start: u64 = prefix.len()) {
+        let end = start
+        while end < tag.len() && std.text.is_ascii_digit(tag.byte(end)) { end += 1 }
+        let part: Option<u64> = try std.num.parse_u64(tag[start..end])
+        parts.push(part?)
+        // A dot continues the number only before a digit.
+        if end + 1 < tag.len() && tag.byte(end) == '.' && std.text.is_ascii_digit(tag.byte(end + 1)) {
+            continue(end + 1)
+        }
+        return .Some(Tag { prefix: prefix.clone(), parts, suffix: tag[end..].clone() })
+    }
+}
+
+/// Three or more parts name one release; fewer is a floating tag.
+pub fn Tag.is_exact(t: Tag) -> bool {
+    t.parts.len() >= 3
+}
+
+/// Same number of parts and same suffix; the `v` prefix is ignored.
+pub fn Tag.same_format(a: Tag, b: Tag) -> bool {
+    a.parts.len() == b.parts.len() && a.suffix == b.suffix
+}
+
+/// A first part such as 20240807 is a snapshot date, not a major version.
+pub fn Tag.date_like(t: Tag) -> bool {
+    t.parts.get_cloned(0) is .Some(first) && first >= 10_000_000 && first <= 99_999_999
+}

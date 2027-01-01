@@ -1,0 +1,389 @@
+/// The edits that a `plan` report asks for.
+namespace taka
+
+const PLAN_TTL_HOURS: i64 = 24
+
+@derive(std.Json)
+pub struct Plan {
+    /// RFC 3339.
+    pub expires_at: str
+    pub files: Vec<PlannedFile>
+    pub edits: Vec<Edit>
+    pub skipped: Vec<Skipped>
+}
+
+@derive(std.Json)
+pub struct PlannedFile {
+    /// Relative to the scanned root, with `/`.
+    pub path: str
+    /// Of the bytes that `plan` read.
+    pub sha256: str
+}
+
+@derive(std.Json)
+pub struct Edit {
+    pub ecosystem: Ecosystem
+    pub name: str
+    pub path: str
+    pub line: u64
+    pub raw: str
+    /// The version in use as the file says it: a tag, a version comment or the pin.
+    pub from: str
+    pub version: str
+    @std.Json(omit_empty)
+    pub pin: Option<str>
+    /// The whole line, without its ending.
+    pub before: str
+    pub after: str
+    /// Of a lock file update, whose `before` and `after` are the line that names the package.
+    @std.Json(omit_empty)
+    pub lock: Option<LockChange> = .None
+    /// The manifest lines that change with the lock file.
+    @std.Json(omit_empty)
+    pub requirements: Vec<RequirementChange> = []
+    pub verdict: Action
+    pub accepted: bool
+}
+
+/// What an update changes in a lock file beside the version and checksum of its own entry. Each package is
+/// `name version`; each list is sorted.
+@derive(Eq, std.Json)
+pub struct LockChange {
+    /// The version updated stays beside the new one: a package from crates.io still needs it. Only the
+    /// project's own packages then name the new one; another that does says so in `entries`.
+    @std.Json(omit_empty)
+    pub kept: Option<bool> = .None
+    /// What the entry names from now on, and no longer.
+    @std.Json(omit_empty)
+    pub added: Vec<str> = []
+    @std.Json(omit_empty)
+    pub dropped: Vec<str> = []
+    /// The other entries that change, by name and version.
+    @std.Json(omit_empty)
+    pub entries: Vec<EntryChange> = []
+    /// The entries that nothing needs any more.
+    @std.Json(omit_empty)
+    pub removed: Vec<str> = []
+}
+
+/// An entry that moves, is added, or only gains or loses dependencies. What names a package that moves
+/// follows it, but see `LockChange.kept`: `added` and `dropped` are what changes after that.
+@derive(Eq, std.Json)
+pub struct EntryChange {
+    pub name: str
+    /// The version locked before. `.None` for a package that is added.
+    @std.Json(omit_empty)
+    pub from: Option<str> = .None
+    pub version: str
+    /// `.None` when the version stays.
+    @std.Json(omit_empty)
+    pub checksum: Option<str> = .None
+    @std.Json(omit_empty)
+    pub added: Vec<str> = []
+    @std.Json(omit_empty)
+    pub dropped: Vec<str> = []
+}
+
+/// A line of a manifest that an update changes together with the lock file.
+@derive(Eq, std.Json)
+pub struct RequirementChange {
+    pub path: str
+    pub line: u64
+    /// The whole line, without its ending.
+    pub before: str
+    pub after: str
+}
+
+/// A proposal that is not an edit.
+@derive(std.Json)
+pub struct Skipped {
+    pub name: str
+    pub path: Option<str>
+    pub line: Option<u64>
+    pub reason: str
+}
+
+/// A file as it was read, and its SHA-256.
+struct Source {
+    text: str
+    sha256: str
+}
+
+const NOT_READ_BACK: str = "the new text would not read back as this dependency and version"
+
+/// Every file it writes.
+pub fn Edit.files(e: Edit) -> Vec<str> {
+    let all = [e.path.clone()]
+    for one in e.requirements { all.push(one.path.clone()) }
+    all
+}
+
+/// How many files `edits` write.
+pub fn files_written(edits: [Edit]) -> u64 {
+    let all: Vec<str> = []
+    for e in edits { all.append_cloned(e.files()) }
+    all.sort()
+    all.dedup()
+    all.len()
+}
+
+/// `path` is relative to `root`.
+pub fn read_source(root: str, path: str, ecosystems: [Ecosystem]) -> Source needs { std.sys.Fs } fails { Refused } {
+    let max: u64 = 0
+    for e in ecosystems {
+        if e.reads_file(path) { max = std.num.max(max, e.max_bytes(path)) }
+    }
+    let text = read_text(std.path.join(root, path), max) catch {
+        Refused { why } => fail Refused { why: "cannot read the file: $why" }
+        std.sys.IoError { kind, .. } => fail Refused { why: "cannot read the file: ${kind.message()}" }
+    }
+    let sha256 = std.enc.hex_str(std.crypto.sha256(text))
+    Source { text, sha256 }
+}
+
+/// Whether a lock holds the actions of `root`, or of a directory above it: the scanned one may be a part
+/// of a repository. One that cannot be looked at counts as present.
+pub fn actions_locked(root: str) -> bool needs { std.sys.Fs } {
+    let at = std.sys.Fs.resolve(root) catch { _ => return true }
+    loop {
+        let lock: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.lstat(std.path.join(at, ACTIONS_LOCK))
+        let absent = lock is .Err(e) && e.kind is .NotFound
+        if !absent { return true }
+        at = std.path.parent(at) catch { NotFound {} => return false }
+    }
+}
+
+pub fn must_pin(dep: Dependency, config: Config) -> bool {
+    // Each source of a pin is a pin to keep: the file's own, or the lock file's.
+    dep.pin_source.is_some() || config.pins(dep.ecosystem)
+}
+
+/// Whether `dep` is the reference that the edit is about.
+pub fn Edit.is_about(e: Edit, dep: Dependency) -> bool {
+    dep.ecosystem == e.ecosystem && dep.name == e.name && dep.raw == e.raw && !dep.unresolved
+        && dep.location is .Some(at) && at.line == e.line
+}
+
+/// What `text`, read as the file at `path`, declares.
+pub fn declared_in(ecosystems: [Ecosystem], path: str, text: str) -> Vec<Dependency> fails { Refused } {
+    let all: Vec<Dependency> = []
+    for e in ecosystems {
+        if !e.reads_file(path) { continue }
+        all.append_cloned(e.declared_alone(path, text)?)
+    }
+    all
+}
+
+/// What `line` has before and after its one occurrence of `raw`.
+pub fn around(line: str, raw: str) -> (str, str) fails { Refused } {
+    let parts = line.split(raw)
+    if raw.is_empty() || parts.len() < 2 { fail Refused { why: "`$raw` is not on the line" } }
+    if parts.len() > 2 { fail Refused { why: "`$raw` is on the line more than once" } }
+    (parts[0].clone(), parts[1].clone())
+}
+
+/// `text` with these lines, each as number, before and after, keeping its ending.
+pub fn with_lines(text: str, lines: [(u64, str, str)]) -> str fails { Refused } {
+    let all = text.split("\n")
+    for (number, before, after) in lines {
+        let ending = ""
+        let found = false
+        if number >= 1 && number <= all.len() {
+            let old = all[number - 1].clone()
+            ending = if old.ends_with("\r") && number < all.len() { "\r" } else { "" }
+            found = old == "$before$ending"
+        }
+        if !found { fail Refused { why: "line $number is not `$before`" } }
+        all[number - 1] = "$after$ending"
+    }
+    std.text.join(all, "\n")
+}
+
+/// `text` with the edited lines. Refused unless it reads back as the edits say: the right text on a line is
+/// not enough to be the reference.
+pub fn rewritten(ecosystems: [Ecosystem], path: str, text: str, edits: [Edit]) -> str fails { Refused } {
+    let new_text = with_lines(text, [(e.line, e.before.clone(), e.after.clone()) for e in edits])?
+    let old = declared_in(ecosystems, path, text)?
+    let new = declared_in(ecosystems, path, new_text)?
+    if old.len() != new.len() { fail Refused { why: NOT_READ_BACK } }
+    for i in 0..old.len() {
+        let want = old[i].clone()
+        for e in edits {
+            if !e.is_about(old[i]) { continue }
+            want.version = .Some(e.version.clone())
+            want.pin = e.pin.clone()
+            // An edit that leaves its own reference as it was has changed some other text.
+            if want == old[i] { fail Refused { why: NOT_READ_BACK } }
+            want.pin_source = new[i].pin_source
+            want.raw = new[i].raw.clone()
+            break
+        }
+        if want != new[i] { fail Refused { why: NOT_READ_BACK } }
+    }
+    new_text
+}
+
+/// The proposal to write, and whether the user accepted it by name.
+pub fn DependencyReport.chosen(one: DependencyReport, accept: [str]) -> Option<(Proposal, bool)> {
+    if one.held_back is .Some(held) && held.verdict.action == Action.Review
+        && (accept.any { name => name == one.dependency.name })
+    {
+        return .Some((held.clone(), true))
+    }
+    if one.proposal is .Some(p) { .Some((p.clone(), false)) } else { .None }
+}
+
+/// The version in use, from the file alone, so that `apply` can check what its report shows.
+pub fn Dependency.in_use(d: Dependency) -> str { d.version.clone() ?? d.pin.clone() ?? "-" }
+
+pub fn enabled_in(config: Config) -> Vec<Ecosystem> {
+    [e for e in ECOSYSTEMS if config.enabled.get_cloned(e) ?? true]
+}
+
+/// Gives a finished report its plan, and the sources that failed while it was made. Refused when a name in
+/// `accept` matches no dependency.
+pub fn plan_of(root: str, mut report: Report, config: Config, accept: [str])
+    needs { Access, Fetch, std.Log, std.sys.Fs, std.tasks.Tasks }
+    fails { Refused }
+{
+    for name in accept {
+        if !(report.dependencies.any { d => d.dependency.name == name }) {
+            fail Refused { why: "--accept $name: no dependency has this name" }
+        }
+    }
+    let ecosystems = enabled_in(config)
+    let locked = actions_locked(root)
+    // How many dependencies a line declares, and how many are updated there: the same but for lock files.
+    let declared_at: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    let updated_at: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    for d in report.dependencies {
+        if d.dependency.location is .Some(at) { count_at(mut declared_at, at) }
+        if d.dependency.place() is .Some(at) { count_at(mut updated_at, at) }
+    }
+    let run = lock_run(root, report, config, accept)
+    let updates: Vec<(u64, LockUpdate)> = []
+    let hashes: std.BTreeMap<str, str> = std.BTreeMap.new()
+    let edits: Vec<Edit> = []
+    let skipped: Vec<Skipped> = []
+    for n in 0..report.dependencies.len() {
+        let one = report.dependencies[n].clone()
+        let chosen = one.chosen(accept)
+        let accepted = chosen is .Some(c) && c.1
+        // What is held back is left out even when an older version becomes an edit.
+        if one.held_back is .Some(held) && !accepted {
+            let name = one.dependency.name.clone()
+            let hint = if held.verdict.action == Action.Review { "; pass --accept $name to include it" } else { "" }
+            skipped.push(one.skip("verdict is ${held.verdict.action.name()}$hint"))
+        }
+        if one.newer_rust is .Some(newer) {
+            skipped.push(one.skip("${one.dependency.name} ${newer.version} ${newer.reason}"))
+        }
+        let .Some((proposal, by_name)) = chosen else { continue }
+        let .Some(at) = one.dependency.location else { continue }
+        if one.dependency.ecosystem is .GithubActions && locked {
+            skipped.push(one.skip(
+                "workflow is locked by actions.lock; run gh actions-lock --relock after updating by hand",
+            ))
+            continue
+        }
+        // An entry of a lock file is edited there, not on its manifest line.
+        let same_line = if one.dependency.locked is .Some(entry) { updated_at.get_cloned(entry.at.key()) } else {
+            declared_at.get_cloned(at.key())
+        }
+        if (same_line ?? 0) > 1 {
+            skipped.push(one.skip("another dependency is on the same line"))
+            continue
+        }
+        let made: Result<(), Refused> = try {
+            let pin = pin_to_write(one.dependency, proposal, config)?
+            if one.dependency.locked is .Some(entry) {
+                updates.push((n, LockUpdate {
+                    dep: one.dependency.clone(), entry: entry.clone(), proposal: proposal.clone(), pin, accepted: by_name,
+                }))
+            } else {
+                let source = run.source(at.path)?
+                let edit = line_edit(one.dependency, at, proposal, by_name, pin, source.text, ecosystems)?
+                hashes.insert(edit.path.clone(), source.sha256.clone())
+                edits.push(edit)
+            }
+        }
+        if made is .Err(e) { skipped.push(one.skip(e.why)) }
+    }
+    // In the order `apply` takes them: each is judged on what the earlier ones leave. The fixes of
+    // transitive packages come last, so that no direct update is lost to one.
+    updates.sort_by { a, b =>
+        let order = a.1.dep.transitive.cmp(b.1.dep.transitive)
+        if order is .Equal { by_location(.Some(a.1.entry.at.clone()), .Some(b.1.entry.at.clone())) } else { order }
+    }
+    for (n, update) in updates {
+        let made: Result<(Edit, Vec<str>), Refused> = try run.edit(update)
+        match made {
+            .Ok((edit, files)) => {
+                for path in files { hashes.insert(path.clone(), run.source(path)?.sha256.clone()) }
+                edits.push(edit.clone())
+            }
+            .Err(e) => skipped.push(report.dependencies[n].skip(e.why))
+        }
+    }
+    // Those of a lock file stay in the order they were made.
+    edits.sort_by { a, b =>
+        let order = a.path.cmp(b.path)
+        if order is .Equal && a.lock.is_none() && b.lock.is_none() { a.line.cmp(b.line) } else { order }
+    }
+    report.entering = run.entering.into_values()
+    for error in run.errors {
+        if !(report.errors.any { known => known == error }) { report.errors.push(error.clone()) }
+    }
+    let files: Vec<PlannedFile> = []
+    hashes.for_each { path, sha256 => files.push(PlannedFile { path: path.clone(), sha256: sha256.clone() }) }
+    let expires_at = std.time.format_rfc3339(hours_after(report.generated_at, PLAN_TTL_HOURS))
+    report.plan = .Some(Plan { expires_at, files, edits, skipped })
+}
+
+pub fn hours_after(at: std.time.Timestamp, hours: i64) -> std.time.Timestamp {
+    std.time.Timestamp { ns: at.ns + hours * 3_600_000_000_000 }
+}
+
+priv fn Location.key(at: Location) -> str { "${at.line} ${at.path}" }
+
+priv fn count_at(mut counts: std.BTreeMap<str, u64>, at: Location) { counts.insert(at.key(), (counts.get_cloned(at.key()) ?? 0) + 1) }
+
+priv fn DependencyReport.skip(one: DependencyReport, reason: str) -> Skipped {
+    let at = one.dependency.location.clone()
+    Skipped {
+        name: one.dependency.name.clone(), reason: reason.clone(),
+        path: if at is .Some(at) { .Some(at.path.clone()) } else { .None },
+        line: if at is .Some(at) { .Some(at.line) } else { .None },
+    }
+}
+
+/// The pin that an edit of `dep` writes.
+priv fn pin_to_write(dep: Dependency, proposal: Proposal, config: Config) -> Option<str> fails { Refused } {
+    if !must_pin(dep, config) { return .None }
+    match proposal.pin {
+        .Value(pin) => .Some(pin.clone())
+        // An ecosystem without digests: its rewriting decides.
+        .NotApplicable => .None
+        _ => fail Refused {
+            why: "the reference must be pinned and the digest or commit of ${proposal.version} is unknown",
+        }
+    }
+}
+
+/// The edit of the one line of `text` that names `dep`.
+priv fn line_edit(
+    dep: Dependency, at: Location, proposal: Proposal, accepted: bool, pin: Option<str>, text: str, ecosystems: [Ecosystem],
+) -> Edit
+    fails { Refused }
+{
+    let lines = text_lines(text)
+    if at.line == 0 || at.line > lines.len() { fail Refused { why: "the file no longer has this line" } }
+    let before = lines[at.line - 1].clone()
+    let edit = Edit {
+        ecosystem: dep.ecosystem, name: dep.name.clone(), path: at.path.clone(), line: at.line, raw: dep.raw.clone(),
+        from: dep.in_use(), version: proposal.version.clone(), pin: pin.clone(), before: before.clone(),
+        after: dep.ecosystem.rewrite(dep, before, proposal.version, pin)?, verdict: proposal.verdict.action, accepted,
+    }
+    let _ = rewritten(ecosystems, at.path, text, [edit.clone()])?
+    edit
+}

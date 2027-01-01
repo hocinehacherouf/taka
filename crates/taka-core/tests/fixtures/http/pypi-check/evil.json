@@ -1,0 +1,12 @@
+{
+ "files": [
+  {
+   "filename": "evil-1.0.tar.gz",
+   "hashes": {
+    "sha256": "ab"
+   },
+   "yanked": false,
+   "upload-time": "2024-01-01T00:00:00.123456Z"
+  }
+ ]
+}

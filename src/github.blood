@@ -1,0 +1,280 @@
+/// Actions and reusable workflows: their references, and what the GitHub REST API says of them.
+namespace taka
+
+const GITHUB_HOUR: u64 = 3600
+/// For releases and commits, which hardly ever change.
+const GITHUB_MONTH: u64 = 2_592_000
+const GITHUB_TAG_PAGES: u64 = 10
+
+// The answers, with only what is used of them.
+
+@derive(std.Json)
+struct GithubTag { name: str, commit: GithubSha }
+
+@derive(std.Json)
+struct GithubSha { sha: str }
+
+@derive(std.Json)
+struct GithubRepo {
+    full_name: Option<str>
+    archived: Option<bool>
+}
+
+@derive(std.Json)
+struct GithubRelease { published_at: Option<str> }
+
+@derive(std.Json)
+struct GithubCommit { commit: Option<GithubCommitBody> }
+
+@derive(std.Json)
+struct GithubCommitBody { committer: Option<GithubSignature> }
+
+@derive(std.Json)
+struct GithubSignature { date: Option<str> }
+
+priv fn is_commit_sha(text: str) -> bool {
+    if text.len() != 40 { return false }
+    for i in 0..text.len() {
+        if !std.text.is_ascii_hexdigit(text.byte(i)) { return false }
+    }
+    true
+}
+
+/// A part of an owner or repository name, which goes into a URL.
+priv fn is_repository_part(part: str) -> bool {
+    made_of(part, "._-") && part != "." && part != ".."
+}
+
+/// `owner/repo[/path]@ref`. The name is `owner/repo`: a path names a file of that repository.
+/// A local action (`./`) or an image (`docker://`) does not pass for one: its owner is no name.
+pub fn action_of(uses: str) -> Option<Dependency> {
+    let parts = uses.split("@")
+    if parts.len() != 2 { return .None }
+    let (path, git_ref) = (parts[0].split("/"), parts[1].clone())
+    if path.len() < 2 || !is_repository_part(path[0]) || !is_repository_part(path[1]) { return .None }
+    if !made_of(git_ref, "._-/+") || (git_ref.split("/").any { s => s == "." || s == ".." }) { return .None }
+    let pinned = is_commit_sha(git_ref)
+    .Some(Dependency {
+        ecosystem: .GithubActions, name: "${path[0]}/${path[1]}",
+        version: if pinned { .None } else { .Some(git_ref.clone()) },
+        pin: if pinned { .Some(git_ref.clone()) } else { .None },
+        pin_source: if pinned { .Some(PinSource.Inline) } else { .None },
+        raw: uses.clone(), foreign: .None,
+    })
+}
+
+/// The configuration of the scanned repository can name the API: refused unless it plainly reads as
+/// an HTTPS URL with a host and no user.
+pub fn is_api_url(url: str) -> bool {
+    if !url.starts_with("https://") { return false }
+    for i in 0..url.len() {
+        let b = url.byte(i)
+        // A URL parser drops or rewrites these, and would then read another URL than this one.
+        if b <= 0x20 || b == 0x7f || b == '\\' { return false }
+    }
+    let rest = url[8..].clone()
+    let authority = rest.split("/")[0].split("?")[0].split("#")[0].clone()
+    if authority.is_empty() || authority.starts_with(":") || authority.contains("@") { return false }
+    let parsed: Option<std.url.Url> = try std.url.parse(url)
+    parsed.is_some()
+}
+
+pub fn github_base() -> str needs { Access } fails { SourceError } {
+    let api = Access.github_api()
+    while api.ends_with("/") { api = api[..api.len() - 1].clone() }
+    if !is_api_url(api) { fail .Unexpected("not a usable GitHub API URL") }
+    api
+}
+
+pub fn github_get(url: str, ttl: u64) -> Response needs { Access, Fetch } fails { SourceError } {
+    let host = host_of(Access.github_api())
+    let token = Access.github_token()
+    let headers: Vec<(str, str)> = [("Accept", "application/vnd.github+json")]
+    // Only to the API host, over HTTPS.
+    if token is .Some(t) && url.starts_with("https://") && std.text.eq_ignore_ascii_case(host_of(url), host) {
+        headers.push(("Authorization", "Bearer $t"))
+    }
+    let response = Fetch.send(Request { url: url.clone(), headers, ttl }) catch { e => fail transport_error(host, e) }
+    let status = response.status
+    if (status == 403 || status == 429) && header(response.headers, "x-ratelimit-remaining") == .Some("0") {
+        let hint = if token.is_some() { "" } else { "; set GITHUB_TOKEN to raise it" }
+        fail .Throttled("GitHub API rate limit reached$hint")
+    }
+    ok_status(host, move response)?
+}
+
+/// The record at `path` under `/repos/`.
+priv fn github_record<T: std.Json>(path: str, ttl: u64) -> T needs { Access, Fetch } fails { SourceError } {
+    let url = "${github_base()?}/repos/$path"
+    let response = github_get(url, ttl)?
+    let host = host_of(url)
+    small_json<T>(host, response.body)?
+}
+
+/// Every tag of `repo`, with the commit it points to.
+pub fn action_tags(repo: str) -> Vec<Release> needs { Access, Fetch } fails { SourceError } {
+    let base = github_base()?
+    let host = host_of(base)
+    let url = "$base/repos/$repo/tags?per_page=100"
+    let found: Vec<Release> = []
+    let size: u64 = 0
+    for _ in 0..GITHUB_TAG_PAGES {
+        let response = github_get(url, GITHUB_HOUR)?
+        size += response.body.len()
+        // One limit for all pages: a hostile API cannot make a run hold gigabytes.
+        if size > MAX_BODY { fail .Unexpected("$host: response larger than 32 MiB") }
+        for tag in decode_json<Vec<GithubTag>>(host, response.body)? {
+            if !is_commit_sha(tag.commit.sha) { fail .Unexpected("GitHub API: missing or invalid tag") }
+            found.push(Release {
+                version: tag.name.clone(), pin: .Some(tag.commit.sha.clone()), date: .None, withdrawn: false,
+            })
+        }
+        match next_page(base, response.headers)? {
+            .Some(next) => url = next.clone()
+            .None => return found
+        }
+    }
+    // A cut list could hide the newest version: no answer rather than a wrong one.
+    fail .Unexpected("$host: more than $GITHUB_TAG_PAGES pages of tags")
+}
+
+priv fn github_date(text: Option<str>, what: str) -> std.time.Timestamp fails { SourceError } {
+    let missing = "GitHub API: missing or invalid $what"
+    let .Some(text) = text else { fail .Unexpected(missing) }
+    std.time.parse_rfc3339(text) catch { std.Malformed { .. } => fail .Unexpected(missing) }
+}
+
+/// The release date; for a tag without a release, the date of its commit, which whoever made the
+/// commit chose.
+priv fn dated_tag(repo: str, tag: str) -> Dated needs { Access, Fetch } fails { SourceError } {
+    let segment = ""
+    std.enc.push_percent(mut segment, tag, .Component)
+    let published: Option<str> = .None
+    try {
+        published = github_record<GithubRelease>("$repo/releases/tags/$segment", GITHUB_MONTH)?.published_at.clone()
+    } catch {
+        e => if !(e is .NotFound) { fail e }
+    }
+    if published is .Some(_) { return Dated { at: github_date(published, "release date")?, origin: .Registry } }
+    let sha: Option<str> = .None
+    for one in action_tags(repo)? {
+        if one.version == tag {
+            sha = one.pin.clone()
+            break
+        }
+    }
+    // Neither a release nor a tag: a branch.
+    let .Some(sha) = sha else { fail .NotFound }
+    let record = github_record<GithubCommit>("$repo/commits/$sha", GITHUB_MONTH)?
+    let date: Option<str> = .None
+    if record.commit is .Some(body) && body.committer is .Some(by) { date = by.date.clone() }
+    Dated { at: github_date(date, "commit date")?, origin: .Publisher }
+}
+
+pub fn action_date(repo: str, tag: str) -> Signal<Dated> needs { Access, Fetch } {
+    let dated = dated_tag(repo, tag) catch {
+        e => return .Unknown(if e is .NotFound { NO_RELEASE_DATE.clone() } else { e.text() })
+    }
+    .Value(dated)
+}
+
+/// `line` with the reference `raw` moved to `version`, or to the commit `pin` of that version, which a
+/// comment then names.
+pub fn action_rewrite(raw: str, line: str, version: str, pin: Option<str>) -> str fails { Refused } {
+    if !made_of(version, "._-/+") || (pin is .Some(p) && !is_commit_sha(p)) {
+        fail Refused { why: "not a version or a commit" }
+    }
+    let (before, after) = around(line, raw)?
+    let parts = raw.split("@")
+    if parts.len() < 2 { fail Refused { why: "the reference has no `@`" } }
+    let .Some(pin) = pin else { return "$before${parts[0]}@$version$after" }
+    if version.len() < 2 || !version.starts_with("v") || !std.text.is_ascii_digit(version.byte(1)) {
+        fail Refused { why: "`$version` cannot be written as a version comment" }
+    }
+    if comment_version(raw, line) is .Some(old) {
+        // Its first occurrence: only quotes, braces and `#` come before the comment.
+        let at = after.find(old) catch { NotFound {} => 0 }
+        return "$before${parts[0]}@$pin${after[..at]}$version${after[at + old.len()..]}"
+    }
+    // A comment goes after the closing quote and braces, and hides what follows.
+    let closing: u64 = 0
+    let i: u64 = 0
+    while i < after.len() && std.bytes.find_byte_opt("\"'} \t", after.byte(i)).is_some() {
+        i += 1
+        if after.byte(i - 1) != ' ' && after.byte(i - 1) != '\t' { closing = i }
+    }
+    if i < after.len() && after.byte(i) != '#' {
+        fail Refused { why: "no place for a version comment after the reference" }
+    }
+    "$before${parts[0]}@$pin${after[..closing]} # $version${after[closing..]}"
+}
+
+/// The commit `tag` points to now.
+pub fn action_pin(repo: str, tag: str) -> Signal<str> needs { Access, Fetch } {
+    let tags = action_tags(repo) catch { e => return .Unknown(e.text()) }
+    for one in tags {
+        if one.version == tag && one.pin is .Some(sha) { return .Value(sha.clone()) }
+    }
+    .Unknown(SourceError.NotFound.text())
+}
+
+pub fn action_archived(repo: str) -> Fact needs { Access, Fetch } {
+    let archived = archived_flag(repo) catch { e => return .Unknown(e.text()) }
+    .Bool(archived)
+}
+
+priv fn archived_flag(repo: str) -> bool needs { Access, Fetch } fails { SourceError } {
+    let record = github_record<GithubRepo>(repo, GITHUB_HOUR)?
+    let .Some(archived) = record.archived else { fail .Unexpected("GitHub API: missing or invalid archived flag") }
+    archived
+}
+
+/// The exact version behind a reference, to match advisories and to display.
+pub fn action_exact_version(dep: Dependency, tags: [Release]) -> Option<str> {
+    let commit: Option<str> = dep.pin.clone()
+    if dep.version is .Some(version) {
+        if Tag.parse(version) is .Some(t) && t.is_exact() { return .Some(version.clone()) }
+        if commit is .None {
+            for r in tags {
+                if r.version == version {
+                    commit = r.pin.clone()
+                    break
+                }
+            }
+        }
+    }
+    let .Some(commit) = commit else { return .None }
+    // A plain release before any suffixed tag, then the highest.
+    let best: Option<(bool, Vec<u64>, str)> = .None
+    for r in tags {
+        let .Some(pin) = r.pin else { continue }
+        if !std.text.eq_ignore_ascii_case(pin, commit) { continue }
+        let .Some(t) = Tag.parse(r.version) else { continue }
+        if !t.is_exact() { continue }
+        let key = (t.suffix.is_empty(), t.parts.clone(), r.version.clone())
+        let higher = match best {
+            .Some(b) => key > b
+            .None => true
+        }
+        if higher { best = .Some(key) }
+    }
+    match best {
+        .Some(b) => .Some(b.2.clone())
+        .None => .None
+    }
+}
+
+/// Every advisory of the repository: the caller matches them to versions. OSV finds a package only
+/// under its exact name, so GitHub's spelling is asked for too: `uses:` ignores case and follows
+/// renames.
+pub fn action_advisories(dep: Dependency) -> Vec<Advisory>
+    needs { Access, Fetch, std.Log }
+    fails { SourceError }
+{
+    let record = github_record<GithubRepo>(dep.name, GITHUB_HOUR)?
+    let .Some(canonical) = record.full_name else { fail .Unexpected("GitHub API: missing or invalid repository name") }
+    let names: Vec<str> = [dep.name.clone()]
+    if canonical != dep.name { names.push(canonical.clone()) }
+    names.sort()
+    repository_advisories(names, dep.pin)?
+}

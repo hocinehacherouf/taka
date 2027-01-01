@@ -1,0 +1,118 @@
+{
+ "files": [
+  {
+   "filename": "zope.interface-1.0.tar.gz",
+   "hashes": {
+    "sha256": "ab"
+   },
+   "yanked": false,
+   "upload-time": "2020-01-02T00:00:00Z"
+  },
+  {
+   "filename": "Zope_Interface-1.0.0-py3-none-any.whl",
+   "hashes": {
+    "sha256": "ab"
+   },
+   "yanked": false,
+   "upload-time": "2020-01-01T00:00:00Z"
+  },
+  {
+   "filename": "zope-interface-1.5.zip",
+   "hashes": {
+    "sha256": "ab"
+   },
+   "yanked": false
+  },
+  {
+   "filename": "zope.interface-2.0.tar.bz2",
+   "hashes": {
+    "sha256": "ab"
+   },
+   "yanked": true,
+   "upload-time": "2021-06-01T00:00:00Z"
+  },
+  {
+   "filename": "zope.interface-2.0-py3-none-any.whl",
+   "hashes": {
+    "sha256": "ab"
+   },
+   "yanked": false,
+   "upload-time": "2021-05-01T00:00:00Z"
+  },
+  {
+   "filename": "zope_interface-2.0+cpu-cp312-cp312-linux.whl",
+   "hashes": {
+    "sha256": "ab"
+   },
+   "yanked": false,
+   "upload-time": "2022-01-01T00:00:00Z"
+  },
+  {
+   "filename": "zope.interface-2.1.tar.gz",
+   "hashes": {
+    "sha256": "ab"
+   },
+   "yanked": "broken",
+   "upload-time": "2024-01-01T00:00:00.123456Z"
+  },
+  {
+   "filename": "zope.interface-2.1-py3-none-any.whl",
+   "hashes": {
+    "sha256": "ab"
+   },
+   "yanked": "",
+   "upload-time": "2024-01-01T00:00:00.123456Z"
+  },
+  {
+   "filename": "zope.interface-2.2.tar.gz",
+   "hashes": {
+    "sha256": "ab"
+   },
+   "yanked": null,
+   "upload-time": "2024-01-01T00:00:00.123456Z"
+  },
+  {
+   "filename": "zope.interface-3.0.0rc1.tar.gz",
+   "hashes": {
+    "sha256": "ab"
+   },
+   "yanked": false,
+   "upload-time": "2023-01-01T00:00:00Z"
+  },
+  {
+   "filename": "zope.interface-4.0.0-1.tar.gz",
+   "hashes": {
+    "sha256": "ab"
+   },
+   "yanked": false,
+   "upload-time": "2026-12-30T00:00:00Z"
+  },
+  {
+   "filename": "zope.interface-9.0.win32.exe",
+   "hashes": {
+    "sha256": "ab"
+   },
+   "yanked": false,
+   "upload-time": "2024-01-01T00:00:00.123456Z"
+  },
+  {
+   "filename": "zope.interfaces-9.0.tar.gz",
+   "hashes": {
+    "sha256": "ab"
+   },
+   "yanked": false,
+   "upload-time": "2024-01-01T00:00:00.123456Z"
+  },
+  {
+   "filename": "other-9.0-py3-none-any.whl",
+   "hashes": {
+    "sha256": "ab"
+   },
+   "yanked": false,
+   "upload-time": "2024-01-01T00:00:00.123456Z"
+  },
+  {
+   "filename": "zope.interface-2.3.tar.gz"
+  }
+ ]
+}

@@ -1,0 +1,166 @@
+/// The text of an update of `Cargo.lock`, and of the requirements that change with it.
+namespace taka
+
+const ON_PURPOSE: str = "which holds the version on purpose; change it by hand"
+
+/// Whether the requirements of the project for `dep` admit `version`.
+pub fn crate_admits(dep: Dependency, version: str) -> bool {
+    let .Some(entry) = dep.locked else { return true }
+    let .Ok(declared) = entry.declared else { return true }
+    let old: Option<semver.Version> = try crate_version(dep.version ?? "")
+    let new: Option<semver.Version> = try crate_version(version)
+    let .Some(old) = old else { return true }
+    let .Some(new) = new else { return true }
+    // A declaration that admits neither version is another entry's, unless all of them do.
+    let ours = declared.is_empty()
+    for one in declared {
+        let wanted = crate_requirement(one.requirement) catch { Refused { .. } => return false }
+        if wanted.matches(new) { ours = true } else if wanted.matches(old) { return false }
+    }
+    ours
+}
+
+/// shortcut: no lock file above 4 MiB is written, as each update parses it a few times. Parse it once per
+/// file if a real project has a larger one.
+pub fn crate_lock_fits(dep: Dependency, version: str, lock: str) fails { Refused } {
+    if lock.len() > 4_194_304 {
+        fail Refused { why: with_command(dep, version, "taka does not write a lock file larger than 4 MiB") }
+    }
+}
+
+/// `why` taka does not write the update, and the command that does it if its range stays. None for a
+/// transitive package: `--precise` moves nothing else, and its fix may need that.
+pub fn with_command(dep: Dependency, version: str, why: str) -> str {
+    let old = dep.version.clone() ?? ""
+    // No command from a name or version that could be more than that in a shell.
+    let plain = is_crate_name(dep.name) && Ecosystem.Cargo.reads(old) && Ecosystem.Cargo.reads(version)
+    if dep.transitive || !plain || !Ecosystem.Cargo.in_range(old, version) { return why.clone() }
+    "$why; run cargo update -p ${dep.name}@$old --precise $version"
+}
+
+/// The lock file `text` with `dep`, an entry as the file alone reads, at `version`, changed as `change` says
+/// and no further.
+pub fn crate_relocked(dep: Dependency, text: str, version: str, pin: Option<str>, change: LockChange) -> str fails { Refused } {
+    let written: Result<str, Refused> = try {
+        let lock = crate_graph(text)?
+        let old = lock.entry(dep.name, dep.version ?? "")?
+        let _ = crate_version(version)?
+        // No requirement that taka writes could admit another range.
+        if dep.transitive && !Ecosystem.Cargo.in_range(old.version.to_str(), version) {
+            let needed = "and a package that needs ${dep.name} must change for that"
+            fail Refused { why: "$version is not in the range of ${old.version.to_str()}, $needed" }
+        }
+        lock.updated(old, version, pin, change)?.text()
+    }
+    match written {
+        .Ok(text) => text.clone()
+        .Err(e) => fail Refused { why: with_command(dep, version, e.why) }
+    }
+}
+
+/// What the text of a requirement, which keeps `version` out, becomes.
+priv fn renewed(text: str, version: semver.Version) -> str fails { Refused } {
+    let parsed = crate_requirement(text)?
+    if parsed.len() != 1 { fail Refused { why: ON_PURPOSE } }
+    let .Some(one) = parsed.comparator_cloned(0) else { fail Refused { why: ON_PURPOSE } }
+    // A pre-release may hold an `x`.
+    let numbers = text.split("-")[0].split("+")[0].clone()
+    if !(one.op is .Caret) || numbers.contains("*") || numbers.contains("x") || numbers.contains("X") {
+        fail Refused { why: ON_PURPOSE }
+    }
+    let full = !one.pre.is_empty() || !version.pre.is_empty() || (one.minor.is_some() && one.patch.is_some())
+    let new = if full {
+        "${version.major}.${version.minor}.${version.patch}"
+    } else if one.minor.is_some() {
+        "${version.major}.${version.minor}"
+    } else {
+        "${version.major}"
+    }
+    if !version.pre.is_empty() { new = "$new-${version.pre.as_str()}" }
+    let start = text.skip_bytes(0) { b => b < '0' || b > '9' }
+    "${text[..start]}$new${text[text.trim_end().len()..]}"
+}
+
+/// The lines of the manifest at `path` that change for the crate `name` to go from `old` to `new`.
+pub fn requirement_changes(path: str, text: str, name: str, old: semver.Version, new: semver.Version)
+    -> Vec<RequirementChange>
+    fails { Refused }
+{
+    let doc = toml_doc(text) catch { Refused { why } => fail Refused { why: "$path: $why" } }
+    let tables: Vec<(toml.Value, u64)> = []
+    let targets = doc.under(0, "target")
+    for target in cargo_table(doc.root.get("target")) {
+        tables.push((target.value.clone(), doc.under(targets, target.key)))
+    }
+    if doc.root.get("workspace") is .Some(workspace) { tables.push((workspace, doc.under(0, "workspace"))) }
+    tables.push((doc.root.clone(), 0))
+    // By line, then by place: what the quotes hold and its new text.
+    let edits: Vec<(u64, u64, u64, str)> = []
+    for (table, node) in tables {
+        for kind in ["dependencies", "dev-dependencies", "dev_dependencies", "build-dependencies", "build_dependencies"] {
+            let under = doc.under(node, kind)
+            for e in cargo_table(table.get(kind)) {
+                let .Some((wanted, at)) = crate_required(doc, doc.under(under, e.key), e, name) else { continue }
+                let requirement = crate_requirement(wanted) catch {
+                    Refused { .. } => fail Refused {
+                        why: "$path requires `$wanted`, which does not parse; change that requirement first",
+                    }
+                }
+                if !requirement.matches(old) || requirement.matches(new) { continue }
+                let after = renewed(wanted, new) catch { Refused { why } => fail Refused { why: "$path requires `$wanted`, $why" } }
+                let (start, end, line) = doc.span(at)
+                let checked: Option<semver.VersionReq> = try crate_requirement(after)
+                let sound = checked is .Some(r) && r.matches(new) && !r.matches(old)
+                // Only a text written as it reads can be replaced in place.
+                if !sound || text[start..end] != "\"$wanted\"" {
+                    fail Refused { why: "$path:$line: taka does not rewrite this text" }
+                }
+                edits.push((line, start + 1, end - 1, after))
+            }
+        }
+    }
+    edits.sort()
+    edits.dedup()
+    let lines = text_lines(text)
+    let changes: Vec<RequirementChange> = []
+    for (line, start, end, new_text) in edits {
+        let before = lines[line - 1].clone()
+        let line_start = (std.text.rfind(text[..start], "\n") catch { _ => std.u64.MAX }).wrapping_add(1)
+        let last = changes.len()
+        let after = before.clone()
+        if last > 0 && changes[last - 1].line == line {
+            after = changes[last - 1].after.clone()
+            changes.truncate(last - 1)
+        }
+        // From the left: what was written before moves this one by as much as the line grew.
+        let from = start - line_start + after.len() - before.len()
+        let to = from + (end - start)
+        changes.push(RequirementChange { path: path.clone(), line, before, after: "${after[..from]}$new_text${after[to..]}" })
+    }
+    changes
+}
+
+/// The requirement of the entry `e`, at `node`, with the node of its text, if it declares the crate `name`
+/// from crates.io.
+priv fn crate_required(doc: TomlDoc, node: u64, e: toml.Entry, name: str) -> Option<(str, u64)> {
+    if e.value is .Str(text) { return if crate_key(e.key) == crate_key(name) { .Some((text.clone(), node)) } else { .None } }
+    // Without a version it admits all.
+    let elsewhere = cargo_not_from_crates_io(e.value) || e.value.get("workspace").is_some() || e.value.get("path").is_some()
+    let version = e.value.get_str("version")?
+    if elsewhere || crate_key(e.value.get_str("package") ?? e.key) != crate_key(name) { return .None }
+    .Some((version, doc.under(node, "version")))
+}
+
+/// The first package of `manifests` that the lock file `other` takes from a path, by its name.
+pub fn also_locked(manifests: [(str, str)], other: str) -> Option<str> {
+    let lock: Option<CargoLock> = try cargo_lock(other)
+    let .Some(read) = lock else { return .None }
+    for (_, text) in manifests {
+        let manifest: Option<toml.Value> = try toml_value(text)
+        let .Some(doc) = manifest else { continue }
+        let .Some(package) = doc.get("package") else { continue }
+        let .Some(name) = package.get_str("name") else { continue }
+        if (read.packages.any { p => p.source.is_none() && p.name == name }) { return .Some(name) }
+    }
+    .None
+}

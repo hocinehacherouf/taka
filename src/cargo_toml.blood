@@ -1,0 +1,133 @@
+/// A TOML document that knows the line of each of its keys.
+namespace taka
+
+/// A key of a table, or an item of an array.
+@derive(Eq, Ord)
+priv struct TomlStep {
+    parent: u64
+    key: str
+    /// `std.u64.MAX` for a key.
+    item: u64
+}
+
+pub struct TomlDoc {
+    pub root: toml.Value
+    /// The node of each step, from the root, node 0.
+    priv nodes: std.BTreeMap<TomlStep, u64>
+    /// The line where each node is first written.
+    priv lines: Vec<u64>
+    /// Where the value of each node is in the text, for a value written at once.
+    priv spans: Vec<(u64, u64)>
+    /// The length of the byte order mark, which the places above do not count.
+    priv from: u64
+    priv newlines: Vec<u64>
+}
+
+/// The values of `text`, or the line and what is wrong there.
+pub fn toml_value(text: str) -> toml.Value fails { Refused } {
+    // Cargo reads past one byte order mark.
+    let from: u64 = if text.starts_with("\u{feff}") { "\u{feff}".len() } else { 0 }
+    toml.parse(text[from..]) catch {
+        toml.Error { line, msg, .. } => fail Refused { why: "line $line: $msg" }
+    }
+}
+
+pub fn toml_doc(text: str) -> TomlDoc fails { Refused } {
+    let root = toml_value(text)?
+    let from: u64 = if text.starts_with("\u{feff}") { "\u{feff}".len() } else { 0 }
+    let body = text[from..].clone()
+    let cst = toml.parse_cst_bytes_with(body, .V1_1) catch {
+        toml.Error { line, msg, .. } => fail Refused { why: "line $line: $msg" }
+    }
+    let newlines: Vec<u64> = []
+    for i in 0..body.len() {
+        if body.byte(i) == '\n' { newlines.push(i) }
+    }
+    let doc = TomlDoc { root, nodes: std.BTreeMap.new(), lines: [1], spans: [(0, 0)], from, newlines }
+    for section in cst.sections {
+        let node: u64 = 0
+        let line = if section.header_keys.is_empty() { 1 } else { doc.line_at(section.header_keys[0].span.start) }
+        for part in section.addr {
+            node = doc.step(node, part.key, std.u64.MAX, line)
+            if part.aot_index is .Some(i) { node = doc.step(node, "", i, line) }
+        }
+        // A header is where its table is defined, even when a longer one named it before.
+        if section.kind == toml.HeaderKind.Table { doc.lines[node] = line }
+        for item in section.items {
+            if item is .Entry(entry) {
+                let at = node
+                for key in entry.keys { at = doc.step(at, key.name, std.u64.MAX, doc.line_at(key.span.start)) }
+                doc.spans[at] = (entry.value_span.start, entry.value_span.end)
+                doc.value_lines(at, entry.value)
+            }
+        }
+    }
+    doc
+}
+
+priv fn TomlDoc.step(mut doc: TomlDoc, parent: u64, key: str, item: u64, line: u64) -> u64 {
+    let step = TomlStep { parent, key: key.clone(), item }
+    if doc.nodes.get_cloned(step) is .Some(node) { return node }
+    let node = doc.lines.len()
+    doc.lines.push(line)
+    doc.spans.push((0, 0))
+    doc.nodes.insert(step, node)
+    node
+}
+
+priv fn TomlDoc.line_at(doc: TomlDoc, offset: u64) -> u64 {
+    let low: u64 = 0
+    let high = doc.newlines.len()
+    while low < high {
+        let mid = low + (high - low) / 2
+        if doc.newlines[mid] < offset { low = mid + 1 } else { high = mid }
+    }
+    low + 1
+}
+
+/// The parser bounds the nesting.
+priv fn TomlDoc.value_lines(mut doc: TomlDoc, node: u64, value: toml.CstValue) {
+    match value {
+        .Scalar(_) => {}
+        .Array(arr) => {
+            for i in 0..arr.items.len() {
+                let item = doc.step(node, "", i, doc.line_at(arr.items[i].value_span.start))
+                doc.value_lines(item, arr.items[i].value)
+            }
+        }
+        .InlineTable(table) => {
+            for entry in table.entries {
+                let at = node
+                for key in entry.keys { at = doc.step(at, key.name, std.u64.MAX, doc.line_at(key.span.start)) }
+                doc.spans[at] = (entry.value_span.start, entry.value_span.end)
+                doc.value_lines(at, entry.value)
+            }
+        }
+    }
+}
+
+/// The node of `key` under `node`. A node the document does not have keeps its parent's.
+pub fn TomlDoc.under(doc: TomlDoc, node: u64, key: str) -> u64 {
+    doc.nodes.get_cloned(TomlStep { parent: node, key: key.clone(), item: std.u64.MAX }) ?? node
+}
+
+/// The node of `part` under `node`: a key, or else the place of an item.
+pub fn TomlDoc.step_to(doc: TomlDoc, node: u64, part: str) -> Option<u64> {
+    let key = doc.nodes.get_cloned(TomlStep { parent: node, key: part.clone(), item: std.u64.MAX })
+    if key.is_some() { return key }
+    let place: Option<u64> = try std.num.parse_u64(part)
+    doc.nodes.get_cloned(TomlStep { parent: node, key: "", item: place? })
+}
+
+/// The node of the item `i` of the array at `node`.
+pub fn TomlDoc.item(doc: TomlDoc, node: u64, i: u64) -> u64 {
+    doc.nodes.get_cloned(TomlStep { parent: node, key: "", item: i }) ?? node
+}
+
+pub fn TomlDoc.line(doc: TomlDoc, node: u64) -> u64 { doc.lines[node] }
+
+/// Where the value of `node` starts and ends in the text, and its line. Empty for a table of several parts.
+pub fn TomlDoc.span(doc: TomlDoc, node: u64) -> (u64, u64, u64) {
+    let (start, end) = doc.spans[node]
+    (start + doc.from, end + doc.from, doc.line_at(start))
+}

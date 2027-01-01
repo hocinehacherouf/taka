@@ -1,0 +1,95 @@
+namespace taka
+
+priv fn rule(name: str, tests: [(str, str)], action: Action) -> Rule {
+    let read: Vec<Test> = []
+    for t in tests {
+        if Test.parse(t.0, t.1) is .Some(one) { read.push(one) }
+    }
+    Rule {
+        name: name.clone(), scope: .Candidate, ecosystem: .None, package: .None, update_type: .None,
+        tests: read, action, origin: "test",
+    }
+}
+
+priv fn facts(all: [(Key, Fact)]) -> Map<Key, Fact> {
+    let out: Map<Key, Fact> = Map.new()
+    for one in all { out.insert(one.0, one.1.clone()) }
+    out
+}
+
+priv fn judged(rules: [Rule], all: Map<Key, Fact>) -> str {
+    evaluate(rules, .Candidate, .GithubActions, "actions/checkout", all).rule
+}
+
+test "the first match wins, and the fix of an exploited flaw beats the cooldown" {
+    let rules = [
+        rule("fix", [("fixes.exploited", "true"), ("vulnerabilities", "none"), ("malicious", "false")], .Allow),
+        rule("cooldown", [("age", "< 7d")], .Wait),
+        rule("rest", [], .Allow),
+    ]
+    let age = Fact.Age { days: 2, origin: .Registry }
+    assert judged(rules, facts([
+        (.Age, age.clone()), (.FixesExploited, .Bool(true)), (.Vulnerabilities, .Count(0)), (.Malicious, .Bool(false)),
+    ])) == "fix"
+    assert judged(rules, facts([(.Age, age), (.FixesExploited, .Bool(false))])) == "cooldown"
+}
+
+test "what was not checked is never clean" {
+    let rules = [rule("clean", [("vulnerabilities", "none")], .Allow)]
+    for f in [Fact.NotAssessed, Fact.Unknown("x"), Fact.NotApplicable] {
+        let v = evaluate(rules, .Candidate, .Docker, "nginx", facts([(.Vulnerabilities, f.clone())]))
+        assert v == Verdict { action: .Review, rule: "no-rule-matched", origin: "taka" }
+    }
+}
+
+priv fn day(n: u64) -> Fact { .Age { days: n, origin: .Publisher } }
+
+test "the grammar of a condition" {
+    for (name, text, fact, want) in [
+        ("age", "< 7d", day(6), true), ("age", "< 7d", day(7), false),
+        ("age", "<= 7d", day(7), true), ("age", "<= 7d", day(8), false),
+        ("age", "> 7d", day(8), true), ("age", "> 7d", day(7), false),
+        ("age", ">= 7d", day(7), true), ("age", ">= 7d", day(6), false),
+        ("age.origin", "publisher", day(1), true), ("age.origin", "registry", day(1), false),
+        ("vulnerabilities", "any", Fact.Count(2), true), ("vulnerabilities", "any", Fact.Count(0), false),
+        ("update_type", "minor", Fact.Kind(.Minor), true), ("update_type", "major", Fact.Kind(.Minor), false),
+        ("eol", "not_assessed", Fact.NotAssessed, true), ("eol", "not_applicable", Fact.NotApplicable, true),
+    ] {
+        let .Some(t) = Test.parse(name, text) else { assert false; return }
+        assert t.condition.holds(fact) == want
+    }
+    for (name, text) in [
+        ("agee", "unknown"), ("age", "soon"), ("age", "< 7"), ("age", "< 0d"),
+        ("age.origin", "git"), ("pinned", "maybe"), ("vulnerabilities", "true"), ("update_type", "huge"),
+    ] {
+        assert Test.parse(name, text) is .None
+    }
+}
+
+test "match narrows a rule" {
+    let minor = facts([(.UpdateType, .Kind(.Minor))])
+    for (ecosystem, glob, kind, hit) in [
+        (Option<Ecosystem>.Some(.GithubActions), Option<str>.Some("actions/*"), Option<UpdateType>.Some(.Minor), true),
+        (.Some(.Docker), .None, .None, false),
+        (.None, .Some("docker/*"), .None, false),
+        // `*` crosses `/`.
+        (.None, .Some("*checkout"), .None, true),
+        (.None, .None, .Some(.Major), false),
+    ] {
+        let r = rule("r", [], .Block)
+        r.ecosystem = ecosystem
+        r.package = glob.clone()
+        r.update_type = kind
+        assert (judged([r], minor) == "r") == hit
+    }
+    for (glob, good) in [("a[", false), ("{a", false), ("a}", false), ("a\\", false), ("[]a]", true), ("{a,b}/**", true)] {
+        assert (glob_fault(glob) is .None) == good
+    }
+}
+
+test "a wait ends when its age condition does" {
+    for (text, want) in [("< 7d", Option<u64>.Some(7)), ("<= 7d", .Some(8)), ("> 7d", .None)] {
+        let rules = [rule("w", [("age", text.clone())], .Wait)]
+        assert wait_days(rules, Verdict { action: .Wait, rule: "w", origin: "test" }) == want
+    }
+}

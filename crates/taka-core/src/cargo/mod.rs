@@ -185,8 +185,12 @@ pub(crate) fn also_locked(manifests: &[(&Path, &str)], other: &str) -> Option<St
     names.find(|name| taken.contains(name))
 }
 
-/// `why` taka does not write the update, and the command that does it if its range stays.
+/// `why` taka does not write the update, and the command that does it if its range stays. None for
+/// a transitive package: `--precise` moves nothing else, and its fix may need that.
 fn with_command(dep: &Dependency, version: &str, why: String) -> String {
+    if dep.transitive {
+        return why;
+    }
     let old = dep.reference.version.as_deref().unwrap_or_default();
     // No command from a name or version that could be more than that in a shell.
     let versions = (semver::Version::parse(old), semver::Version::parse(version));

@@ -1867,6 +1867,7 @@ fn apply_writes_a_transitive_package_in_its_range() {
         tamper(&mut plan);
         let error = written(repo.path(), &plan).expect_err(why);
         assert!(error.contains(why), "{error}, not {why}");
+        assert!(!error.contains("run cargo"), "{error}");
         assert_eq!(read(repo.path(), "Cargo.lock"), lock, "{why}");
     }
     // From a pre-release to that of another version.

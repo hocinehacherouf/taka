@@ -562,20 +562,17 @@ impl Ecosystem for Cargo {
                 Ok(listed.iter().map(|(version, _)| version.clone()).collect())
             },
             package: &|id| graph::listed(&*line(id)?).map(Arc::new),
-            kept_out: &|from, id| {
+            too_new: &|id| {
                 let newer = line(id).and_then(|line| too_new(line.rust_version.as_deref(), rust));
-                Ok(match newer {
-                    Err(why) => Some(format!("cannot be read: {why}")),
-                    Ok(Some(why)) => Some(why),
-                    Ok(None) => {
-                        let from = from.map(|from| from.version.to_string());
-                        let verdict = judge(&id.name, from.as_deref(), &id.version.to_string());
-                        let verdict = verdict.map_err(failed)?;
-                        let (action, rule) = (verdict.action, verdict.rule);
-                        let why = || format!("is {} ({rule})", action.name());
-                        (action != Action::Allow).then(why)
-                    }
-                })
+                newer.unwrap_or_else(|why| Some(format!("cannot be read: {why}")))
+            },
+            kept_out: &|from, id| {
+                let from = from.map(|from| from.version.to_string());
+                let verdict = judge(&id.name, from.as_deref(), &id.version.to_string());
+                let verdict = verdict.map_err(failed)?;
+                let (action, rule) = (verdict.action, verdict.rule);
+                let why = || format!("is {} ({rule})", action.name());
+                Ok((action != Action::Allow).then(why))
             },
         };
         let found = graph::solve(&lock, &was, &known, &old, version, &next.cksum, &offers);

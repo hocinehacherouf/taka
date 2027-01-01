@@ -74,7 +74,7 @@ of what the plan left out), when:
 - the checksum in `Cargo.lock` is not that of crates.io;
 - only a line of `[workspace.dependencies]` that no member uses names it.
 
-Only the lowest version that fixes is tried: when it cannot be written, a higher one is not tried.
+Only the version proposed is tried: when it cannot be written, a higher one is not.
 
 No cargo command is printed for a transitive package. Each vulnerable name costs an index file, an
 OSV query and the EPSS scores of what that answers. No name of a package from git, from a path or

@@ -15,6 +15,8 @@ Each breaking change is listed here.
   dependencies the updated entry gains and loses, the other entries that change and the packages
   removed. The report lists the entering versions in `entering`, and a Cargo dependency paired with
   a lock file has `locked`.
+- A direct Cargo dependency whose locked checksum is not that of crates.io is `review`
+  (`source-not-assessed`).
 - New fact `withdrawn` (yanked or deprecated). The presets send it to `review`.
 - The JSON report summary has `advisories_only`, and a report can show the rule
   `source-not-assessed`.

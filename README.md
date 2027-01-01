@@ -113,7 +113,9 @@ know that a new version was yanked after the plan was made.
   `.cargo/config.toml` uses `include`, the packages that depend on it are
   `source-not-assessed` and their names are not sent.
 - A package from git, a URL, a path outside the scanned directory or another registry, or
-  under a Cargo `paths` override, is not judged: it is `review` (`source-not-assessed`).
+  under a Cargo `paths` override, is not judged: it is `review` (`source-not-assessed`). So is a
+  direct Cargo dependency whose locked checksum is not that of crates.io; its name is then sent to
+  crates.io only.
 - Code of the project itself (workspace members, local paths inside it) is not judged.
 - pip: a requirements file that includes one taka does not read, such as `base.in` or a URL,
   is `source-not-assessed` as a whole. Abbreviated options

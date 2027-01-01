@@ -100,7 +100,8 @@ pub struct Dependency {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unresolved_reason: Option<String>,
     /// Set when the package does not come from the ecosystem's own registry: why, such as
-    /// `not from crates.io`. It is then reviewed as it is, and no source is told its name.
+    /// `not from crates.io`. It is then reviewed as it is, and no source is told its name, but for a
+    /// checksum that is not that of crates.io: crates.io was told the name.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub foreign: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]

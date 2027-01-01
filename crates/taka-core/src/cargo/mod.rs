@@ -345,6 +345,16 @@ impl Ecosystem for Cargo {
         Ok(releases.collect())
     }
 
+    fn not_listed_as(&self, dep: &Dependency, versions: &[Release]) -> Option<String> {
+        if dep.reference.pin_source != Some(PinSource::Lockfile) {
+            return None;
+        }
+        let version = dep.reference.version.as_deref()?;
+        let listed = versions.iter().find(|release| release.version == version)?;
+        (listed.pin != dep.reference.pin)
+            .then(|| "the checksum in Cargo.lock is not that of crates.io".into())
+    }
+
     fn date(&self, dep: &Dependency, version: &str, net: &Net) -> Signal<Dated> {
         let lines = match index(&dep.name, net) {
             Ok(lines) => lines,

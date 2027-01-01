@@ -1589,6 +1589,59 @@ fn a_second_update_sees_the_first() {
     assert_eq!(errors.collect::<Vec<_>>(), [failed]);
 }
 
+/// The lock file has another package of that name than the one crates.io lists.
+#[test]
+fn another_checksum_than_crates_io_is_reviewed() {
+    let repo = hand_made(&["p", "q"], &[("p", &[]), ("q", &[])]);
+    let other = json!({"cksum": "c".repeat(64)});
+    let lines = [
+        ("p", "1.0.0", other),
+        ("p", "1.0.1", json!([])),
+        ("q", "1.0.0", json!([])),
+        ("q", "1.0.1", json!([])),
+    ];
+    let fetch = hand_index(&lines, &[]);
+    let config = config::load(repo.path(), None).unwrap();
+    let env = Env::new();
+    let net = Net {
+        fetch: &fetch,
+        github_api_url: &config.github_api_url,
+        now: "2026-12-31T00:00:00Z".parse().unwrap(),
+        env: &env,
+    };
+    let cargo = Cargo::default();
+    let mut report = engine::run(repo.path(), &config, &[&cargo], &net, Mode::Plan);
+    let plan = plan::build(repo.path(), &mut report, &config, &[&cargo], &[], &net).unwrap();
+    let of = |name: &str| {
+        let mut all = report.dependencies.iter();
+        all.find(|d| d.dependency.name == name).unwrap()
+    };
+    let (p, q) = (of("p"), of("q"));
+
+    assert_eq!(
+        (p.finding.action, p.finding.rule.as_str()),
+        (Action::Review, "source-not-assessed")
+    );
+    assert_eq!(
+        p.dependency.foreign.as_deref(),
+        Some("the checksum in Cargo.lock is not that of crates.io")
+    );
+    assert!(p.proposal.is_none() && p.held_back.is_none());
+    // OSV was told `q` only.
+    let sent = fetch.requests();
+    let osv = sent.iter().filter(|r| r.url.contains("osv.dev"));
+    let mut bodies = osv.map(|r| String::from_utf8_lossy(r.body.as_deref().unwrap()));
+    assert!(!bodies.any(|body| body.contains("\"p\"")));
+    // `q` has a proposal, which is left out: the lock file is not what the index lists.
+    assert!(q.proposal.is_some() && plan.edits.is_empty());
+    let why = "the checksum of p 1.0.0 is not that of the index";
+    assert!(
+        plan.skipped.iter().any(|s| s.reason.contains(why)),
+        "{:?}",
+        plan.skipped
+    );
+}
+
 /// `p` and `q` 1.0.1 need `d` ^1.0.1; 1.0.0 is locked, and 1.0.4 is yanked. With the default policy.
 #[test]
 fn what_enters_is_judged() {

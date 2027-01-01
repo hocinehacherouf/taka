@@ -434,6 +434,13 @@ impl Ecosystem for Cargo {
             let lock = lock::Lock::read(content)?;
             let old = dep.reference.version.as_deref().unwrap_or_default();
             let old = lock.entry(&dep.name, old)?;
+            // No requirement that taka writes could admit another range.
+            if dep.transitive && range(&lock::version_of(version)?) != range(&old.version) {
+                return Err(format!(
+                    "{version} is not in the range of {}, and a package that needs {} must change for that",
+                    old.version, dep.name
+                ));
+            }
             Ok(lock.updated(&old, version, pin, change)?.text())
         };
         written().map_err(|why| with_command(dep, version, why))

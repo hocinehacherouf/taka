@@ -702,9 +702,10 @@ fn lock_edit(
         .iter()
         .find(|alone| alone.name == dep.name && alone.reference.version == *version)
         .ok_or_else(|| overtaken(dep, &path, earlier, &left))?;
-    // `apply` reads the lock file alone and refuses these, whatever a manifest pairs with them.
-    if alone.transitive {
-        return Err("a transitive package is not updated".into());
+    // A line of the manifests that no package uses.
+    if alone.transitive && !dep.transitive {
+        let why = "a manifest names it, but only other packages need it: it is not updated";
+        return Err(why.into());
     }
     let requirements = ecosystem.requirements(dep, &proposal.version, &manifests)?;
     if !requirements.is_empty() {
@@ -985,10 +986,6 @@ pub fn apply(
             let body = text.lines().nth(index).unwrap_or_default();
             let locked = dep.reference.pin_source == Some(PinSource::Lockfile);
             let matches = if locked {
-                // `plan` proposes none for these.
-                if dep.transitive {
-                    return Err(refused("a transitive package is not updated").into());
-                }
                 edit.lock.is_some() && body == edit.after
             } else {
                 if edit.lock.is_some() || !edit.requirements.is_empty() {

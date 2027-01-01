@@ -1585,7 +1585,7 @@ fn apply_refuses_a_lock_edit_it_would_not_compute() {
     let lock = read(repo.path(), "Cargo.lock");
     let manifest = read(repo.path(), "Cargo.toml");
     type Case = (&'static str, fn(&mut plan::Edit));
-    let cases: [Case; 6] = [
+    let cases: [Case; 5] = [
         ("does not match", |e| e.lock = None),
         ("the change is not the one", |e| {
             e.lock.as_mut().unwrap().removed = vec!["memchr 2.8.4".into()]
@@ -1597,12 +1597,6 @@ fn apply_refuses_a_lock_edit_it_would_not_compute() {
         ("is not newer", |e| {
             e.version = "1.0.14".into();
             e.pin = Some("0".repeat(64));
-        }),
-        ("transitive", |e| {
-            (e.name, e.line) = ("memchr".into(), 27);
-            (e.raw, e.from) = ("2.8.4".into(), "2.8.4".into());
-            e.before = "name = \"memchr\"".into();
-            e.after = e.before.clone();
         }),
     ];
     for (why, tamper) in cases {
@@ -1659,6 +1653,7 @@ fn golden_requirement(case: &str, folders: &[&str]) -> (tempfile::TempDir, Plan)
             &["Cargo.lock", "Cargo.toml"],
             &[("Cargo.toml", 7, r#"bitflags = "1""#, r#"bitflags = "2""#)],
         ),
+        "transitive" => (&["Cargo.lock", "Cargo.toml"], &[]),
         _ => (
             &[
                 "Cargo.lock",
@@ -1835,6 +1830,42 @@ fn apply_refuses_requirements_it_would_not_compute() {
         assert!(error.contains(why), "case {number}: {error}, not {why}");
         assert_eq!(texts(), before, "case {number}");
     }
+}
+
+#[test]
+fn apply_writes_a_transitive_package_in_its_range() {
+    const LINE: &str = r#"tokio-util = { version = "=0.7.11", features = ["codec"] }"#;
+    let (repo, good) = golden_requirement("transitive", &[""]);
+    let lock = read(repo.path(), "Cargo.lock");
+    type Case = (&'static str, fn(&mut Plan));
+    let cases: [Case; 4] = [
+        ("is not in the range of 1.11.0", |p| {
+            p.edits[0].version = "2.0.0".into()
+        }),
+        // Beside the new one.
+        ("in the range of", |p| {
+            p.edits[0].lock.as_mut().unwrap().kept = true
+        }),
+        ("not those of this update", |p| {
+            p.edits[0].requirements = vec![RequirementChange {
+                path: "Cargo.toml".into(),
+                line: 7,
+                before: LINE.into(),
+                after: LINE.replace("0.7.11", "0.7.12"),
+            }]
+        }),
+        ("Cargo.toml was not read", |p| {
+            p.files.retain(|f| f.path == "Cargo.lock")
+        }),
+    ];
+    for (why, tamper) in cases {
+        let mut plan = good.clone();
+        tamper(&mut plan);
+        let error = written(repo.path(), &plan).expect_err(why);
+        assert!(error.contains(why), "{error}, not {why}");
+        assert_eq!(read(repo.path(), "Cargo.lock"), lock, "{why}");
+    }
+    assert_gives_golden("transitive", repo.path(), &good);
 }
 
 /// A repository of the package `app`, which declares `declared`, with the lock file of `locked`: each
@@ -2857,7 +2888,7 @@ fn the_newest_version_the_requirement_admits_is_proposed() {
 }
 
 /// `itoa` is locked for `shim` alone, but an unused `[workspace.dependencies]` line pairs
-/// it: `apply`, which reads the lock file alone, would refuse the whole plan.
+/// it: `apply` would write it, but nothing says that it needs an update.
 #[test]
 fn a_transitive_entry_paired_with_a_manifest_line_is_left_out() {
     let repo = tempfile::tempdir().unwrap();
@@ -2905,7 +2936,8 @@ fn a_transitive_entry_paired_with_a_manifest_line_is_left_out() {
         .iter()
         .map(|s| (s.name.as_str(), s.reason.as_str()))
         .collect();
-    assert_eq!(skipped, [("itoa", "a transitive package is not updated")]);
+    let why = "a manifest names it, but only other packages need it: it is not updated";
+    assert_eq!(skipped, [("itoa", why)]);
     assert_eq!(written(repo.path(), &plan).unwrap().len(), 1);
 }
 

@@ -58,7 +58,10 @@ pub fn terminal(report: &Report) -> String {
     }
     let mut folded: BTreeMap<String, usize> = BTreeMap::new();
     for one in &report.dependencies {
-        let offers = one.proposal.is_some() || one.held_back.is_some() || one.newer_rust.is_some();
+        let offers = one.proposal.is_some()
+            || one.held_back.is_some()
+            || one.newer_rust.is_some()
+            || one.unfixed.is_some();
         if one.dependency.transitive
             && !offers
             && one.finding.action == Action::Allow
@@ -456,6 +459,10 @@ mod tests {
                     ..one("o/bad", Action::Review, true)
                 },
                 DependencyReport {
+                    unfixed: Some("no newer version fixes it".into()),
+                    ..one("o/allowed-bad", Action::Allow, true)
+                },
+                DependencyReport {
                     proposal: Some(Proposal {
                         version: "v2".into(),
                         pin: Signal::NotApplicable,
@@ -481,7 +488,10 @@ mod tests {
             shown.contains("o/direct") && shown.contains("o/bad") && shown.contains("o/unread"),
             "{shown}"
         );
-        assert!(shown.contains("o/fixed"), "{shown}");
+        assert!(
+            shown.contains("o/fixed") && shown.contains("o/allowed-bad"),
+            "{shown}"
+        );
         let why = "\n  no fix      no newer version fixes it\n";
         assert!(shown.contains(why), "{shown}");
         assert!(!shown.contains("o/fine"), "{shown}");

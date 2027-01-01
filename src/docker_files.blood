@@ -76,6 +76,14 @@ priv fn open_quote(before: u8, word: str) -> u8 {
     open
 }
 
+/// The words of an instruction without `ONBUILD`, which keeps it for the images built from this one, and
+/// whether it is there.
+priv fn instruction_words(text: str) -> (Vec<str>, bool) {
+    let words = words_of(text)
+    if words.len() > 1 && std.text.eq_ignore_ascii_case(words[0], "onbuild") { return (words[1..].to_vec(), true) }
+    (words, false)
+}
+
 /// The terminator that `EOF` or `-"EOF"`, written after `<<`, announces. A stray quote, as in
 /// `echo "use <<EOF"`, means the marker is only text.
 priv fn heredoc_end(written: str) -> Option<str> {
@@ -89,19 +97,22 @@ priv fn heredoc_end(written: str) -> Option<str> {
     if end.is_empty() || end.contains("\"") || end.contains("'") || end.contains("<") { .None } else { .Some(end) }
 }
 
-/// Where each text comes next, so that looking for the end of a heredoc stays cheap.
+/// Where each line comes next, so that looking for the end of a heredoc stays cheap.
 struct NextLines {
     first: std.BTreeMap<str, u64>
     after: Vec<u64>
 }
 
-priv fn NextLines.new(lines: [str]) -> NextLines {
+/// Docker takes a terminator as it is written; after `<<-`, without the tabs before it.
+priv fn NextLines.new(lines: [str], untabbed: bool) -> NextLines {
     let first: std.BTreeMap<str, u64> = std.BTreeMap.new()
     let after: Vec<u64> = [lines.len() for _ in lines]
     let i = lines.len()
     while i > 0 {
         i -= 1
-        let text = trim_spaces(lines[i])
+        let from: u64 = 0
+        while untabbed && from < lines[i].len() && lines[i].byte(from) == '\t' { from += 1 }
+        let text = lines[i][from..].clone()
         after[i] = first.get_cloned(text) ?? lines.len()
         first.insert(text, i)
     }
@@ -117,7 +128,8 @@ priv fn NextLines.find(mut n: NextLines, text: str, from: u64) -> Option<u64> {
 }
 
 priv fn instructions(lines: [str]) -> Vec<Instruction> {
-    let ends = NextLines.new(lines)
+    let ends = NextLines.new(lines, false)
+    let untabbed_ends = NextLines.new(lines, true)
     let escape = escape_byte(lines)
     let all: Vec<Instruction> = []
     let text = ""
@@ -139,11 +151,12 @@ priv fn instructions(lines: [str]) -> Vec<Instruction> {
             continue
         }
         text.push(line)
-        let words = words_of(text)
+        let (words, _) = instruction_words(text)
         if !words.is_empty() && (["run", "copy", "add"].any { k => std.text.eq_ignore_ascii_case(k, words[0]) }) {
             let quote: u8 = 0
             // Whether the word before is `<<` alone.
             let marker = false
+            let dash = false
             for word in words[1..] {
                 let quoted = quote != 0
                 quote = open_quote(quote, word)
@@ -158,10 +171,13 @@ priv fn instructions(lines: [str]) -> Vec<Instruction> {
                 } else {
                     .None
                 }
+                let untabbed = if after.starts_with("<<") { after.starts_with("<<-") } else { dash }
                 marker = !quoted && (after == "<<" || after == "<<-")
+                dash = after == "<<-"
                 // Without its terminator this is not a heredoc, and nothing is skipped.
-                if !quoted && end is .Some(written) && heredoc_end(written) is .Some(end) && ends.find(end, i) is .Some(at) {
-                    i = at + 1
+                if !quoted && end is .Some(written) && heredoc_end(written) is .Some(end) {
+                    let found = if untabbed { untabbed_ends.find(end, i) } else { ends.find(end, i) }
+                    if found is .Some(at) { i = at + 1 }
                 }
             }
         }
@@ -211,7 +227,7 @@ priv fn dockerfile_images(path: str, content: str) -> Vec<Dependency> {
     let read: Set<u64> = Set.new()
     for one in instructions(lines) {
         let _ = read.insert(one.line)
-        let words = words_of(one.text)
+        let (words, later) = instruction_words(one.text)
         // A continued line of blanks.
         if words.is_empty() { continue }
         let names: Vec<str> = []
@@ -241,6 +257,8 @@ priv fn dockerfile_images(path: str, content: str) -> Vec<Dependency> {
             if name == "scratch" { continue }
             let place = Location { path: path.clone(), line: one.line }
             match stages.get_cloned(std.text.ascii_lower_str(name)) {
+                // The stages it will find are those of the other file.
+                .Some(_) if later => found.push(unread_image(name, "a stage of a later build, or an image", place))
                 .Some(true) => {}
                 .Some(false) => found.push(unread_image(name, "a stage named after a heredoc, or an image", place))
                 .None => found.push(image_dependency(name, .Some(place)))

@@ -40,6 +40,8 @@ test "each way npm and pnpm have to take a name elsewhere" {
         (".npmrc", "scope=@a\n@a:registry=https://registry.npmjs.org/\nregistry=https://npm.acme.example/", "minimist", true),
         (".npmrc", "\"registry\"=https://npm.acme.example/", "minimist", true),
         (".npmrc", "registry=https://npm.acme.example/\n[x]\nregistry=https://registry.npmjs.org/", "minimist", true),
+        (".npmrc", "$${SCOPE}:registry=https://npm.acme.example/", "@acme/m", true),
+        (".npmrc", "//npm.acme.example/:_authToken=$${TOKEN}", "minimist", false),
         (".npmrc", "a=b\rregistry=https://npm.acme.example/", "minimist", true),
         ("pnpm-workspace.yaml", "catalog: { minimist: 'npm:@acme/m@1' }", "minimist", true),
         ("pnpm-workspace.yaml", "catalogs: { old: { minimist: 'github:a/b' } }", "minimist", true),

@@ -20,3 +20,35 @@ test "what uv alone declares is read, and a name it takes from elsewhere is not 
     assert [(d.name.clone(), d.foreign.is_some()) for d in found.dependencies]
         == [("b", false), ("b", false), ("c", true), ("d", true)]
 }
+
+test "a uv package that downloads another one is not judged by its name" {
+    let host = "https://files.pythonhosted.org/packages/ab"
+    for (sdist, wheel, foreign) in [
+        ("$host/a_b-1.0.tar.gz", "$host/a_b-1.0-py3-none-any.whl", false),
+        ("$host/a_b-1.0.tar.gz", "https://h.example/a_b-1.0-py3-none-any.whl", true),
+        ("$host/evil-1.0.tar.gz", "$host/a_b-1.0-py3-none-any.whl", true),
+        ("$host/a_b-1.0.tar.gz", "$host/a_b-0.9-py3-none-any.whl", true),
+    ] {
+        let package = "[[package]]\nname = 'a-b'\nversion = '1.0'\nsource = { registry = 'https://pypi.org/simple' }\n"
+        let text = "version = 1\n${package}sdist = { url = '$sdist' }\nwheels = [{ url = '$wheel' }]\n"
+        let found = python_in([RepoFile { path: "uv.lock", text: .Ok(text) }])
+        assert [d.foreign.is_some() for d in found.dependencies] == [foreign]
+    }
+}
+
+test "what a requirements file installs and taka does not judge is said" {
+    for (line, names, errors) in [
+        ("-r prod.txt", 0u64, 1u64), ("-rhttps://u:secret@h.example/r.txt", 0, 1), ("-r constraints.txt", 0, 1),
+        ("-c prod.txt", 0, 0), ("-r requirements/base.txt", 0, 0),
+        ("../lib", 1, 0), ("-e /opt/lib", 1, 0), ("file:///opt/a.whl", 1, 0), ("$${HOME}/a.whl", 1, 0),
+        ("./lib", 0, 0), ("-e .[dev]", 0, 0), ("file:lib/a.whl", 0, 0),
+    ] {
+        let found = python_in([
+            RepoFile { path: "requirements.txt", text: .Ok("$line\n") },
+            RepoFile { path: "requirements/base.txt", text: .Ok("") }, RepoFile { path: "constraints.txt", text: .Ok("") },
+        ])
+        assert found.dependencies.len() == names && found.errors.len() == errors
+        assert found.dependencies.all { d => d.foreign.is_some() }
+        assert found.errors.all { e => !e.message.contains("secret") }
+    }
+}

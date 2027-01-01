@@ -8,6 +8,15 @@ Each breaking change is listed here.
 Scan and plan without changing any file, then apply a plan. The first release: the entries below
 follow the order the work was done in, the latest first.
 
+- taka no longer passes over in silence, or judges as something else:
+  - a file that a requirements file installs with `-r` and taka does not read: it is an error;
+  - a path outside the scanned directory in a requirements file: it is `source-not-assessed`;
+  - a locked npm, pnpm or uv package whose URL is that of another package or version: it is
+    `source-not-assessed`;
+  - a registry that an `.npmrc` sets for a name held in an environment variable: no name is sent;
+  - the images of `ONBUILD COPY --from` and `ONBUILD RUN --mount`, and those after a heredoc whose end is
+    indented: Docker ends it only at the exact line;
+  - the next page of a listing when the registry sends several `Link` headers.
 - taka is written in Blood instead of Rust. The commands, the configuration, the JSON report and the
   plan file are the same. What changes:
   - there is no build for macOS on x86-64, for which Blood has no compiler, and no crate;

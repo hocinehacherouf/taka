@@ -23,3 +23,19 @@ test "aliases cannot make a lock file be walked without end" {
     let found = npm_in([js_file("pnpm-lock.yaml", text)])
     assert found.dependencies.is_empty() && found.errors.len() == 1
 }
+
+test "a locked package that downloads another one is not judged by its name" {
+    let registry = "https://registry.npmjs.org"
+    for (name, url, foreign) in [
+        ("lodash", "$registry/lodash/-/lodash-1.0.0.tgz", false), ("@a/b", "$registry/@a%2fb/-/b-1.0.0.tgz", false),
+        ("lodash", "$registry/evil/-/evil-1.0.0.tgz", true), ("lodash", "$registry/lodash/-/lodash-0.9.0.tgz", true),
+        ("lodash", "$registry/evil/-/evil-1.0.0.tgz?/lodash/-/lodash-1.0.0.tgz", true),
+    ] {
+        let npm = "{\"lockfileVersion\": 3, \"packages\": {\"node_modules/$name\": {\"version\": \"1.0.0\", \"resolved\": \"$url\"}}}"
+        let pnpm = "lockfileVersion: '9.0'\npackages:\n  '$name@1.0.0':\n    resolution: {tarball: '$url'}\n"
+        for file in [js_file("package-lock.json", npm), js_file("pnpm-lock.yaml", pnpm)] {
+            let found = npm_in([file.clone()])
+            assert [d.foreign.is_some() for d in found.dependencies] == [foreign]
+        }
+    }
+}

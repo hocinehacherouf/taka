@@ -20,7 +20,9 @@ use crate::ecosystem::{
     Ecosystem, EntryChange, ExtractedFile, LockChange, Net, RequirementChange, max_bytes,
 };
 use crate::engine;
-use crate::model::{Dependency, EcosystemId, Location, LockEntry, PinSource, Reference, Signal};
+use crate::model::{
+    Dependency, EcosystemId, Fact, Location, LockEntry, PinSource, Reference, Signal, fact,
+};
 use crate::parse::{made_of, read_text_up_to, slashed};
 use crate::policy::{Action, Verdict};
 use crate::report::{DependencyReport, Proposal, Report, ReportError, SCHEMA_VERSION};
@@ -95,6 +97,9 @@ pub struct Applied {
     pub generated_at: Timestamp,
     pub applied: Vec<Edit>,
     pub skipped: Vec<Skipped>,
+    /// The files written when a failure left the others as they were.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub written: Vec<String>,
     pub errors: Vec<ReportError>,
 }
 
@@ -516,7 +521,7 @@ struct Run<'a> {
     ecosystems: &'a [&'a dyn Ecosystem],
     net: &'a Net<'a>,
     sources: BTreeMap<String, Source>,
-    /// Each lock file with the accepted updates so far.
+    /// Each lock file and manifest that the accepted updates change, as they leave it.
     texts: BTreeMap<String, String>,
     /// Those of the report.
     dependencies: &'a [DependencyReport],
@@ -681,6 +686,7 @@ fn lock_edit(
     for manifest in dep.locked.iter().flat_map(|entry| &*entry.manifests) {
         let name = slashed(manifest).ok_or_else(not_utf8)?;
         let (text, sha256) = cached(&mut run.sources, root, &name, ecosystems).clone()?;
+        let text = run.texts.get(&name).cloned().unwrap_or(text);
         hashes.push((name, sha256));
         manifests.push((manifest.as_path(), text));
     }
@@ -697,15 +703,34 @@ fn lock_edit(
     if alone.transitive {
         return Err("a transitive package is not updated".into());
     }
+    let requirements = ecosystem.requirements(dep, &proposal.version, &manifests)?;
+    let mut manifests_after = Vec::new();
+    for (manifest, text) in &manifests {
+        let changes = requirements.iter();
+        let changes = changes.filter(|one| Path::new(&one.path) == *manifest);
+        let lines = changes.map(|one| (one.line, &*one.before, &*one.after));
+        manifests_after.push(with_lines(text, lines)?);
+    }
+    let texts = manifests.iter().zip(&manifests_after);
+    let texts: Vec<(&Path, &str, &str)> = texts.map(|((p, was), now)| (*p, *was, &**now)).collect();
     let judge = |name: &str, from: Option<&str>, version: &str| {
         let from = from.map(|from| version_read(name, from, &path, earlier));
         run.judge_entering(ecosystem, &path, name, from, version)
     };
-    let proven = ecosystem.relocks(dep, &text, &proposal.version, &manifests, &judge, run.net);
+    let proven = ecosystem.relocks(dep, &text, &proposal.version, &texts, &judge, run.net);
     let change = proven.map_err(|(why, failed)| {
         run.errors.extend(failed);
         why
     })?;
+    // The rules may allow such an update, a major too, only for what it fixes.
+    let fixes = proposal.facts.get(fact::FIXES_EXPLOITED);
+    if change.kept && !update.accepted && fixes == Some(&Fact::Bool(true)) {
+        return Err(format!(
+            "{} {}, which is exploited, would stay in the lock file",
+            dep.name,
+            current(alone)
+        ));
+    }
     // Those with a checksum move or are added.
     let entries = change.entries.iter().filter(|one| one.checksum.is_some());
     let mut entering = Vec::new();
@@ -733,12 +758,18 @@ fn lock_edit(
         before: line.into(),
         after: line.into(),
         lock: Some(change),
-        requirements: Vec::new(),
+        requirements,
         verdict: proposal.verdict.action,
         accepted: update.accepted,
     };
     reads_back(ecosystems, &text, &new, &edit)?;
     run.texts.insert(edit.path.clone(), new);
+    // `hashes` has the lock file, then the manifests in this order.
+    for ((name, _), (_, was, now)) in hashes[1..].iter().zip(&texts) {
+        if was != now {
+            run.texts.insert(name.clone(), (*now).into());
+        }
+    }
     run.entering.extend(entering);
     Ok((edit, hashes))
 }
@@ -790,6 +821,15 @@ pub struct Refusal {
     pub message: String,
     /// The paths already replaced; empty when nothing was written.
     pub written: Vec<String>,
+}
+
+impl Refusal {
+    /// Those of `edits` whose files are all written.
+    pub fn done(&self, mut edits: Vec<Edit>) -> Vec<Edit> {
+        let written = |path: &str| self.written.iter().any(|one| one == path);
+        edits.retain(|edit| edit.files().into_iter().all(written));
+        edits
+    }
 }
 
 /// Before the first write, nothing is written.

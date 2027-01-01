@@ -10,7 +10,7 @@ use serde::Deserialize;
 use toml::de::{DeTable, DeValue};
 use toml::{Spanned, Value};
 
-use super::{keeps_out, requirement};
+use super::requirement;
 use crate::discovery::ignore_set;
 use crate::ecosystem::{ByName, ExtractedFile, RequirementChange, by_name, lock_not_read};
 use crate::model::{Declared, Dependency, EcosystemId, Location, LockEntry, PinSource, Reference};
@@ -425,7 +425,11 @@ pub(super) fn requirements(
         let Some((text, at)) = required(key.get_ref(), spec, name) else {
             continue;
         };
-        let wanted = requirement(text).map_err(|_| keeps_out(path, text, "does not parse"))?;
+        let wanted = requirement(text).map_err(|_| {
+            format!(
+                "{shown} requires `{text}`, which does not parse; change that requirement first"
+            )
+        })?;
         if !wanted.matches(old) || wanted.matches(new) {
             continue;
         }

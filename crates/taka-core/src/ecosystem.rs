@@ -230,7 +230,7 @@ pub trait Ecosystem: Sync {
         Err("taka does not write this lock file yet".into())
     }
     /// What `relock` has to change for that update, from what the registry says and `manifests`,
-    /// each a path and its text, those of the whole lock file.
+    /// those of the whole lock file: each a path, its text, and its text as the update leaves it.
     /// `judge` says what may enter beside `dep`: only what it allows does.
     /// `Err` says why it cannot be written and, when a source failed to answer, that failure.
     fn relocks(
@@ -238,7 +238,7 @@ pub trait Ecosystem: Sync {
         _dep: &Dependency,
         _lock: &str,
         _version: &str,
-        _manifests: &[(&Path, &str)],
+        _manifests: &[(&Path, &str, &str)],
         _judge: &MayEnter,
         _net: &Net,
     ) -> Result<LockChange, (String, Option<ReportError>)> {

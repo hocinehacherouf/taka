@@ -14,7 +14,7 @@ use taka_core::ecosystem::{
 };
 use taka_core::engine::{self, Mode};
 use taka_core::fetch::FixtureFetch;
-use taka_core::model::{Declared, Dependency, EcosystemId, Fact, Facts, LockEntry, Signal};
+use taka_core::model::{Declared, Dependency, EcosystemId, Fact, Facts, LockEntry, Signal, fact};
 use taka_core::plan::{self, Plan, PlannedFile};
 use taka_core::policy::{Action, Verdict};
 use taka_core::report::{DependencyReport, Proposal, Report, ReportError, SCHEMA_VERSION, Summary};
@@ -760,7 +760,7 @@ fn relocks(
     dep: &Dependency,
     lock: &str,
     version: &str,
-    manifests: &[(&Path, &str)],
+    manifests: &[(&Path, &str, &str)],
     fetch: &FixtureFetch,
     judge: &MayEnter,
 ) -> Result<LockChange, (String, Option<ReportError>)> {
@@ -834,6 +834,11 @@ fn relocks_accepts_the_golden_cases() {
             "patched",
             &["it/oa/itoa", "pr/oc/proc-macro2", "qu/ot/quote"],
         ),
+        (
+            "requirement-kept",
+            &["bi/tf/bitflags", "re/do/redox_syscall"],
+        ),
+        ("requirement-inherited", &["it/oa/itoa"]),
     ] {
         let dir = fixtures("relock").join(case);
         let update = fs::read_to_string(dir.join("case.txt")).unwrap();
@@ -842,7 +847,6 @@ fn relocks_accepts_the_golden_cases() {
         };
         let before = dir.join("before");
         let lock = fs::read_to_string(before.join("Cargo.lock")).unwrap();
-        let manifest = fs::read_to_string(before.join("Cargo.toml")).unwrap();
         let config = config::load(&before, None).unwrap();
         let found = discover(&before, &config, &[&Cargo::default()]).dependencies;
         let is_p = |d: &&Dependency| {
@@ -850,7 +854,17 @@ fn relocks_accepts_the_golden_cases() {
         };
         let dep = found.iter().find(is_p).unwrap();
         let fetch = FixtureFetch::new(&fixtures("http/cargo"));
-        let manifests = [(Path::new("Cargo.toml"), manifest.as_str())];
+        let manifests: Vec<_> = dep.locked.as_ref().unwrap().manifests.iter().collect();
+        let texts = manifests.into_iter().map(|path| {
+            let old = fs::read_to_string(before.join(path)).unwrap();
+            let new = fs::read_to_string(dir.join("after").join(path));
+            (path, new.unwrap_or_else(|_| old.clone()), old)
+        });
+        let texts: Vec<_> = texts.collect();
+        let manifests = texts
+            .iter()
+            .map(|(path, new, old)| (path.as_path(), &**old, &**new));
+        let manifests: Vec<_> = manifests.collect();
         assert_eq!(
             relocks(dep, &lock, b, &manifests, &fetch, &|_, _, _| Ok(allowed())),
             Ok(golden_change(case)),
@@ -916,7 +930,7 @@ fn world() -> World {
 fn relocks_refuses() {
     type Case = (&'static str, fn(&mut World));
     // What the reason names, or nothing when the update is still accepted.
-    let cases: [Case; 18] = [
+    let cases: [Case; 15] = [
         ("", |_| {}),
         // Another entry's declaration: it admits neither version.
         ("", |w| w.declared = Ok(vec!["1", "^2"])),
@@ -924,18 +938,6 @@ fn relocks_refuses() {
         (
             "p 1.0.1 needs Rust 1.80, more than the 1.70 a manifest declares",
             |w| w.p[1]["rust_version"] = json!("1.80"),
-        ),
-        (
-            "Cargo.toml requires `^2`, which does not admit 1.0.1; change that requirement first",
-            |w| w.declared = Ok(vec!["^2"]),
-        ),
-        (
-            "Cargo.toml requires `=1.0.0`, which does not admit 1.0.1; change that requirement first",
-            |w| w.declared = Ok(vec!["=1.0.0"]),
-        ),
-        (
-            "Cargo.toml requires `one`, which does not parse; change that requirement first",
-            |w| w.declared = Ok(vec!["one"]),
         ),
         ("unread manifest", |w| w.declared = Err("unread manifest")),
         ("not from crates.io", |w| w.foreign = true),
@@ -1020,8 +1022,8 @@ fn relocks_refuses() {
         fs::write(dir.path().join("index.json"), json!(answers).to_string()).unwrap();
         let fetch = FixtureFetch::new(dir.path());
         let manifests = [
-            (Path::new("Cargo.toml"), app),
-            (Path::new("b/Cargo.toml"), b),
+            (Path::new("Cargo.toml"), app, app),
+            (Path::new("b/Cargo.toml"), b, b),
         ];
         let judge =
             |name: &str, _: Option<&str>, version: &str| panic!("{name} {version} would enter");
@@ -1045,10 +1047,8 @@ fn relocks_refuses() {
             assert_eq!(source.as_deref(), outage, "{error}");
             assert!(error.contains(why), "{error}, not {why}");
             let command = "; run cargo update -p p@1.0.0 --precise 1.0.1";
-            // Cargo cannot do an update a manifest keeps out either.
-            let no_command = why.ends_with("requirement first") || why.contains(" needs ");
-            // Nor is it known what cargo would lock when a source fails.
-            let no_command = no_command || outage.is_some();
+            // It is not known what cargo would lock when a source fails.
+            let no_command = why.contains(" needs ") || outage.is_some();
             assert_eq!(!error.ends_with(command), no_command, "{error}");
         }
     }
@@ -1397,7 +1397,12 @@ fn nothing_is_looked_up_under_a_refused_lockfile() {
 }
 
 /// The plan of `root`, on the day the fixtures were recorded.
-fn planned(root: &Path, fetch: &FixtureFetch, report: Option<&mut Report>) -> Plan {
+fn planned(
+    root: &Path,
+    fetch: &FixtureFetch,
+    report: Option<&mut Report>,
+    accept: &[&str],
+) -> Plan {
     let config = config::load(root, None).unwrap();
     let env = Env::new();
     let net = Net {
@@ -1416,7 +1421,8 @@ fn planned(root: &Path, fetch: &FixtureFetch, report: Option<&mut Report>) -> Pl
             Mode::Plan,
         ))
     });
-    plan::build(root, report, &config, &[&Cargo::default()], &[], &net).unwrap()
+    let accept: Vec<String> = accept.iter().map(|name| name.to_string()).collect();
+    plan::build(root, report, &config, &[&Cargo::default()], &accept, &net).unwrap()
 }
 
 fn written(root: &Path, plan: &Plan) -> Result<Vec<plan::Edit>, String> {
@@ -1442,7 +1448,15 @@ fn clean_answers_and(more: Value) -> FixtureFetch {
             entry["body_file"] = json!(dir.join(file));
         }
     }
-    for name in ["itoa", "serde_json", "quote", "indoc", "rustversion"] {
+    for name in [
+        "itoa",
+        "serde_json",
+        "quote",
+        "indoc",
+        "rustversion",
+        "bitflags",
+        "redox_syscall",
+    ] {
         index.push(
             json!({"method": "POST", "url": "https://api.osv.dev/v1/query",
             "body_contains": format!("\"{name}\""), "status": 200, "body": "{}"}),
@@ -1462,7 +1476,7 @@ fn golden() -> (tempfile::TempDir, Plan) {
         let from = fixtures("relock/two-versions/before").join(name);
         fs::copy(from, repo.path().join(name)).unwrap();
     }
-    let plan = planned(repo.path(), &clean_answers(), None);
+    let plan = planned(repo.path(), &clean_answers(), None, &[]);
     // As `apply` gets it: from a file.
     let plan = serde_json::from_str(&serde_json::to_string(&plan).unwrap()).unwrap();
     (repo, plan)
@@ -1490,7 +1504,7 @@ fn added_older() -> (tempfile::TempDir, Plan, Report) {
     };
     let cargo = Cargo::default();
     let mut report = engine::run(repo.path(), &config, &[&cargo], &net, Mode::Plan);
-    let plan = planned(repo.path(), &fetch, Some(&mut report));
+    let plan = planned(repo.path(), &fetch, Some(&mut report), &[]);
     (repo, plan, report)
 }
 
@@ -1527,7 +1541,7 @@ fn plan_and_apply_write_the_lock_file() {
     let padding = "x".repeat(4 * 1024 * 1024);
     let large = format!("{before}\n[metadata]\npadding = \"{padding}\"\n");
     fs::write(repo.path().join("Cargo.lock"), large).unwrap();
-    let plan = planned(repo.path(), &clean_answers(), None);
+    let plan = planned(repo.path(), &clean_answers(), None, &[]);
     assert!(plan.edits.is_empty());
     let why = "larger than 4 MiB; run cargo update -p itoa@1.0.14 --precise 1.0.15";
     let skipped = &plan.skipped;
@@ -1707,26 +1721,46 @@ fn apply_writes_the_requirement_with_the_lock() {
         ("requirement-inherited", &["one", "two"]),
     ] {
         let (repo, plan) = golden_requirement(case, folders);
-        written(repo.path(), &plan).unwrap();
-        let golden = fixtures("relock").join(case);
-        for PlannedFile { path, .. } in &plan.files {
-            let file = path.trim_start_matches("one/").trim_start_matches("two/");
-            let after = match file {
-                "Cargo.lock" => "after.lock".into(),
-                _ => format!("after/{file}"),
-            };
-            let changed = !path.starts_with("two/") && golden.join(&after).exists();
-            let want = if changed {
-                after
-            } else {
-                format!("before/{file}")
-            };
-            assert_eq!(
-                read(repo.path(), path),
-                read(&golden, &want),
-                "{case}: {path}"
-            );
-        }
+        assert_gives_golden(case, repo.path(), &plan);
+    }
+}
+
+fn assert_gives_golden(case: &str, root: &Path, plan: &Plan) {
+    written(root, plan).unwrap();
+    let golden = fixtures("relock").join(case);
+    for PlannedFile { path, .. } in &plan.files {
+        let file = path.trim_start_matches("one/").trim_start_matches("two/");
+        let after = match file {
+            "Cargo.lock" => "after.lock".into(),
+            _ => format!("after/{file}"),
+        };
+        let changed = !path.starts_with("two/") && golden.join(&after).exists();
+        let want = if changed {
+            after
+        } else {
+            format!("before/{file}")
+        };
+        assert_eq!(read(root, path), read(&golden, &want), "{case}: {path}");
+    }
+}
+
+#[test]
+fn plan_writes_the_requirement() {
+    for (case, name) in [
+        ("requirement-kept", "bitflags"),
+        ("requirement-inherited", "itoa"),
+    ] {
+        let (repo, by_hand) = golden_requirement(case, &[""]);
+        let plan = planned(repo.path(), &clean_answers(), None, &[]);
+        assert!(plan.edits.is_empty(), "{:?}", plan.edits);
+        let skipped = plan.skipped.iter().map(|s| (&*s.name, &*s.reason));
+        let why = format!("verdict is review; pass --accept {name} to include it");
+        assert_eq!(skipped.collect::<Vec<_>>(), [(name, &*why)]);
+
+        let plan = planned(repo.path(), &clean_answers(), None, &[name]);
+        let plan: Plan = serde_json::from_str(&serde_json::to_string(&plan).unwrap()).unwrap();
+        assert_eq!(plan, by_hand, "{case}");
+        assert_gives_golden(case, repo.path(), &plan);
     }
 }
 
@@ -1840,8 +1874,8 @@ fn osv(name: &str, status: u16, body: &str) -> Value {
         "body_contains": format!("\"{name}\""), "status": status, "body": body})
 }
 
-/// A report that proposes 1.0.1 for every direct dependency of `root`.
-fn all_proposed(root: &Path) -> Report {
+/// A report that proposes `version` for every direct dependency of `root`.
+fn all_proposed(root: &Path, version: &str) -> Report {
     let config = config::load(root, None).unwrap();
     let found = discover(root, &config, &[&Cargo::default()]).dependencies;
     let verdict = allowed();
@@ -1856,7 +1890,7 @@ fn all_proposed(root: &Path) -> Report {
         advisories: Vec::new(),
         newest: None,
         proposal: Some(Proposal {
-            version: "1.0.1".into(),
+            version: version.into(),
             pin: Signal::Value("b".repeat(64)),
             update_type: UpdateType::Patch,
             facts: Facts::new(),
@@ -1893,8 +1927,13 @@ fn a_second_update_sees_the_first() {
         ("r", "1.0.1", json!([])),
     ];
     let planned_with = |first: &[Value]| {
-        let mut report = all_proposed(repo.path());
-        let plan = planned(repo.path(), &hand_index(&lines, first), Some(&mut report));
+        let mut report = all_proposed(repo.path(), "1.0.1");
+        let plan = planned(
+            repo.path(),
+            &hand_index(&lines, first),
+            Some(&mut report),
+            &[],
+        );
         (plan, report.errors)
     };
 
@@ -1917,6 +1956,90 @@ fn a_second_update_sees_the_first() {
     let errors = errors.iter().map(|e| (&*e.scope, &*e.message));
     let failed = ("r", "index.crates.io: unexpected status 503");
     assert_eq!(errors.collect::<Vec<_>>(), [failed]);
+}
+
+/// `q` keeps the old `p` until its own update, which finds the line as that of `p` left it.
+#[test]
+fn two_breaking_updates_share_a_line() {
+    let made = |p: &str| {
+        let repo = hand_made(&["p", "q"], &[("p", &[]), ("q", &["p"])]);
+        let manifest = format!(
+            "dependencies = {{ p = \"{p}\", q = \"1\" }}\n\n\
+             [package]\nname = \"app\"\nversion = \"0.1.0\"\n"
+        );
+        fs::write(repo.path().join("Cargo.toml"), manifest).unwrap();
+        repo
+    };
+    let on_p = |req: &str| json!([{"name": "p", "req": req, "kind": "normal"}]);
+    let lines = [
+        ("p", "1.0.0", json!([])),
+        ("p", "2.0.0", json!([])),
+        ("q", "1.0.0", on_p("^1")),
+        ("q", "2.0.0", on_p("^2")),
+    ];
+    let repo = made("1");
+    let mut report = all_proposed(repo.path(), "2.0.0");
+    let plan = planned(
+        repo.path(),
+        &hand_index(&lines, &[]),
+        Some(&mut report),
+        &[],
+    );
+    let edits = plan.edits.iter();
+    let edits = edits.map(|e| (e.name.as_str(), e.lock.as_ref().unwrap().kept));
+    let edits: Vec<_> = edits.collect();
+    assert_eq!(edits, [("p", true), ("q", false)], "{:?}", plan.skipped);
+    assert_eq!(
+        plan.edits[1].requirements[0].before,
+        plan.edits[0].requirements[0].after
+    );
+    assert_eq!(plan.edits[1].lock.as_ref().unwrap().removed, ["p 1.0.0"]);
+    written(repo.path(), &plan).unwrap();
+    let manifest = read(repo.path(), "Cargo.toml");
+    assert!(
+        manifest.starts_with("dependencies = { p = \"2\", q = \"2\" }"),
+        "{manifest}"
+    );
+
+    // `q` has no 2.0.0: an exploited `p` 1.0.0 stays only if the user accepts the update.
+    for (requirement, accept, why) in [
+        (
+            "1",
+            &[][..],
+            Some("p 1.0.0, which is exploited, would stay in the lock file"),
+        ),
+        ("1", &["p"], None),
+        ("=1.0.0", &["p"], Some("on purpose")),
+    ] {
+        let repo = made(requirement);
+        let mut report = all_proposed(repo.path(), "2.0.0");
+        report.dependencies.retain(|one| one.dependency.name == "p");
+        let [p] = &mut report.dependencies[..] else {
+            panic!("{:?}", report.dependencies);
+        };
+        let proposal = p.proposal.as_mut().unwrap();
+        let fixes = (fact::FIXES_EXPLOITED, Fact::Bool(true));
+        proposal.facts.extend([fixes]);
+        if !accept.is_empty() {
+            proposal.verdict.action = Action::Review;
+            p.held_back = p.proposal.take();
+        }
+        let fetch = hand_index(&lines[..3], &[]);
+        let plan = planned(repo.path(), &fetch, Some(&mut report), accept);
+        match why {
+            None => {
+                assert_eq!(plan.edits.len(), 1, "{:?}", plan.skipped);
+                written(repo.path(), &plan).unwrap();
+                assert!(read(repo.path(), "Cargo.toml").contains("p = \"2\""));
+            }
+            Some(why) => {
+                assert!(plan.edits.is_empty(), "{:?}", plan.edits);
+                let reason = &plan.skipped[0].reason;
+                assert!(reason.contains(why), "{reason}");
+                assert!(!reason.contains("run cargo"), "{reason}");
+            }
+        }
+    }
 }
 
 /// From git, another registry or a `[patch]`, one of them to a path inside the project.
@@ -1978,7 +2101,7 @@ fn no_name_from_elsewhere_is_sent() {
     };
     let cargo = Cargo::default();
     let mut report = engine::run(root, &config, &[&cargo], &net, Mode::Plan);
-    let plan = planned(root, &fetch, Some(&mut report));
+    let plan = planned(root, &fetch, Some(&mut report), &[]);
     written(root, &plan).unwrap();
 
     assert_not_sent(&fetch, "acme");
@@ -2158,8 +2281,8 @@ fn what_enters_is_judged() {
         }
         let fetch = hand_index(&w.lines, &w.first);
         let plan_of = || {
-            let mut report = all_proposed(repo.path());
-            let plan = planned(repo.path(), &fetch, Some(&mut report));
+            let mut report = all_proposed(repo.path(), "1.0.1");
+            let plan = planned(repo.path(), &fetch, Some(&mut report), &[]);
             (plan, report)
         };
         let (plan, report) = plan_of();
@@ -2302,7 +2425,7 @@ fn a_refusal_stays_with_its_lock_file() {
         ("p", "1.0.0", on_d("^1")),
         ("p", "1.0.1", on_d("^1.0.1")),
     ];
-    let plan = planned(repo.path(), &hand_index(&lines, &[]), None);
+    let plan = planned(repo.path(), &hand_index(&lines, &[]), None, &[]);
     let edits = plan.edits.iter().map(|e| (&*e.path, &*e.name));
     let edits: Vec<_> = edits.collect();
     assert_eq!(edits, [("one/Cargo.lock", "p")], "{:?}", plan.skipped);
@@ -2319,8 +2442,13 @@ fn an_update_an_earlier_one_did_is_left_out() {
         ("b", "1.0.0", json!([])),
         ("b", "1.0.1", json!([])),
     ];
-    let mut report = all_proposed(repo.path());
-    let plan = planned(repo.path(), &hand_index(&lines, &[]), Some(&mut report));
+    let mut report = all_proposed(repo.path(), "1.0.1");
+    let plan = planned(
+        repo.path(),
+        &hand_index(&lines, &[]),
+        Some(&mut report),
+        &[],
+    );
     let edits: Vec<_> = plan.edits.iter().map(|e| e.name.as_str()).collect();
     assert_eq!(edits, ["a"], "{:?}", plan.skipped);
     let skipped = plan.skipped.iter().map(|s| (&*s.name, &*s.reason));
@@ -2344,8 +2472,13 @@ fn apply_writes_an_update_after_one_that_removes_entries() {
         ("r", "1.0.0", json!([])),
         ("r", "1.0.1", json!([])),
     ];
-    let mut report = all_proposed(repo.path());
-    let plan = planned(repo.path(), &hand_index(&lines, &[]), Some(&mut report));
+    let mut report = all_proposed(repo.path(), "1.0.1");
+    let plan = planned(
+        repo.path(),
+        &hand_index(&lines, &[]),
+        Some(&mut report),
+        &[],
+    );
     let removed: Vec<_> = plan
         .edits
         .iter()
@@ -2395,7 +2528,7 @@ fn the_newest_version_the_requirement_admits_is_proposed() {
     ]);
     fs::write(http.path().join("index.json"), index.to_string()).unwrap();
 
-    let plan = planned(repo.path(), &FixtureFetch::new(http.path()), None);
+    let plan = planned(repo.path(), &FixtureFetch::new(http.path()), None, &[]);
     let versions: Vec<_> = plan.edits.iter().map(|e| e.version.as_str()).collect();
     assert_eq!(versions, ["0.6.4"], "{:?}", plan.skipped);
     let skipped: Vec<_> = plan.skipped.iter().map(|s| s.reason.as_str()).collect();
@@ -2448,7 +2581,7 @@ fn a_transitive_entry_paired_with_a_manifest_line_is_left_out() {
         {"method": "POST", "url": "https://api.osv.dev/v1/query", "body_contains": "\"shim\"",
          "status": 200, "body": "{}"},
     ]));
-    let plan = planned(repo.path(), &fetch, None);
+    let plan = planned(repo.path(), &fetch, None, &[]);
     let names: Vec<_> = plan.edits.iter().map(|e| e.name.as_str()).collect();
     assert_eq!(names, ["quote"], "{:?}", plan.skipped);
     let skipped: Vec<_> = plan

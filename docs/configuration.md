@@ -138,7 +138,7 @@ fix moves or adds at most 20 other packages. See
 In the report, such a package has:
 
 - `proposal`, and `held_back` when the version that leaves the fewest advisories is not allowed and
-  the proposal leaves more;
+  the proposal, if any, leaves more;
 - `newer_rust` when the version that leaves the fewest needs a newer Rust than the project declares
   and the proposal, if any, leaves more;
 - `unfixed`, the reason, when there is no version to show: the fix is in another range, no newer

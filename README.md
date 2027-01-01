@@ -74,6 +74,8 @@ of what the plan left out), when:
 - the checksum in `Cargo.lock` is not that of crates.io;
 - only a line of `[workspace.dependencies]` that no member uses names it.
 
+Only the lowest version that fixes is tried: when it cannot be written, a higher one is not tried.
+
 No cargo command is printed for a transitive package. Each vulnerable name costs an index file, an
 OSV query and the EPSS scores of what that answers. No name of a package from git, from a path or
 from another registry is sent.
@@ -110,6 +112,8 @@ Every declaration that admits the old version and not the new one changes, in th
 members or in the root `[workspace.dependencies]`, and the requirements and the lock file are one
 edit. The old version can stay in the lock file beside the new one, when another package still
 needs it: `plan` says so, and what was wrong with that version, a vulnerability too, stays with it.
+Accepting such an update can leave the old, vulnerable version locked for another package: the next
+`plan` proposes its fix.
 
 An update is left out, with the reason and no cargo command, when:
 

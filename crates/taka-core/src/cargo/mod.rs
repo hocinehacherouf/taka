@@ -472,11 +472,14 @@ impl Ecosystem for Cargo {
                 _ => return Err(cargo(format!("{} is not in the index", id.label()))),
             }
         }
-        let mut packages: graph::Packages = own.into_iter().collect();
+        let mut known = graph::Known {
+            packages: own.into_iter().collect(),
+            patches: members.patches,
+        };
         for &(id, one) in &said {
             let package = one.package.as_ref();
             let package = package.map_err(|why| cargo(format!("{}: {why}", id.label())))?;
-            packages.insert(id.clone(), package.clone());
+            known.packages.insert(id.clone(), package.clone());
         }
 
         // The new version is the last asked.
@@ -529,7 +532,7 @@ impl Ecosystem for Cargo {
                 })
             },
         };
-        let found = graph::solve(&lock, &packages, &old, version, &next.cksum, &offers);
+        let found = graph::solve(&lock, &known, &old, version, &next.cksum, &offers);
         // No command: most would fail, and the others would lock versions nobody judged.
         found.map_err(|stop| (stop.why, stop.failed))
     }

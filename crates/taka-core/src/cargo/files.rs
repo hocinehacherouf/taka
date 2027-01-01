@@ -193,7 +193,7 @@ pub(super) struct Manifest {
     pub(super) workspace: Option<Tables>,
 }
 
-pub(super) fn from_registry_or_git(spec: &Value) -> bool {
+fn from_registry_or_git(spec: &Value) -> bool {
     // `crates-io` is the name cargo gives crates.io itself.
     let registry = spec.get("registry");
     registry.is_some_and(|name| name.as_str() != Some("crates-io"))
@@ -343,7 +343,7 @@ fn package_name(content: &str) -> Option<String> {
 }
 
 /// What a workspace's `members` and `exclude` say.
-struct Listed {
+pub(super) struct Listed {
     members: GlobSet,
     /// The members written without a pattern, as directories; None for one outside the root.
     ///
@@ -354,7 +354,7 @@ struct Listed {
 }
 
 impl Listed {
-    fn read(dir: &Path, workspace: &Value) -> Self {
+    pub(super) fn read(dir: &Path, workspace: &Value) -> Self {
         let paths = |key: &str| -> Vec<String> {
             let all = workspace.get(key).and_then(Value::as_array);
             let all = all.into_iter().flatten().filter_map(Value::as_str);
@@ -378,7 +378,13 @@ impl Listed {
         under.is_ok_and(|under| self.members.is_match(under)) && !self.excludes(dir)
     }
 
-    fn excludes(&self, dir: &Path) -> bool {
+    /// Whether cargo takes the package of `dir` in by what is listed: a member written without a
+    /// pattern is one even under an excluded directory.
+    pub(super) fn takes(&self, root: &Path, dir: &Path) -> bool {
+        self.has(root, dir) || self.named.iter().flatten().any(|named| named == dir)
+    }
+
+    pub(super) fn excludes(&self, dir: &Path) -> bool {
         dir.ancestors().any(|dir| self.excluded.contains(dir))
     }
 

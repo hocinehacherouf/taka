@@ -1,13 +1,13 @@
 //! Whether cargo would keep a `Cargo.lock` as it is, by the manifests and the index alone.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde::Deserialize;
 use toml::Value;
 
-use super::files::{CRATES_IO, FOREIGN, MANIFEST, Manifest, Tables, from_registry_or_git};
+use super::files::{CRATES_IO, FOREIGN, Listed, MANIFEST, Manifest, Tables, without_commit};
 use super::lock::{Entry, Id, Lock, range, version_of};
 use super::{IndexLine, requirement};
 use crate::ecosystem::LockChange;
@@ -29,23 +29,40 @@ struct Needs {
     /// What the features call it.
     key: String,
     krate: String,
-    /// None for a path without a version: even a pre-release fits.
+    /// None for a path or a git package without a version: even a pre-release fits.
     wants: Option<semver::VersionReq>,
     dev: bool,
     optional: bool,
     default: bool,
     features: Vec<String>,
-    path: bool,
+    origin: Origin,
+}
+
+/// Where a requirement is taken from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Origin {
+    CratesIo,
+    /// As the lock file writes it, without the commit: `git+URL?tag=v1`.
+    Git(String),
+    /// Another registry: the manifest gives a name, the lock file an address.
+    Registry,
+    Path,
+}
+
+impl Origin {
+    fn is_of(&self, id: &Id) -> bool {
+        let source = id.source.as_deref();
+        match self {
+            // Cargo writes the sparse source as the other.
+            Origin::CratesIo => source == Some(CRATES_IO[0]),
+            Origin::Git(url) => source.map(without_commit) == Some(url),
+            Origin::Registry => id.elsewhere() && !source.is_some_and(|s| s.starts_with("git+")),
+            Origin::Path => source.is_none(),
+        }
+    }
 }
 
 impl Needs {
-    fn fits(&self, id: &Id) -> bool {
-        id.name == self.krate
-            // Cargo writes the sparse source as the other.
-            && id.source.as_deref() == (!self.path).then_some(CRATES_IO[0])
-            && self.wants.as_ref().is_none_or(|w| w.matches(&id.version))
-    }
-
     fn unmet(&self, by: &Id, why: &str) -> String {
         let wants = self.wants.as_ref().map(|w| format!(" {w}"));
         let (by, krate) = (by.label(), &self.krate);
@@ -174,6 +191,8 @@ pub(super) struct Members {
     pub packages: BTreeMap<(String, semver::Version), Arc<Package>>,
     /// The lowest rust-version a member declares.
     pub rust: Option<semver::Version>,
+    /// What `[patch.crates-io]` of the root manifest puts in the place of each name.
+    pub patches: BTreeMap<String, Vec<Origin>>,
 }
 
 /// What [`Tables`] and [`Manifest`] leave out of a manifest.
@@ -183,14 +202,14 @@ struct Rest {
     #[serde(default)]
     features: BTreeMap<String, Vec<String>>,
     workspace: Option<Workspace>,
+    #[serde(default)]
+    patch: BTreeMap<String, BTreeMap<String, Value>>,
 }
 
 #[derive(Default, Deserialize)]
 struct Workspace {
     #[serde(default)]
     package: About,
-    #[serde(default)]
-    exclude: Vec<String>,
 }
 
 #[derive(Default, Deserialize)]
@@ -207,6 +226,13 @@ struct Spec {
     version: Option<String>,
     package: Option<String>,
     path: Option<String>,
+    git: Option<String>,
+    branch: Option<String>,
+    tag: Option<String>,
+    rev: Option<String>,
+    registry: Option<String>,
+    #[serde(rename = "registry-index")]
+    registry_index: Option<String>,
     #[serde(default)]
     optional: bool,
     #[serde(default)]
@@ -215,10 +241,37 @@ struct Spec {
     default: Option<bool>,
 }
 
-fn spec(value: &Value) -> Result<Spec, String> {
-    if from_registry_or_git(value) {
-        return Err(FOREIGN.into());
+impl Spec {
+    fn origin(&self) -> Result<Origin, String> {
+        if self.path.is_some() {
+            return Ok(Origin::Path);
+        }
+        if let Some(url) = &self.git {
+            let kinds = [
+                ("branch", &self.branch),
+                ("tag", &self.tag),
+                ("rev", &self.rev),
+            ];
+            let mut given = kinds
+                .iter()
+                .filter_map(|(kind, name)| Some(format!("?{kind}={}", name.as_ref()?)));
+            let reference = given.next().unwrap_or_default();
+            if given.next().is_some() {
+                return Err("it has more than one of `branch`, `tag` and `rev`".into());
+            }
+            return Ok(Origin::Git(format!("git+{url}{reference}")));
+        }
+        // `crates-io` is the name cargo gives crates.io itself.
+        let named = self.registry.as_ref().is_some_and(|r| r != "crates-io");
+        Ok(if named || self.registry_index.is_some() {
+            Origin::Registry
+        } else {
+            Origin::CratesIo
+        })
     }
+}
+
+fn spec(value: &Value) -> Result<Spec, String> {
     if let Some(version) = value.as_str() {
         return Ok(Spec {
             version: Some(version.into()),
@@ -239,9 +292,9 @@ fn needs(key: &str, value: &Value, dev: bool, base: Option<&Spec>) -> Result<Nee
     // Beside `workspace = true`, cargo ignores these.
     let named = base.unwrap_or(&own);
     let version = named.version.as_ref();
-    let path = named.path.is_some();
+    let origin = named.origin()?;
     let wants = match version {
-        None if path => None,
+        None if matches!(origin, Origin::Path | Origin::Git(_)) => None,
         version => Some(requirement(version.map_or("*", String::as_str))?),
     };
     let krate = named.package.as_ref();
@@ -260,7 +313,7 @@ fn needs(key: &str, value: &Value, dev: bool, base: Option<&Spec>) -> Result<Nee
         optional: own.optional,
         default: default.unwrap_or(true),
         features: shared.chain(&own.features).cloned().collect(),
-        path,
+        origin,
     })
 }
 
@@ -273,7 +326,31 @@ pub(super) fn rust_version(text: &str) -> Result<semver::Version, String> {
     version_of(&text)
 }
 
-/// `root` is the directory of the lock file; the manifests are all those it covers.
+/// `[patch.crates-io]`, by the name of the package.
+fn patches(
+    tables: BTreeMap<String, BTreeMap<String, Value>>,
+) -> Result<BTreeMap<String, Vec<Origin>>, String> {
+    let mut patches: BTreeMap<String, Vec<Origin>> = BTreeMap::new();
+    for (of, table) in tables {
+        if of != "crates-io" {
+            return Err(format!("taka does not read `[patch.\"{of}\"]`"));
+        }
+        for (key, value) in table {
+            let of_key = |why: String| format!("the patch of `{key}`: {why}");
+            let spec = spec(&value).map_err(of_key)?;
+            let origin = spec.origin().map_err(of_key)?;
+            if !matches!(origin, Origin::Git(_) | Origin::Path) {
+                return Err(of_key("it is neither from git nor from a path".into()));
+            }
+            let name = spec.package.unwrap_or(key);
+            patches.entry(name).or_default().push(origin);
+        }
+    }
+    Ok(patches)
+}
+
+/// The packages cargo takes as members of the workspace at `root`, the directory of the lock
+/// file, among the manifests it covers.
 pub(super) fn members(root: &Path, manifests: &[(&Path, &str)]) -> Result<Members, String> {
     let top = root.join(MANIFEST);
     let first = manifests.iter().find(|(path, _)| *path == top);
@@ -284,11 +361,22 @@ pub(super) fn members(root: &Path, manifests: &[(&Path, &str)]) -> Result<Member
         .iter()
         .map(|(key, value)| (key.get_ref().as_str(), spec(value)))
         .collect();
-    let workspace = toml_document::<Rest>(first)?.workspace;
-    let alone = workspace.is_none();
+    let Rest {
+        workspace, patch, ..
+    } = toml_document(first)?;
     let workspace = workspace.unwrap_or_default();
-    let excluded = workspace.exclude.iter();
-    let excluded: BTreeSet<_> = excluded.filter_map(|path| inside(root, path)).collect();
+    let patches = patches(patch)?;
+    let listed = toml_document::<toml::Table>(first)?;
+    let listed = listed.get("workspace").map(|w| Listed::read(root, w));
+
+    let dirs = manifests.iter().filter_map(|&(path, content)| {
+        let dir = path.parent()?;
+        Some((dir.to_path_buf(), (path, content)))
+    });
+    let mut unread: BTreeMap<PathBuf, _> = dirs.collect();
+    let named = |dir: &PathBuf| listed.as_ref().is_some_and(|l| l.takes(root, dir));
+    let mut next: Vec<PathBuf> = unread.keys().filter(|dir| named(dir)).cloned().collect();
+    next.push(root.into());
 
     let mut packages = BTreeMap::new();
     let mut names = BTreeSet::new();
@@ -296,11 +384,11 @@ pub(super) fn members(root: &Path, manifests: &[(&Path, &str)]) -> Result<Member
     // shortcut: at most 4 MiB taken from `[workspace.dependencies]`, which a crafted manifest
     // can take thousands of times. Raise it if a real workspace has more.
     let mut left = 4 * 1024 * 1024_usize;
-    for &(path, content) in manifests {
+    while let Some(dir) = next.pop() {
+        let Some((path, content)) = unread.remove(&dir) else {
+            continue;
+        };
         let of = |why: String| format!("{}: {why}", path.display());
-        if path != top && (alone || path.ancestors().any(|dir| excluded.contains(dir))) {
-            return Err(of("not a member of the workspace".into()));
-        }
         let rest: Rest = toml_document(content).map_err(of)?;
         let Some(about) = rest.package else {
             continue;
@@ -356,6 +444,16 @@ pub(super) fn members(root: &Path, manifests: &[(&Path, &str)]) -> Result<Member
                         left = rest.ok_or("the workspace gives its members too much")?;
                         base = Some(found);
                     }
+                    let (from, path) = match base {
+                        Some(base) => (root, base.path.as_deref()),
+                        None => (dir.as_path(), value.get("path").and_then(Value::as_str)),
+                    };
+                    let taken = path.and_then(|path| inside(from, path));
+                    // What a member takes from a path in the workspace is one too.
+                    next.extend(taken.filter(|dir| {
+                        let listed = listed.as_ref();
+                        dir.starts_with(root) && listed.is_some_and(|l| !l.excludes(dir))
+                    }));
                     dependencies.push(needs(key, &value, dev, base).map_err(of_key)?);
                 }
             }
@@ -370,7 +468,11 @@ pub(super) fn members(root: &Path, manifests: &[(&Path, &str)]) -> Result<Member
         let package = Package::new(dependencies, rest.features, about.links);
         packages.insert((name, version), Arc::new(package));
     }
-    Ok(Members { packages, rust })
+    Ok(Members {
+        packages,
+        rust,
+        patches,
+    })
 }
 
 /// Without the development dependencies.
@@ -394,7 +496,7 @@ pub(super) fn listed(line: &IndexLine) -> Result<Package, String> {
             optional: dep.optional,
             default: dep.default_features.unwrap_or(true),
             features: dep.features.clone(),
-            path: false,
+            origin: Origin::CratesIo,
         })
     });
     let dependencies = dependencies.collect::<Result<_, _>>()?;
@@ -415,15 +517,69 @@ pub(super) fn listed(line: &IndexLine) -> Result<Package, String> {
     Ok(package)
 }
 
-/// Every entry of the lock, P at its new version, and what the search brings in.
-pub(super) type Packages = BTreeMap<Id, Arc<Package>>;
+/// What taka knows of a lock file.
+#[derive(Clone)]
+pub(super) struct Known {
+    /// The members, every entry from crates.io, P at its new version, and what the search brings in.
+    pub packages: BTreeMap<Id, Arc<Package>>,
+    pub patches: BTreeMap<String, Vec<Origin>>,
+}
+
+impl Known {
+    /// Not from crates.io, and no manifest says what it needs.
+    fn fixed(&self, id: &Id) -> bool {
+        !id.listed() && !self.packages.contains_key(id)
+    }
+
+    /// The fixed packages of `lock` and all they reach: what they need of it is not known, so it
+    /// stays as it is.
+    fn cone<'a>(&self, lock: &'a Lock) -> BTreeSet<&'a Id> {
+        lock.reach(lock.packages.keys().filter(|id| self.fixed(id)))
+    }
+
+    fn links(&self, id: &Id) -> Option<&str> {
+        self.packages.get(id)?.links.as_deref()
+    }
+
+    fn package(&self, id: &Id) -> Result<&Package, String> {
+        let found = self.packages.get(id).map(Arc::as_ref);
+        found.ok_or_else(|| format!("nothing says what {} needs", id.label()))
+    }
+
+    fn fits(&self, needs: &Needs, id: &Id) -> bool {
+        let patched = || {
+            let patches = self.patches.get(&id.name).into_iter().flatten();
+            needs.origin == Origin::CratesIo && patches.into_iter().any(|patch| patch.is_of(id))
+        };
+        id.name == needs.krate
+            && needs.wants.as_ref().is_none_or(|w| w.matches(&id.version))
+            && (needs.origin.is_of(id) || patched())
+    }
+
+    /// Those of `among` that fit, in their order, all from one source.
+    fn fitting<'a>(
+        &self,
+        needs: &Needs,
+        among: impl IntoIterator<Item = &'a Id>,
+    ) -> Result<Vec<&'a Id>, String> {
+        let among = among.into_iter();
+        let fit: Vec<&Id> = among.filter(|id| self.fits(needs, id)).collect();
+        if fit.windows(2).any(|pair| pair[0].source != pair[1].source) {
+            return Err(format!(
+                "{} is locked from two sources that fit",
+                needs.krate
+            ));
+        }
+        Ok(fit)
+    }
+}
 
 /// The features asked of a package; None for the default ones, which it may not have.
 type Asked<'a> = BTreeSet<Option<&'a str>>;
 
 /// What cargo finds of a package from the members.
 #[derive(Default)]
-struct Found<'a> {
+pub(super) struct Found<'a> {
     asked: Asked<'a>,
     /// The packages it takes, each with the dependencies it is taken for.
     takes: BTreeMap<&'a Id, Vec<&'a Needs>>,
@@ -432,34 +588,35 @@ struct Found<'a> {
 /// A package, a dependency that nothing in its entry fits, and the features asked of it.
 type Unmet<'a> = (&'a Id, &'a Needs, BTreeSet<&'a str>);
 
-fn package<'a>(packages: &'a Packages, id: &Id) -> Result<&'a Package, String> {
-    let found = packages.get(id).map(Arc::as_ref);
-    found.ok_or_else(|| format!("nothing says what {} needs", id.label()))
-}
-
-/// What cargo finds, first in first out from the members, and the first dependency not met.
+/// What cargo finds, first in first out from the members, and the first dependency not met. A
+/// fixed package is not opened.
 fn walk<'a>(
     lock: &'a Lock,
-    packages: &'a Packages,
+    known: &'a Known,
 ) -> Result<(BTreeMap<&'a Id, Found<'a>>, Option<Unmet<'a>>), String> {
     let mut found: BTreeMap<&Id, Found> = BTreeMap::new();
     let mut unmet = None;
     // The members, with every feature.
-    for id in lock.packages.keys().filter(|id| id.source.is_none()) {
-        let features = package(packages, id)?.features.keys();
+    let own = lock.packages.keys().filter(|id| id.source.is_none());
+    for id in own.filter(|id| !known.fixed(id)) {
+        let features = known.package(id)?.features.keys();
         let asked = features.map(|name| Some(name.as_str())).collect();
         let takes = BTreeMap::new();
         found.insert(id, Found { asked, takes });
     }
     let mut next: VecDeque<&Id> = found.keys().copied().collect();
     while let Some(id) = next.pop_front() {
+        if known.fixed(id) {
+            continue;
+        }
         let entry = lock.packages.get(id).ok_or("an entry is not locked")?;
         let asked = &found.entry(id).or_default().asked;
-        let used = package(packages, id)?.used(asked);
+        let used = known.package(id)?.used(asked);
         let mut takes: BTreeMap<&Id, Vec<&Needs>> = BTreeMap::new();
         for (needs, features) in used.map_err(|why| format!("{} {why}", id.label()))? {
             // The first is the lowest, which is the one cargo takes.
-            let Some(to) = entry.dependencies.iter().find(|to| needs.fits(to)) else {
+            let fit = known.fitting(needs, &entry.dependencies)?;
+            let Some(&to) = fit.first() else {
                 unmet.get_or_insert((id, needs, features));
                 continue;
             };
@@ -478,70 +635,91 @@ fn walk<'a>(
     Ok((found, unmet))
 }
 
-/// Whether cargo would keep `lock` as it is.
-pub(super) fn check<'a>(lock: &'a Lock, packages: &'a Packages) -> Result<(), String> {
-    let mut own = packages.keys().filter(|id| id.source.is_none());
+/// What the walk finds, when `lock` is one that cargo would keep as far as taka can tell.
+pub(super) fn check<'a>(
+    lock: &'a Lock,
+    known: &'a Known,
+) -> Result<BTreeMap<&'a Id, Found<'a>>, String> {
+    let mut own = known.packages.keys().filter(|id| id.source.is_none());
     if let Some(id) = own.find(|id| !lock.packages.contains_key(id)) {
         return Err(format!("{} is not locked", id.label()));
     }
     for (id, entry) in &lock.packages {
-        if entry.checksum != package(packages, id)?.checksum {
+        if !known.fixed(id) && entry.checksum != known.package(id)?.checksum {
             let id = id.label();
             return Err(format!("the checksum of {id} is not that of the index"));
         }
     }
-    let (found, unmet) = walk(lock, packages)?;
+    for (name, origins) in &known.patches {
+        let locked = |origin: &Origin| {
+            let mut ids = lock.packages.keys();
+            ids.any(|id| id.name == *name && origin.is_of(id))
+        };
+        if !origins.iter().all(locked) {
+            return Err(format!("no package is locked for the patch of {name}"));
+        }
+    }
+    let (found, unmet) = walk(lock, known)?;
     if let Some((id, needs, _)) = unmet {
         return Err(needs.unmet(id, "which its entry does not name"));
     }
-    for (id, Found { takes, .. }) in &found {
-        let named = lock
-            .packages
-            .get(id)
-            .into_iter()
-            .flat_map(|e| &e.dependencies);
-        let mut other = named.filter(|to| !takes.contains_key(to));
-        if let Some(other) = other.next() {
+    let cone = known.cone(lock);
+    let takes = |id: &Id, to: &Id| found.get(id).and_then(|of| of.takes.get(to));
+    for (id, entry) in &lock.packages {
+        if known.fixed(id) || !(found.contains_key(id) || cone.contains(id)) {
+            continue;
+        }
+        let mut other = entry
+            .dependencies
+            .iter()
+            .filter(|to| takes(id, to).is_none());
+        // In the cone, a fixed package may ask for the feature that takes it.
+        let needs = &known.package(id)?.dependencies;
+        let may = |to: &Id| cone.contains(id) && needs.iter().any(|needs| known.fits(needs, to));
+        if let Some(other) = other.find(|to| !may(to)) {
             let (id, other) = (id.label(), other.label());
             return Err(format!(
                 "the dependencies of {id} are not those locked: it does not use {other}"
             ));
         }
     }
-    if let Some(id) = lock.packages.keys().find(|id| !found.contains_key(id)) {
+    let mut needless = lock.packages.keys().filter(|id| !found.contains_key(id));
+    if let Some(id) = needless.find(|id| !cone.contains(id)) {
         return Err(format!("nothing needs {}", id.label()));
     }
 
     let (mut links, mut ranges) = (BTreeMap::new(), BTreeMap::new());
-    for id in found.keys() {
-        if let Some(library) = &package(packages, id)?.links
+    for id in lock.packages.keys() {
+        if let Some(library) = known.links(id)
             && let Some(other) = links.insert(library, id)
         {
             let (one, two) = (other.label(), id.label());
             return Err(format!("{one} and {two} both link `{library}`"));
         }
-        if id.source.is_some()
-            && let Some(other) = ranges.insert((&id.name, range(&id.version)), id)
+        if let Some(source) = id.source.as_deref().map(without_commit)
+            && let Some(other) = ranges.insert((&id.name, range(&id.version), source), id)
         {
             let (one, two) = (other.label(), id.label());
             return Err(format!("{one} and {two} are in one range"));
         }
     }
 
-    // Take away what nothing left takes, but for development: a cycle stays.
-    let taken = |of: &Found<'a>| -> Vec<&'a Id> {
-        let more = of.takes.iter().filter(|(_, by)| by.iter().any(|d| !d.dev));
-        more.map(|(to, _)| *to).collect()
+    // Take away what nothing left takes, but for development: a cycle stays. Of an edge that the
+    // walk does not explain, only the lock file tells.
+    let taken = |id: &'a Id| {
+        let named = lock.packages.get(id).into_iter();
+        let named = named.flat_map(|entry| &entry.dependencies);
+        named.filter(move |to| takes(id, to).is_none_or(|by| by.iter().any(|d| !d.dev)))
     };
-    let mut takers: BTreeMap<&Id, usize> = found.keys().map(|id| (*id, 0)).collect();
-    for to in found.values().flat_map(taken) {
+    let mut takers: BTreeMap<&Id, usize> = lock.packages.keys().map(|id| (id, 0)).collect();
+    for to in lock.packages.keys().flat_map(taken) {
         *takers.entry(to).or_default() += 1;
     }
     let free = takers.iter().filter(|(_, count)| **count == 0);
     let mut free: Vec<&Id> = free.map(|(id, _)| *id).collect();
     while let Some(id) = free.pop() {
         takers.remove(id);
-        for to in found.get(id).into_iter().flat_map(taken) {
+        for to in taken(id) {
             if let Some(count) = takers.get_mut(to) {
                 *count -= 1;
                 if *count == 0 {
@@ -552,6 +730,56 @@ pub(super) fn check<'a>(lock: &'a Lock, packages: &'a Packages) -> Result<(), St
     }
     if let Some(id) = takers.keys().next() {
         return Err(format!("{} is in a cycle, or needed by one", id.label()));
+    }
+    Ok(found)
+}
+
+/// Whether the fixed packages, and all they reach, are left as they were. Each side is a lock
+/// file and what [`check`] finds of it.
+fn relative(
+    (was, before): (&Lock, &BTreeMap<&Id, Found>),
+    (is, after): (&Lock, &BTreeMap<&Id, Found>),
+    known: &Known,
+) -> Result<(), String> {
+    let cone = known.cone(was);
+    if cone.is_empty() {
+        return Ok(());
+    }
+    let reached = is.reach(after.keys().copied());
+    for id in cone {
+        let (label, old, new) = (id.label(), before.get(id), after.get(id));
+        if known.fixed(id) {
+            if !reached.contains(id) {
+                return Err(format!("{label} would go"));
+            }
+            if old.map(|of| &of.asked) != new.map(|of| &of.asked) {
+                return Err(format!("other features are asked of {label}"));
+            }
+        }
+        if was.packages.get(id) != is.packages.get(id) {
+            return Err(format!(
+                "{label} would change, and a package {FOREIGN} may need it"
+            ));
+        }
+        let mut explained = old.into_iter().flat_map(|of| of.takes.keys());
+        let lost = explained.find(|to| !new.is_some_and(|of| of.takes.contains_key(*to)));
+        if let Some(to) = lost {
+            let to = to.label();
+            return Err(format!("nothing shows any more that {label} needs {to}"));
+        }
+    }
+    let linked: BTreeSet<&str> = was
+        .packages
+        .keys()
+        .filter_map(|id| known.links(id))
+        .collect();
+    for id in is.packages.keys() {
+        if let Some(library) = known.links(id).filter(|library| !linked.contains(library)) {
+            let id = id.label();
+            return Err(format!(
+                "{id} links `{library}`, which a package {FOREIGN} may link too"
+            ));
+        }
     }
     Ok(())
 }
@@ -591,6 +819,9 @@ struct Enters {
 struct Search<'a> {
     /// As it was before the update.
     lock: &'a Lock,
+    known: &'a Known,
+    /// [`Known::cone`]: nothing of it changes.
+    cone: BTreeSet<&'a Id>,
     offers: &'a Offers<'a>,
     entered: usize,
     /// How many versions were judged for the dependency at hand.
@@ -630,9 +861,18 @@ impl Search<'_> {
         unmet: &Unmet,
     ) -> Result<Vec<Enters>, Stop> {
         let (by, needs, _) = unmet;
+        // The name of what is not on crates.io is not sent there.
+        if needs.origin != Origin::CratesIo || self.known.patches.contains_key(&needs.krate) {
+            let why = format!("which no package locked fits, and it is patched or {FOREIGN}");
+            return Err(self.stop(needs.unmet(by, &why)));
+        }
         self.judged = 0;
         let mut newest = None;
-        for id in self.versions(&needs.krate)?.filter(|id| needs.fits(id)) {
+        let known = self.known;
+        for id in self
+            .versions(&needs.krate)?
+            .filter(|id| known.fits(needs, id))
+        {
             if self.judged == CANDIDATE_CAP {
                 break;
             }
@@ -660,10 +900,18 @@ impl Search<'_> {
             return Ok(Err("is the version this update replaces".into()));
         }
         let in_range = |id: &&Id| id.name == new.name && range(&id.version) == range(&new.version);
-        let from = lock.packages.keys().find(in_range);
+        let in_range = || lock.packages.keys().filter(in_range);
+        if let Some(other) = in_range().find(|id| !id.listed()) {
+            let other = other.label();
+            return Ok(Err(format!("is in the range of {other}, {FOREIGN}")));
+        }
+        let from = in_range().next();
         if let Some(from) = from {
-            if from.source.is_none() {
-                return Ok(Err("would replace a package of the project".into()));
+            if self.cone.contains(from) {
+                let from = from.label();
+                return Ok(Err(format!(
+                    "would replace {from}, which a package {FOREIGN} may need"
+                )));
             }
             // P, or one that this search moved or added.
             if !self.lock.packages.contains_key(from) {
@@ -686,7 +934,7 @@ impl Search<'_> {
         if let Some(from) = from {
             for (&holder, of) in found {
                 let mut takes = of.takes.get(from).into_iter().flatten();
-                if takes.all(|needs| needs.fits(new)) {
+                if takes.all(|needs| self.known.fits(needs, new)) {
                     continue;
                 }
                 let newer = self.lifts(found, holder, new)?;
@@ -735,8 +983,12 @@ impl Search<'_> {
         holder: &Id,
         new: &Id,
     ) -> Result<Vec<(Id, Arc<Package>)>, Stop> {
-        // A member, or what already moved.
-        if holder.source.is_none() || !self.lock.packages.contains_key(holder) {
+        // Not from crates.io, what a fixed package may need, or what already moved.
+        if !holder.listed()
+            || self.known.patches.contains_key(&holder.name)
+            || self.cone.contains(holder)
+            || !self.lock.packages.contains_key(holder)
+        {
             return Ok(Vec::new());
         }
         let takers = found.values().filter_map(|of| of.takes.get(holder));
@@ -744,7 +996,7 @@ impl Search<'_> {
         let newer = self.versions(&holder.name)?.filter(|to| {
             range(&to.version) == range(&holder.version)
                 && to.version.cmp_precedence(&holder.version).is_gt()
-                && takers.iter().all(|needs| needs.fits(to))
+                && takers.iter().all(|needs| self.known.fits(needs, to))
         });
         let readable = newer.filter_map(|to| {
             let package = (self.offers.package)(&to).ok()?;
@@ -755,16 +1007,25 @@ impl Search<'_> {
         let admits = readable.filter(|(_, package)| {
             let needs = package.dependencies.iter();
             let mut needs = needs.filter(|d| d.krate == new.name && !d.optional);
-            needs.all(|d| d.fits(new)) && package.lacks(asked.iter().copied()).is_none()
+            needs.all(|d| self.known.fits(d, new)) && package.lacks(asked.iter().copied()).is_none()
         });
         Ok(admits.collect())
     }
 }
 
+/// The first fixed package that reaches `id`, by halves: a crafted lock file can have 2,000.
+fn holds<'a>(lock: &'a Lock, known: &Known, id: &'a Id) -> &'a Id {
+    let fixed: Vec<&Id> = lock.packages.keys().filter(|id| known.fixed(id)).collect();
+    let counts: Vec<usize> = (1..=fixed.len()).collect();
+    let reach = |count: usize| lock.reach(fixed.iter().take(count).copied());
+    let before = counts.partition_point(|count| !reach(*count).contains(id));
+    fixed.get(before).copied().unwrap_or(id)
+}
+
 /// What `old` at `version` changes, with as few other changes as this search finds.
 pub(super) fn solve(
     lock: &Lock,
-    packages: &Packages,
+    known: &Known,
     old: &Id,
     version: &str,
     checksum: &str,
@@ -772,11 +1033,24 @@ pub(super) fn solve(
 ) -> Result<LockChange, Stop> {
     let mut search = Search {
         lock,
+        known,
+        cone: known.cone(lock),
         offers,
         entered: 0,
         judged: 0,
     };
-    check(lock, packages).map_err(|why| {
+    if known.patches.contains_key(&old.name) {
+        return Err(search.stop(format!("`{}` is patched", old.name)));
+    }
+    if search.cone.contains(old) {
+        let by = holds(lock, known, old);
+        return Err(search.stop(format!(
+            "{}, whose requirements taka does not know, may need {}",
+            by.label(),
+            old.label()
+        )));
+    }
+    let before = check(lock, known).map_err(|why| {
         search.stop(format!(
             "taka does not resolve this lock file as cargo does: {why}"
         ))
@@ -784,33 +1058,48 @@ pub(super) fn solve(
     let alone = LockChange::default();
     let applied = lock.applied(old, version, Some(checksum), &alone);
     let (mut after, mut moves) = applied.map_err(|why| search.stop(why))?;
-    let mut packages = packages.clone();
+    let mut now = known.clone();
     // Each round meets one dependency.
     for _ in 0..400 {
-        let (found, unmet) = walk(&after, &packages).map_err(|why| search.stop(why))?;
+        let (found, unmet) = walk(&after, &now).map_err(|why| search.stop(why))?;
         let Some(unmet) = unmet else {
-            // What `walk` found and no more.
+            // What `walk` found and no more, but for the cone.
             let entries = found.into_iter().map(|(id, of)| {
                 let takes: BTreeSet<Id> = of.takes.into_keys().cloned().collect();
                 (id.clone(), takes)
             });
             let mut entries: BTreeMap<Id, BTreeSet<Id>> = entries.collect();
             after.packages.retain(|id, entry| {
+                if search.cone.contains(id) {
+                    return true;
+                }
                 let takes = entries.remove(id);
                 let reached = takes.is_some();
                 entry.dependencies = takes.unwrap_or_default();
                 reached
             });
             moves.retain(|from, to| from == old || after.packages.contains_key(to));
+            let proven = check(&after, &now)
+                .and_then(|found| relative((lock, &before), (&after, &found), &now));
+            proven.map_err(|why| search.stop(why))?;
             let change = lock.changes(&after, old, &moves);
-            let after = lock.updated(old, version, Some(checksum), &change);
-            let checked = after.and_then(|after| check(&after, &packages));
-            return checked.map(|()| change).map_err(|why| search.stop(why));
+            let written = lock.updated(old, version, Some(checksum), &change);
+            let written = written.map_err(|why| search.stop(why))?;
+            // What is written is what was proven.
+            if written.packages != after.packages {
+                return Err(search.stop("the change does not give the lock file checked".into()));
+            }
+            return Ok(change);
         };
         let by = unmet.0.clone();
-        let locked = after.packages.keys().rfind(|id| unmet.1.fits(id));
-        let (to, enters) = match locked {
-            Some(to) => (to.clone(), Vec::new()),
+        if search.cone.contains(&by) {
+            let why = format!("which a package {FOREIGN} may not ask of it");
+            return Err(search.stop(unmet.1.unmet(&by, &why)));
+        }
+        let locked = now.fitting(unmet.1, after.packages.keys());
+        let locked = locked.map_err(|why| search.stop(why))?;
+        let (to, enters) = match locked.last() {
+            Some(&to) => (to.clone(), Vec::new()),
             None => {
                 let enters = search.meet(&after, &found, &unmet)?;
                 let first = &enters[0];
@@ -829,7 +1118,7 @@ pub(super) fn solve(
                 dependencies: was.map(|was| was.dependencies).unwrap_or_default(),
             };
             after.packages.insert(to.clone(), entry);
-            packages.insert(to.clone(), package);
+            now.packages.insert(to.clone(), package);
             if let Some(from) = from {
                 for entry in after.packages.values_mut() {
                     if entry.dependencies.remove(&from) {
@@ -849,21 +1138,31 @@ mod tests {
 
     const PIN: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
-    /// A lock file from lines of `name version: dependency, dependency`. A `*` before the name is
-    /// for a member.
+    /// A lock file from lines of `name version: dependency, dependency`. Before the name, `*` is
+    /// for a member, `/` for another path, `+` for the git repository of that name, `%` for one
+    /// called `other`, `~` for another registry.
     fn locked(entries: &str) -> Lock {
         let mut text = "version = 4\n".to_string();
         let mut entries: Vec<_> = entries.lines().collect();
-        entries.sort_by_key(|line| line.trim_start_matches('*').split(':').next());
+        let marks = ['*', '/', '+', '%', '~'];
+        entries.sort_by_key(|line| line.trim_start_matches(marks).split(':').next());
         for line in entries {
             let (id, dependencies) = line.split_once(':').unwrap();
             let (name, version) = id.split_once(' ').unwrap();
-            let member = name.strip_prefix('*');
-            let name = member.unwrap_or(name);
+            let (mark, name) = name.split_at(usize::from(name.starts_with(marks)));
             text += &format!("\n[[package]]\nname = \"{name}\"\nversion = \"{version}\"\n");
-            if member.is_none() {
-                let source = CRATES_IO[0];
-                text += &format!("source = \"{source}\"\nchecksum = \"{PIN}\"\n");
+            let source = match mark {
+                "" => CRATES_IO[0].into(),
+                "+" => format!("git+https://g.example/{name}#abc"),
+                "%" => "git+https://g.example/other#abc".into(),
+                "~" => "registry+https://r.example/index".into(),
+                _ => String::new(),
+            };
+            if !source.is_empty() {
+                text += &format!("source = \"{source}\"\n");
+            }
+            if matches!(mark, "" | "~") {
+                text += &format!("checksum = \"{PIN}\"\n");
             }
             if !dependencies.is_empty() {
                 let list = dependencies
@@ -899,7 +1198,7 @@ mod tests {
         read.collect()
     }
 
-    fn packages(members: &Members, index: &[(Id, Arc<Package>)]) -> Packages {
+    fn known(members: &Members, index: &[(Id, Arc<Package>)]) -> Known {
         let own = members.packages.iter().map(|((name, version), package)| {
             let id = Id {
                 name: name.clone(),
@@ -908,7 +1207,10 @@ mod tests {
             };
             (id, package.clone())
         });
-        own.chain(index.iter().cloned()).collect()
+        Known {
+            packages: own.chain(index.iter().cloned()).collect(),
+            patches: members.patches.clone(),
+        }
     }
 
     /// The one member `app`, with these `[dependencies]`.
@@ -1067,8 +1369,8 @@ mod tests {
         ];
         for (dependencies, lock, lines, expected) in rows {
             let (members, index) = (app(dependencies), index(lines));
-            let why = check(&locked(lock), &packages(&members, &index));
-            let why = why.err().unwrap_or_default();
+            let why = check(&locked(lock), &known(&members, &index)).err();
+            let why = why.unwrap_or_default();
             let as_expected = why.contains(expected) && why.is_empty() == expected.is_empty();
             assert!(as_expected, "{dependencies}\n{lock}\n{lines}\n{why:?}");
         }
@@ -1078,8 +1380,8 @@ mod tests {
         for (id, _) in &mut index {
             id.source = Some(CRATES_IO[1].into());
         }
-        let why = check(&Lock::read(&sparse).unwrap(), &packages(&members, &index));
-        assert!(why.unwrap_err().contains("needs d"));
+        let why = check(&Lock::read(&sparse).unwrap(), &known(&members, &index)).err();
+        assert!(why.unwrap().contains("needs d"));
         // No checksum, another one, and one on a member.
         let text = locked(with_o).text();
         let pin = format!("checksum = \"{PIN}\"\n");
@@ -1089,8 +1391,8 @@ mod tests {
             text.replacen(PIN, &"b".repeat(64), 1),
             text.replacen("0.1.0\"\n", &format!("0.1.0\"\n{pin}"), 1),
         ] {
-            let why = check(&Lock::read(&text).unwrap(), &packages(&members, &index));
-            assert!(why.unwrap_err().contains("checksum"), "{text}");
+            let why = check(&Lock::read(&text).unwrap(), &known(&members, &index)).err();
+            assert!(why.unwrap().contains("checksum"), "{text}");
         }
         // Cargo skips an index line whose features are not valid. `v` is for development.
         let line = |features: &str| {
@@ -1172,26 +1474,71 @@ mod tests {
         let lock = locked(
             "a 1.0.0:o,q\nb 1.0.0:o\n*m 1.2.0-dev:a,b,n,o,t\n*n 1.2.0-dev:\no 1.0.0:\nq 1.0.0:\nt 1.0.0:",
         );
-        assert_eq!(check(&lock, &packages(&found, &index)), Ok(()));
+        assert_eq!(check(&lock, &known(&found, &index)).err(), None);
 
-        let alone = "[package]\nname = \"app\"\n[dependencies]\nn = { path = \"n\" }";
-        let excluding = format!("{alone}\n[workspace]\nexclude = [\"./n\"]");
+        // Only what cargo says is a member, and not what a path or a patch takes beside it.
+        let patch = "[patch.crates-io]\nv = { path = \"vendor/v\" }";
+        let root =
+            |of: &str| format!("[workspace]\nmembers = [{of}]\nexclude = [\"./e\"]\n{patch}");
+        let needs_paths = |name: &str, paths: &[&str]| {
+            let needs = paths
+                .iter()
+                .map(|p| format!("{p} = {{ path = \"../{p}\" }}\n"));
+            let needs: String = needs.collect();
+            format!("[package]\nname = \"{name}\"\n[dependencies]\n{needs}")
+        };
+        let (app, e) = (needs_paths("app", &["a", "e"]), needs_paths("e", &["y"]));
+        let (a, y, v) = (
+            needs_paths("a", &[]),
+            needs_paths("y", &[]),
+            needs_paths("v", &[]),
+        );
+        let alone = app.replace("../", "");
+        for (root, expected) in [
+            (root("\"app\""), vec!["a", "app"]),
+            (root("\"app\", \"vendor/v\""), vec!["a", "app", "v"]),
+            (alone.replace("\"app\"", "\"top\""), vec!["top"]),
+        ] {
+            let found = read(&[
+                ("repo/Cargo.toml", &root),
+                ("repo/a/Cargo.toml", &a),
+                ("repo/app/Cargo.toml", &app),
+                ("repo/e/Cargo.toml", &e),
+                ("repo/vendor/v/Cargo.toml", &v),
+                ("repo/y/Cargo.toml", &y),
+            ])
+            .unwrap();
+            let names: Vec<&str> = found.packages.keys().map(|(n, _)| n.as_str()).collect();
+            assert_eq!(names, expected, "{root}");
+        }
+
+        let git: Value = toml::from_str("git = \"https://a.example/a/\"\nbranch = \"b\"").unwrap();
+        let (needs, known) = (needs("a", &git, false, None).unwrap(), known(&found, &[]));
+        for (branch, fits) in [("b", true), ("c", false)] {
+            let id = Id {
+                name: "a".into(),
+                version: semver::Version::parse("1.0.0-dev").unwrap(),
+                source: Some(format!("git+https://a.example/a/?branch={branch}#abc")),
+            };
+            assert_eq!(known.fits(&needs, &id), fits, "{branch}");
+        }
+
         let member = "[package]\nname = \"n\"";
         let newer = format!("{member}\nversion = \"1.0.0\"");
-        let git = "[package]\nname = \"n\"\n[dependencies]\na = { git = \"https://a.example/a\" }";
+        let two = "a = { git = \"https://a.example/a\", tag = \"1\", rev = \"2\" }";
+        let two = format!("{member}\n[dependencies]\n{two}");
+        let all = "[workspace]\nmembers = [\"*\"]";
+        let by_url = format!("{all}\n[patch.\"https://a.example/a\"]\na = {{ path = \"a\" }}");
+        let by_registry = format!("{all}\n[patch.crates-io]\na = {{ registry = \"r\" }}");
         for (root, others, expected) in [
-            (alone, vec![("repo/n/Cargo.toml", member)], "not a member"),
             (
-                &excluding,
-                vec![("repo/n/Cargo.toml", member)],
-                "not a member",
-            ),
-            (
-                "[workspace]",
+                all,
                 vec![("repo/n/Cargo.toml", member), ("repo/o/Cargo.toml", &newer)],
                 "two manifests are of n",
             ),
-            ("[workspace]", vec![("repo/n/Cargo.toml", git)], FOREIGN),
+            (all, vec![("repo/n/Cargo.toml", &two)], "more than one of"),
+            (&by_url, vec![], "[patch.\"https://a.example/a\"]"),
+            (&by_registry, vec![], "neither from git nor from a path"),
         ] {
             let files: Vec<_> = [("repo/Cargo.toml", root)]
                 .into_iter()
@@ -1234,11 +1581,15 @@ mod tests {
         let old = lock.entry("p", "1.0.0").unwrap();
         let new = lines.iter().rfind(|(id, _)| id.name == "p").unwrap();
         // The search has to add what it brings in.
-        let mut known = packages(&app(dependencies), &lines);
-        known.retain(|id, _| lock.packages.contains_key(id) || *id == new.0);
+        let mut known = known(&app(dependencies), &lines);
+        let asked = |id: &Id| lock.packages.contains_key(id) || *id == new.0;
+        known.packages.retain(|id, _| asked(id));
         let judged = std::cell::RefCell::new(Vec::new());
         let offers = Offers {
             versions: &|name| {
+                let mut locked = lock.packages.keys().filter(|id| id.name == name);
+                let asked = locked.all(Id::listed) && !known.patches.contains_key(name);
+                assert!(asked, "the index is asked for {name}");
                 let offered = lines.iter().map(|(id, _)| id);
                 let offered = offered.filter(|id| id.name == name);
                 let mut offered: Vec<_> = offered.map(|id| id.version.clone()).collect();
@@ -1264,6 +1615,17 @@ mod tests {
             &offers,
         );
         (found, judged.into_inner())
+    }
+
+    /// `expected` is as [`shown`], or why not.
+    fn as_expected(found: Result<LockChange, Stop>, expected: Result<&str, &str>, lines: &str) {
+        match (found, expected) {
+            (Ok(found), Ok(expected)) => assert_eq!(shown(&found), expected, "{lines}"),
+            (Err(Stop { why, .. }), Err(expected)) => {
+                assert!(why.contains(expected), "{lines}\n{why}");
+            }
+            (found, expected) => panic!("{lines}\n{found:?}\n{expected:?}"),
+        }
     }
 
     #[test]
@@ -1471,13 +1833,190 @@ mod tests {
         ];
         for (dependencies, lock, lines, kept, expected) in rows {
             let (found, _) = solved((dependencies, lock, &lines), kept);
-            match (found, expected) {
-                (Ok(found), Ok(expected)) => assert_eq!(shown(&found), expected, "{lines}"),
-                (Err(Stop { why, .. }), Err(expected)) => {
-                    assert!(why.contains(expected), "{lines}\n{why}");
-                }
-                (found, expected) => panic!("{lines}\n{found:?}\n{expected:?}"),
-            }
+            as_expected(found, expected, &lines);
+        }
+    }
+
+    #[test]
+    fn what_a_fixed_package_may_need_stays() {
+        // `p` goes from 1.0.0 to 1.1.0. Beside each row, what cargo 1.100.1 says of the lock file
+        // that the update alone would give.
+        let git = |name: &str| format!("{name} = {{ git = \"https://g.example/{name}\" }}");
+        let p = "p = \"1\"";
+        let patch = format!("[patch.crates-io]\n{}", git("x"));
+        let p_x = format!("{p}\n{patch}");
+        let p_q_x = format!("{p}\nq = \"1\"\n{patch}");
+        let p_b_q_x = format!(
+            "{p}\nb = {{ package = \"x\", git = \"https://g.example/other\" }}\nq = \"1\"\n{patch}"
+        );
+        let p_q_path = format!("{p}\nq = \"1\"\n[patch.crates-io]\nx = {{ path = \"vendor/x\" }}");
+        let p_path = format!("{p}\nx = {{ path = \"vendor/x\" }}");
+        let p_registry = format!("{p}\nx = {{ version = \"1\", registry = \"r\" }}");
+        let (p_h, p_l) = (format!("{p}\n{}", git("h")), format!("{p}\n{}", git("l")));
+        let (p_c, p_d_h) = (
+            format!("{p}\n{}", git("c")),
+            format!("{p}\nd = \"1\"\n{}", git("h")),
+        );
+        let (x, h, h_d) = (
+            "*app 0.1.0:p\n+x 1.0.5:\np 1.0.0:x",
+            "*app 0.1.0:h,p\n+h 1.0.0:p\np 1.0.0:",
+            "*app 0.1.0:h,p\n+h 1.0.0:d\nd 1.0.0:p\np 1.0.0:",
+        );
+        let q_x = "*app 0.1.0:p,q\n+x 1.0.5:\np 1.0.0:\nq 1.0.0:x";
+        let needs = |name: &str, req: &str, more: &str| {
+            format!(r#"{{"deps":[{{"name":"{name}","req":"{req}"{more}}}]}}"#)
+        };
+        let none = || "{}".to_string();
+        let needs_x = |req: &str| needs("x", req, "");
+        let optional_o = |features: &str| {
+            let o = r#"{"name":"o","req":"^1","optional":true}"#;
+            format!(r#"{{"deps":[{o}],"features":{features}}}"#)
+        };
+        let g = r#"{"features":{"g":[]}}"#.to_string();
+        let d_g = r#"{"deps":[{"name":"p","req":"^1"}],"features":{"g":["p/g"]}}"#;
+        let (q, e) = (
+            format!("q 1.0.0 {}", needs_x("^1")),
+            format!("e 1.0.0 {}\no 1.0.0", optional_o(r#"{"o":["dep:o"]}"#)),
+        );
+        let d_o = format!("d 1.0.0 {d_g}\no 1.0.0");
+        let d_and_e = r#"{"deps":[{"name":"d","req":"^1.1"},{"name":"e","req":"^1"}]}"#;
+        type Row<'a> = (
+            &'a str,
+            &'a str,
+            // What `p` needs at 1.0.0 and at 1.1.0, and the rest of the index.
+            [String; 2],
+            &'a str,
+            Result<&'a str, &'a str>,
+        );
+        let rows: Vec<Row> = vec![
+            // Refused.
+            (
+                &p_x,
+                x,
+                [needs_x("^1"), none()],
+                "",
+                Err("x 1.0.5 would go"),
+            ),
+            (
+                &p_x,
+                x,
+                [needs_x("^1"), needs("x", "^1", r#","features":["f"]"#)],
+                "",
+                Err("other features are asked of x 1.0.5"),
+            ),
+            (
+                &p_x,
+                x,
+                [needs_x("^1"), needs_x("^1.0.7")],
+                "x 1.0.9",
+                Err("p 1.1.0 needs x ^1.0.7"),
+            ),
+            // `h` requires `p =1.0.0`.
+            (
+                &p_h,
+                h,
+                [none(), none()],
+                "",
+                Err("h 1.0.0, whose requirements taka does not know, may need p 1.0.0"),
+            ),
+            // `h` asks `d/g`, which asks `p/g`.
+            (
+                &p_h,
+                h_d,
+                [g.clone(), optional_o(r#"{"g":["dep:o"]}"#)],
+                &d_o,
+                Err("may need p 1.0.0"),
+            ),
+            (
+                &p_l,
+                "*app 0.1.0:l,p\n+l 1.0.0:\np 1.0.0:",
+                [none(), r#"{"links":"zlib"}"#.into()],
+                "",
+                Err("p 1.1.0 links `zlib`"),
+            ),
+            // Accepted if `c` asks `e/o` itself, which the lock file does not tell.
+            (
+                &p_c,
+                "*app 0.1.0:c,p\n+c 1.0.0:e\ne 1.0.0:o\no 1.0.0:\np 1.0.0:e",
+                [
+                    needs("e", "^1", r#","features":["o"]"#),
+                    needs("e", "^1", ""),
+                ],
+                &e,
+                Err("nothing shows any more that e 1.0.0 needs o 1.0.0"),
+            ),
+            // Accepted.
+            (&p_q_x, q_x, [none(), none()], &q, Ok("")),
+            (
+                &p_registry,
+                "*app 0.1.0:p,x\n~x 1.0.5:\np 1.0.0:",
+                [none(), none()],
+                "",
+                Ok(""),
+            ),
+            (
+                &p_path,
+                "*app 0.1.0:p,x\n/x 1.0.5:\np 1.0.0:",
+                [none(), none()],
+                "",
+                Ok(""),
+            ),
+            (
+                &p_x,
+                x,
+                [needs_x("^1"), needs_x("^1.0.1")],
+                "x 1.0.9",
+                Ok(""),
+            ),
+            // Accepted: both versions of `p` do the same, which taka does not look at.
+            (&p_h, h, [g.clone(), g], "", Err("may need p 1.0.0")),
+            // Accepted.
+            (&p_q_x, q_x, [none(), needs_x("^1")], &q, Ok("+x 1.0.5")),
+            // Refused: the patch is not from where `b` is.
+            (
+                &p_b_q_x,
+                "*app 0.1.0:p,q,x 1.0.9\n+x 1.0.5:\n%x 1.0.9:\np 1.0.0:\nq 1.0.0:x 1.0.5",
+                [none(), needs_x("^1.0.7")],
+                &q,
+                Err("p 1.1.0 needs x ^1.0.7"),
+            ),
+            (
+                &p_q_path,
+                "*app 0.1.0:p,q\n/x 1.0.5:\np 1.0.0:x\nq 1.0.0:",
+                [needs_x("^1"), none()],
+                "q 1.0.0",
+                Err("x 1.0.5 would go"),
+            ),
+            (
+                &p_h,
+                "*app 0.1.0:h,p\n+h 1.0.0:\np 1.0.0:",
+                [none(), needs("e", "^1", "")],
+                r#"e 1.0.0 {"links":"z"}"#,
+                Err("e 1.0.0 links `z`"),
+            ),
+            (
+                &p_h,
+                "*app 0.1.0:h,p\n+h 1.0.0:d\nd 1.0.0:\np 1.0.0:d",
+                [needs("d", "^1", ""), needs("d", "^1.1", "")],
+                "d 1.0.0\nd 1.1.0",
+                Err("would replace d 1.0.0"),
+            ),
+            // Accepted.
+            (
+                &p_d_h,
+                "*app 0.1.0:d,h,p\n+h 1.0.0:\nd 1.0.0:\np 1.0.0:d",
+                [needs("d", "^1", ""), d_and_e.into()],
+                "d 1.0.0\nd 1.1.0\ne 1.0.0",
+                Ok("+e 1.0.0 | d 1.0.0>1.1.0 | new e 1.0.0"),
+            ),
+        ];
+        for (dependencies, lock, [old, new], rest, expected) in rows {
+            let lines = format!("p 1.0.0 {old}\np 1.1.0 {new}\n{rest}");
+            as_expected(
+                solved((dependencies, lock, &lines), &[]).0,
+                expected,
+                &lines,
+            );
         }
     }
 
@@ -1533,7 +2072,7 @@ mod tests {
             package: &|_| unreachable!(),
             kept_out: &|_, _| unreachable!(),
         };
-        let known = packages(&app(dependencies), &lines);
+        let known = known(&app(dependencies), &lines);
         let stop = solve(&lock, &known, &old, "1.1.0", PIN, &offers).unwrap_err();
         assert_eq!(stop.failed.map(|failed| failed.scope).as_deref(), Some("d"));
         assert_eq!(stop.why, "no answer");

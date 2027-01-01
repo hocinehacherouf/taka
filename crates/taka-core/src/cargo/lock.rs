@@ -58,7 +58,7 @@ fn ranked(source: &str) -> (usize, &str) {
     (kind.unwrap_or(kinds.len()), source)
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Entry {
     pub checksum: Option<String>,
     pub dependencies: BTreeSet<Id>,

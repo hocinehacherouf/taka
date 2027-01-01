@@ -675,13 +675,13 @@ impl Search<'_> {
             Ok(package) => package,
             Err(why) => return Ok(Err(format!("cannot be read: {why}"))),
         };
+        let before = from.and_then(|from| found.get(from)).into_iter();
+        let before = before.flat_map(|of| of.asked.iter().copied().flatten());
+        if let Some(feature) = package.lacks(before.chain(asked.iter().copied())) {
+            return Ok(Err(format!("has no feature `{feature}`")));
+        }
         let mut holders = Vec::new();
         if let Some(from) = from {
-            let before = found.get(from).into_iter().flat_map(|of| &of.asked);
-            let asked = before.copied().flatten().chain(asked.iter().copied());
-            if let Some(feature) = package.lacks(asked) {
-                return Ok(Err(format!("has no feature `{feature}`")));
-            }
             for (&holder, of) in found {
                 let mut takes = of.takes.get(from).into_iter().flatten();
                 if takes.all(|needs| needs.fits(new)) {
@@ -1442,6 +1442,18 @@ mod tests {
                 ),
                 &[],
                 Err("d 1.1.0 has no feature `f`"),
+            ),
+            // The newest lacks the feature asked of a package that is not locked yet.
+            (
+                p,
+                "*app 0.1.0:p\np 1.0.0:",
+                from_to(
+                    "{}",
+                    r#"{"deps":[{"name":"d","req":">=1","features":["f"]}]}"#,
+                    "\nd 1.0.0 {\"features\":{\"f\":[]}}\nd 2.0.0",
+                ),
+                &[],
+                Ok("+d 1.0.0 | new d 1.0.0"),
             ),
             // `h` still needs the version that `p` leaves for another range.
             (

@@ -351,6 +351,11 @@ fn relock_writes_what_cargo_writes() {
         "added-edge",
         "moved-and-added",
         "added-package",
+        // Git packages and a `[patch]`, with `itoa` locked from crates.io and from git. Made by
+        // cargo 1.100.1: `generate-lockfile`, `update -p proc-macro2 --precise 1.0.113`,
+        // `update -p quote --precise 1.0.33` (before), `update -p quote@1.0.33 --precise 1.0.34`
+        // (after), then `update --workspace --locked` and `metadata --locked`.
+        "patched",
     ] {
         let dir = fixtures("relock").join(case);
         let read = |path: &str| fs::read_to_string(dir.join(path)).unwrap();
@@ -439,12 +444,58 @@ fn relock_refuses() {
         refused(itoa(&lock, "1.0.15"), "as cargo did");
     }
 
-    let q = |source: &str| {
-        format!("\n[[package]]\nname = \"q\"\nversion = \"1.0.0\"\nsource = \"{source}\"\n")
+    // What `q`, from git, needs stays as it is: taka does not have its manifest.
+    let app = |p: &str| block("app", "0.1.0", "", &[p, "q"]);
+    let q = |needs: &str| {
+        let source = "git+https://example.com/q#abc";
+        format!("\n[[package]]\nname = \"q\"\nversion = \"1.0.0\"\nsource = \"{source}\"\n{needs}")
     };
-    let lock = two(["1.0.0", "2.0.0"], " \"p 1.0.0\",\n") + &q("git+https://example.com/q#abc");
-    let result = relock(&lock, "p", "1.0.0", "1.0.1", Some(&pin));
-    refused(result, "not from crates.io");
+    let needed = "dependencies = [\n \"p\",\n]\n";
+    let lock = lock_file(&[app("p"), package("1.0.0"), q(needed)]);
+    let why = "may be needed by a package not from crates.io";
+    refused(relock(&lock, "p", "1.0.0", "1.0.1", Some(&pin)), why);
+    let lock = lock_file(&[app("p"), package("1.0.0"), q("")]);
+    let moved = lock.replace(
+        "version = \"1.0.0\"\nsource = \"reg",
+        "version = \"1.0.1\"\nsource = \"reg",
+    );
+    assert_eq!(relock(&lock, "p", "1.0.0", "1.0.1", Some(&pin)), Ok(moved));
+    // Nor may it go: here `p` alone takes it, and the change drops that.
+    let lock = lock_file(&[
+        block("app", "0.1.0", "", &["p"]),
+        package("1.0.0") + "dependencies = [\n \"q\",\n]\n",
+        q(""),
+    ]);
+    let dropped = LockChange {
+        dropped: vec!["q 1.0.0".into()],
+        removed: vec!["q 1.0.0".into()],
+        ..LockChange::default()
+    };
+    let dep = locked(&lock, "p", "1.0.0");
+    let result = Cargo::default().relock(&dep, &lock, "1.0.1", Some(&pin), &dropped);
+    refused(result, why);
+    // Nor move, even by a plan that says so of an entry that is not `p`.
+    let r = block("r", "1.0.0", "a", &[]);
+    let needed = "dependencies = [\n \"r\",\n]\n";
+    let lock = lock_file(&[
+        block("app", "0.1.0", "", &["p", "q"]),
+        package("1.0.0"),
+        q(needed),
+        r,
+    ]);
+    let forged = LockChange {
+        entries: vec![EntryChange {
+            name: "r".into(),
+            from: Some("1.0.0".into()),
+            version: "1.0.1".into(),
+            checksum: Some(pin.clone()),
+            ..EntryChange::default()
+        }],
+        ..LockChange::default()
+    };
+    let dep = locked(&lock, "p", "1.0.0");
+    let result = Cargo::default().relock(&dep, &lock, "1.0.1", Some(&pin), &forged);
+    refused(result, why);
 
     // Endings are kept.
     let lock = plain.replace('\n', "\r\n");
@@ -702,6 +753,11 @@ fn relocks_accepts_the_golden_cases() {
             ],
         ),
         ("added-package", &["in/do/indoc", "ru/st/rustversion"]),
+        // `unicode-ident` and one of the two `itoa` are from git.
+        (
+            "patched",
+            &["it/oa/itoa", "pr/oc/proc-macro2", "qu/ot/quote"],
+        ),
     ] {
         let dir = fixtures("relock").join(case);
         let update = fs::read_to_string(dir.join("case.txt")).unwrap();
@@ -759,7 +815,8 @@ fn world() -> World {
     let io = format!("source = \"{IO}\"\nchecksum = \"{}\"\n", "c".repeat(64));
     let lock = [
         "version = 4\n\n".into(),
-        package("app", "", &on(" \"e\",\n \"p\",\n")),
+        package("app", "", &on(" \"b\",\n \"e\",\n \"p\",\n")),
+        package("b", "", ""),
         package("d", &io, ""),
         package("e", &io, &on(" \"p\",\n")),
         package("p", &io, &on(" \"d\",\n")),
@@ -783,7 +840,7 @@ fn world() -> World {
 fn relocks_refuses() {
     type Case = (&'static str, fn(&mut World));
     // What the reason names, or nothing when the update is still accepted.
-    let cases: [Case; 17] = [
+    let cases: [Case; 18] = [
         ("", |_| {}),
         // Another entry's declaration: it admits neither version.
         ("", |w| w.declared = Ok(vec!["1", "^2"])),
@@ -806,13 +863,20 @@ fn relocks_refuses() {
         ),
         ("unread manifest", |w| w.declared = Err("unread manifest")),
         ("not from crates.io", |w| w.foreign = true),
-        // Any entry, not only one that depends on `p`.
-        ("not from crates.io", |w| {
+        // The index asks for the `d` of crates.io.
+        ("p 1.0.0 needs d ^1", |w| {
             let git = "source = \"git+https://example.com/d#abc\"";
             let io = format!("name = \"d\"\nversion = \"1.0.0\"\nsource = \"{IO}\"");
             let git = format!("name = \"d\"\nversion = \"1.0.0\"\n{git}");
             assert!(w.lock.contains(&io));
             w.lock = w.lock.replace(&io, &git);
+        }),
+        // Cargo locks a member at the version of its manifest.
+        ("b 1.0.0 is a member, and is not locked", |w| {
+            let b = "name = \"b\"\nversion = ";
+            w.lock = w
+                .lock
+                .replace(&format!("{b}\"1.0.0"), &format!("{b}\"0.9.0"));
         }),
         ("p 1.0.1 is not in the index", |w| drop(w.p.pop())),
         ("p 1.0.0 is not in the index", |w| drop(w.p.remove(0))),
@@ -839,7 +903,8 @@ fn relocks_refuses() {
         w.answer = Some(json!({"error": "timeout"}))
     });
     let app = "[package]\nname = \"app\"\nversion = \"1.0.0\"\nrust-version = \"1.70\"\n\
-               [dependencies]\ne = \"1\"\np = \"1\"\n";
+               [dependencies]\nb = { path = \"b\" }\ne = \"1\"\np = \"1\"\n[workspace]\n";
+    let b = "[package]\nname = \"b\"\nversion = \"1.0.0\"\n";
     for (why, change) in cases.into_iter().chain([timeout]) {
         let mut w = world();
         change(&mut w);
@@ -878,12 +943,18 @@ fn relocks_refuses() {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("index.json"), json!(answers).to_string()).unwrap();
         let fetch = FixtureFetch::new(dir.path());
-        let manifests = [(Path::new("Cargo.toml"), app)];
+        let manifests = [
+            (Path::new("Cargo.toml"), app),
+            (Path::new("b/Cargo.toml"), b),
+        ];
         let judge =
             |name: &str, _: Option<&str>, version: &str| panic!("{name} {version} would enter");
         let result = relocks(&dep, &w.lock, "1.0.1", &manifests, &fetch, &judge);
         if why == "not from crates.io" {
             assert!(fetch.requests().is_empty());
+        }
+        if why == "p 1.0.0 needs d ^1" {
+            assert_not_sent(&fetch, "1/d");
         }
         if why.is_empty() {
             assert_eq!(result, Ok(LockChange::default()));
@@ -899,7 +970,7 @@ fn relocks_refuses() {
             assert!(error.contains(why), "{error}, not {why}");
             let command = "; run cargo update -p p@1.0.0 --precise 1.0.1";
             // Cargo cannot do an update a manifest keeps out either.
-            let no_command = why.ends_with("requirement first") || why.contains("needs Rust");
+            let no_command = why.ends_with("requirement first") || why.contains(" needs ");
             // Nor is it known what cargo would lock when a source fails.
             let no_command = no_command || outage.is_some();
             assert_eq!(!error.ends_with(command), no_command, "{error}");
@@ -968,9 +1039,13 @@ fn a_paired_entry_keeps_every_declaration() {
     ]
     .concat();
     let workspace = "[workspace]\nmembers = [\"a\", \"b\"]\n";
-    let patched = format!("{workspace}[patch.crates-io]\ntwo = {{ path = \"two\" }}\n");
     // Of another package than the one asked about.
-    let patched_other = format!("{workspace}[patch.crates-io]\nx = {{ path = \"x\" }}\n");
+    let crates_io = "[patch.crates-io]\nx = { path = \"x\" }\n";
+    let patched_other = format!("{workspace}{crates_io}");
+    let replaced = format!("{workspace}[replace]\n\"x:1.0.0\" = {{ path = \"x\" }}\n");
+    let patched_url =
+        format!("{workspace}[patch.\"https://example.com/x\"]\nx = {{ path = \"x\" }}\n");
+    let patched_member = member("a", &format!("two = \"1.0\"\n{crates_io}"));
     let ghost = format!("{lock}{}", package("ghost", ""));
     let unused = format!("{lock}[[patch.unused]]\nname = \"x\"\nversion = \"1.0.0\"\n");
     // Another registry than crates.io as far as taka knows: it binds to no entry.
@@ -1029,7 +1104,7 @@ fn a_paired_entry_keeps_every_declaration() {
     // known.
     type Asked<'a> = Result<&'a [(&'a str, &'a str)], &'a str>;
     type Case<'a> = (&'a [(&'a str, &'a str)], Asked<'a>);
-    let cases: [Case; 20] = [
+    let cases: [Case; 23] = [
         (&[], Ok(&[("a", "1.0"), ("b", ">=1.0")])),
         (
             &[
@@ -1037,12 +1112,24 @@ fn a_paired_entry_keeps_every_declaration() {
                 ("b/Cargo.toml", &named),
                 ("Cargo.lock", &both),
             ],
-            Ok(&[("a", ""), ("a", "1.0"), ("b", "=1.0.0")]),
+            Ok(&[("a", "1.0"), ("b", "=1.0.0")]),
         ),
         (&[("c/Cargo.toml", "=")], Err("could not be read")),
         (&[("Cargo.lock", &ghost)], Err("`ghost`")),
-        (&[("Cargo.toml", &patched)], Err("patched")),
-        (&[("Cargo.toml", &patched_other)], Err("patched")),
+        (
+            &[("Cargo.toml", &patched_other)],
+            Ok(&[("a", "1.0"), ("b", ">=1.0")]),
+        ),
+        (&[("Cargo.toml", &replaced)], Err("patched or replaced")),
+        (&[("Cargo.toml", &patched_url)], Err("patched or replaced")),
+        (
+            &[(".cargo/config.toml", crates_io)],
+            Err("patched or replaced"),
+        ),
+        (
+            &[("a/Cargo.toml", &patched_member)],
+            Err("patched or replaced"),
+        ),
         // Cargo then takes the locked packages from there, not from the index taka asks.
         (
             &[(
@@ -1587,6 +1674,152 @@ fn a_second_update_sees_the_first() {
     let errors = errors.iter().map(|e| (&*e.scope, &*e.message));
     let failed = ("r", "index.crates.io: unexpected status 503");
     assert_eq!(errors.collect::<Vec<_>>(), [failed]);
+}
+
+/// From git, another registry or a `[patch]`, one of them to a path inside the project.
+#[test]
+fn no_name_from_elsewhere_is_sent() {
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    let manifest = "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\n\
+        acme-git = { git = \"https://corp.example/acme-git\" }\nacme-path = \"=1.0.5\"\n\
+        acme-reg = { version = \"1\", registry = \"corp\" }\np = \"1\"\nq = \"1\"\n\n\
+        [patch.crates-io]\nacme-deep = { git = \"https://corp.example/acme-deep\" }\n\
+        acme-path = { path = \"vendor/acme-path\" }\n";
+    fs::write(root.join("Cargo.toml"), manifest).unwrap();
+    fs::create_dir_all(root.join("vendor/acme-path")).unwrap();
+    fs::write(
+        root.join("vendor/acme-path/Cargo.toml"),
+        "[package]\nname = \"acme-path\"\nversion = \"1.0.5\"\n",
+    )
+    .unwrap();
+    let from = |name: &str, version: &str, source: &str| {
+        format!("\n[[package]]\nname = \"{name}\"\nversion = \"{version}\"\n{source}")
+    };
+    let git = |name: &str| {
+        let commit = "a".repeat(40);
+        let source = format!("source = \"git+https://corp.example/{name}#{commit}\"\n");
+        from(name, "1.0.0", &source)
+    };
+    let corp = format!(
+        "source = \"registry+https://corp.example/index\"\nchecksum = \"{}\"\n",
+        "b".repeat(64)
+    );
+    let uses =
+        "dependencies = [\n \"acme-git\",\n \"acme-path\",\n \"acme-reg\",\n \"p\",\n \"q\",\n]\n";
+    let p = |version: &str, checksum: &str| block("p", version, checksum, &[]);
+    let before = lock_file(&[
+        git("acme-deep"),
+        git("acme-git"),
+        from("acme-path", "1.0.5", ""),
+        from("acme-reg", "1.0.0", &corp),
+        from("app", "0.1.0", uses),
+        p("1.0.0", "b"),
+        block("q", "1.0.0", "b", &["acme-deep"]),
+    ]);
+    fs::write(root.join("Cargo.lock"), &before).unwrap();
+    let on_deep = json!([{"name": "acme-deep", "req": "^1", "kind": "normal"}]);
+    let lines = [
+        ("p", "1.0.0", json!([])),
+        ("p", "1.0.1", json!([])),
+        ("q", "1.0.0", on_deep),
+    ];
+    let fetch = hand_index(&lines, &[]);
+    let config = config::load(root, None).unwrap();
+    let env = Env::new();
+    let net = Net {
+        fetch: &fetch,
+        github_api_url: &config.github_api_url,
+        now: "2026-12-31T00:00:00Z".parse().unwrap(),
+        env: &env,
+    };
+    let cargo = Cargo::default();
+    let mut report = engine::run(root, &config, &[&cargo], &net, Mode::Plan);
+    let plan = planned(root, &fetch, Some(&mut report));
+    written(root, &plan).unwrap();
+
+    assert_not_sent(&fetch, "acme");
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    // Not because nothing was tried.
+    let names: Vec<_> = plan.edits.iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(names, ["p"], "{:?}", plan.skipped);
+    assert_eq!(
+        read(root, "Cargo.lock"),
+        before.replace(&p("1.0.0", "b"), &p("1.0.1", "b"))
+    );
+
+    // A member outside the directory of the manifest that patches for it.
+    let ws = "[workspace]\nmembers = [\"../b\"]\n\n[patch.crates-io]\n\
+        acme-away = { path = \"../vendor/acme-away\" }\n";
+    let b = "[package]\nname = \"b\"\nworkspace = \"../ws\"\n\n[dependencies]\n\
+        acme-away = \"=1.0.5\"\n";
+    for (dir, manifest) in [("ws", ws), ("b", b)] {
+        fs::create_dir(root.join(dir)).unwrap();
+        fs::write(root.join(dir).join("Cargo.toml"), manifest).unwrap();
+    }
+
+    engine::run(root, &config, &[&cargo], &net, Mode::Plan);
+    assert_not_sent(&fetch, "acme");
+}
+
+/// The lock file has another package of that name than the one crates.io lists.
+#[test]
+fn another_checksum_than_crates_io_is_reviewed() {
+    let repo = hand_made(&["p", "q"], &[("p", &[]), ("q", &[])]);
+    let other = json!({"cksum": "c".repeat(64)});
+    let lines = [
+        ("p", "1.0.0", other),
+        ("p", "1.0.1", json!([])),
+        ("q", "1.0.0", json!([])),
+        ("q", "1.0.1", json!([])),
+    ];
+    let fetch = hand_index(&lines, &[]);
+    let config = config::load(repo.path(), None).unwrap();
+    let env = Env::new();
+    let net = Net {
+        fetch: &fetch,
+        github_api_url: &config.github_api_url,
+        now: "2026-12-31T00:00:00Z".parse().unwrap(),
+        env: &env,
+    };
+    let cargo = Cargo::default();
+    let mut report = engine::run(repo.path(), &config, &[&cargo], &net, Mode::Plan);
+    let plan = plan::build(repo.path(), &mut report, &config, &[&cargo], &[], &net).unwrap();
+    let of = |name: &str| {
+        let mut all = report.dependencies.iter();
+        all.find(|d| d.dependency.name == name).unwrap()
+    };
+    let (p, q) = (of("p"), of("q"));
+
+    assert_eq!(
+        (p.finding.action, p.finding.rule.as_str()),
+        (Action::Review, "source-not-assessed")
+    );
+    assert_eq!(
+        p.dependency.foreign.as_deref(),
+        Some("the checksum in Cargo.lock is not that of crates.io")
+    );
+    assert!(p.proposal.is_none() && p.held_back.is_none());
+    // The same from `check`, which finds it out by itself.
+    let found = Dependency {
+        foreign: None,
+        ..p.dependency.clone()
+    };
+    let checked = engine::check(found, &config, &cargo, &net);
+    assert_eq!(checked.dependencies[0].verdict(), &p.finding);
+    // OSV was told `q` only.
+    let sent = fetch.requests();
+    let osv = sent.iter().filter(|r| r.url.contains("osv.dev"));
+    let mut bodies = osv.map(|r| String::from_utf8_lossy(r.body.as_deref().unwrap()));
+    assert!(!bodies.any(|body| body.contains("\"p\"")));
+    // `q` has a proposal, which is left out: the lock file is not what the index lists.
+    assert!(q.proposal.is_some() && plan.edits.is_empty());
+    let why = "the checksum of p 1.0.0 is not that of the index";
+    assert!(
+        plan.skipped.iter().any(|s| s.reason.contains(why)),
+        "{:?}",
+        plan.skipped
+    );
 }
 
 /// `p` and `q` 1.0.1 need `d` ^1.0.1; 1.0.0 is locked, and 1.0.4 is yanked. With the default policy.

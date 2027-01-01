@@ -214,8 +214,8 @@ pub fn check(dep: Dependency, config: &Config, ecosystem: &dyn Ecosystem, net: &
             one.libyears = None;
         }
     }
-    // An unresolved reference was not assessed: its verdict stands.
-    if fixed_rule(&dep).is_none() {
+    // What was not assessed keeps its verdict. `assess` may have found that out by itself.
+    if fixed_rule(&report.dependency).is_none() {
         // There is no file to pin it in.
         report.facts.insert(fact::PINNED, Fact::NotApplicable);
         report.finding = evaluate(&config.rules, Scope::Current, &dep, &report.facts);
@@ -343,6 +343,12 @@ fn assess(
         Ok(versions) => (versions, None),
         Err(error) => (Vec::new(), Some(error.to_string())),
     };
+    // Before anything else is asked about a name that may be another package's.
+    if let Some(why) = ecosystem.not_listed_as(dep, &versions) {
+        let mut dep = dep.clone();
+        dep.foreign = Some(why);
+        return not_assessed(&dep, "source-not-assessed");
+    }
     let pin = reference.pin.as_deref();
     let exact = ecosystem.exact_version(reference.version.as_deref(), pin, &versions);
     let mut facts = ecosystem.current_facts(dep, &versions, net);

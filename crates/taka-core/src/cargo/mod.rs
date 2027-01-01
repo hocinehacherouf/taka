@@ -345,6 +345,16 @@ impl Ecosystem for Cargo {
         Ok(releases.collect())
     }
 
+    fn not_listed_as(&self, dep: &Dependency, versions: &[Release]) -> Option<String> {
+        if dep.reference.pin_source != Some(PinSource::Lockfile) {
+            return None;
+        }
+        let version = dep.reference.version.as_deref()?;
+        let listed = versions.iter().find(|release| release.version == version)?;
+        (listed.pin != dep.reference.pin)
+            .then(|| "the checksum in Cargo.lock is not that of crates.io".into())
+    }
+
     fn date(&self, dep: &Dependency, version: &str, net: &Net) -> Signal<Dated> {
         let lines = match index(&dep.name, net) {
             Ok(lines) => lines,
@@ -422,23 +432,28 @@ impl Ecosystem for Cargo {
         let old = lock.entry(&dep.name, old).map_err(cargo)?;
         let root = entry.at.path.parent().unwrap_or(Path::new(""));
         let members = graph::members(root, manifests).map_err(cargo)?;
-        let (registry, path): (Vec<_>, Vec<_>) =
-            lock.packages.keys().partition(|id| id.source.is_some());
-        let own: Result<Vec<_>, String> = path
-            .into_iter()
-            .map(|id| {
-                let found = members.packages.get(&(id.name.clone(), id.version.clone()));
-                let why = || format!("no manifest that was read is of {}", id.label());
-                Ok((id.clone(), found.ok_or_else(why)?.clone()))
-            })
-            .collect();
-        let own = own.map_err(cargo)?;
+        // What is neither a member nor from crates.io is left out: the graph takes it as fixed.
+        let mut own = BTreeMap::new();
+        for ((name, version), package) in members.packages {
+            let id = lock::Id {
+                name,
+                version,
+                source: None,
+            };
+            if !lock.packages.contains_key(&id) {
+                let why = format!("{} is a member, and is not locked", id.label());
+                return Err(cargo(why));
+            }
+            own.insert(id, package);
+        }
 
         let new = lock::Id {
             version: lock::version_of(version).map_err(cargo)?,
             ..old.clone()
         };
-        let registry: Vec<&lock::Id> = registry.into_iter().chain([&new]).collect();
+        // No other name is sent.
+        let registry = lock.packages.keys().filter(|id| id.listed());
+        let registry: Vec<&lock::Id> = registry.chain([&new]).collect();
         let asked = |id: &lock::Id| (id.name.clone(), id.version.to_string());
         let answers = self.said(&registry.iter().map(|id| asked(id)).collect(), net);
         let mut said = Vec::new();
@@ -457,11 +472,14 @@ impl Ecosystem for Cargo {
                 _ => return Err(cargo(format!("{} is not in the index", id.label()))),
             }
         }
-        let mut packages: graph::Packages = own.into_iter().collect();
+        let mut known = graph::Known {
+            packages: own,
+            patches: members.patches,
+        };
         for &(id, one) in &said {
             let package = one.package.as_ref();
             let package = package.map_err(|why| cargo(format!("{}: {why}", id.label())))?;
-            packages.insert(id.clone(), package.clone());
+            known.packages.insert(id.clone(), package.clone());
         }
 
         // The new version is the last asked.
@@ -514,7 +532,7 @@ impl Ecosystem for Cargo {
                 })
             },
         };
-        let found = graph::solve(&lock, &packages, &old, version, &next.cksum, &offers);
+        let found = graph::solve(&lock, &known, &old, version, &next.cksum, &offers);
         // No command: most would fail, and the others would lock versions nobody judged.
         found.map_err(|stop| (stop.why, stop.failed))
     }

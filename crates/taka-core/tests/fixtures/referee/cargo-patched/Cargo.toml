@@ -1,0 +1,16 @@
+[package]
+name = "referee"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+# Its own root: not a member of the taka workspace.
+[workspace]
+
+[dependencies]
+cfg-if = "1"
+itoa = { git = "https://github.com/dtolnay/itoa", tag = "1.0.14" }
+quote = "1"
+
+[patch.crates-io]
+unicode-ident = { git = "https://github.com/dtolnay/unicode-ident", tag = "1.0.18" }

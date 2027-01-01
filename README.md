@@ -44,7 +44,17 @@ more. It also moves the packages that have to move with the update, each within 
 (the same major version; under 1.0, the same minor or patch) and never to an older version, and
 adds those the update needs: at most 20 in all for one update. Before writing, taka checks the
 whole lock file, before and after the update, against the manifests and the crates.io index.
-About 9 in 10 of the updates whose own version the policy allows are written.
+About 9 in 10 of the updates whose own version the policy allows are written, in a project with no
+package from git, from another registry or from a path outside the workspace.
+
+The promise is this: if cargo accepts the lock file before the update, it accepts it after. taka
+does not fetch git: it does not know what a package from git, from another registry or from a path
+outside the workspace requires. So it changes nothing that such a package may need, that is the
+package and all it reaches in the lock file, and skips an update that would. It does not move a
+package there even when cargo would accept it. A lock file that is out of date only in what such
+a package asks is not detected. A `[patch.crates-io]` from git or from a path is followed, and the
+patched name is never updated. With such packages fewer updates are written: about 4 in 10 of those
+of direct dependencies, on six large projects with every version allowed, and none on one of them.
 
 Every version that enters a lock file beside the updated package is judged like the package
 itself, as [`taka check`](#before-you-download) does, and only an allowed one enters. It is the
@@ -67,12 +77,20 @@ is proposed. When there is none, the newest allowed one is reported and left out
 
 No `Cargo.lock` is written, for any of its packages, when:
 
-- the lock file has a package from git or another registry;
-- a manifest has a `[patch]` or a `[replace]`;
+- a manifest has a `[replace]`, a `[patch]` of anything but `crates-io`, or a `[patch.crates-io]`
+  entry that is neither from git nor from a path;
+- a `[patch]` is in a manifest other than the one beside the lock file, or in a
+  `.cargo/config.toml`;
+- a patch is not used: the lock file lists it under `[[patch.unused]]`, or locks no package for it;
 - a configuration replaces crates.io, as for a mirror or a vendored directory:
   `[source.crates-io]` in the `.cargo/config.toml` of the project or of a folder above it (one
   above the scanned directory is not read, see below), and likewise `paths` or `include`;
-- a package that the lock file has from a path is not a member of the workspace;
+- the manifest of a package that the lock file has from a path was not read for this lock file,
+  as for one outside the scanned directory, one that `ignore.paths` hides, or one outside the
+  workspace with a `Cargo.lock` of its own (uv is such a project);
+- a git reference that a manifest declares is written percent-encoded in the lock file, as a branch
+  with `/` in format 4;
+- the same name and version is locked from a git `?tag=` and from a git `?rev=`;
 - the lock file is in format 1 or 2, or is not byte for byte what taka would write back;
 - it has more than 2,000 packages, or would have, or is larger than 4 MiB;
 - a manifest or the index answer for a locked package cannot be read, or the lock file is already
@@ -85,12 +103,16 @@ An update is also left out when the new version is yanked, or needs a newer Rust
 move, are added or are removed, and lists each entering version with its verdict. To prove an
 update it reads the index file of every crates.io package in the lock file, and of those that
 would enter: their names go to index.crates.io and to OSV, as those of the locked packages already
-go to OSV at `scan`. Nothing is downloaded. Entering versions are judged one after the other: on
+go to OSV at `scan`. No other name is sent: not that of a package from git, from another registry or
+from a path. Nothing is downloaded. Entering versions are judged one after the other: on
 the largest lock file measured, of 877 packages, `plan` takes up to about a minute on a first run and
 about 7 from the cache.
 
 `apply` uses no network and recomputes the lock file only, so trust a plan file as you would a
-pull request. Read the packages that move, are added and are removed, which `apply` prints. A
+pull request. It has no manifest to read, so it refuses a plan that touches what a package from git
+or another registry reaches, but not what a path package outside the workspace reaches: the lock
+file does not tell it from a member. Read the packages that move, are added and are removed, which `apply`
+prints. A
 hand-edited plan can pick another version in range, which `apply` cannot judge offline (cargo
 refuses a wrong checksum and drops a package that nothing needs), and one that wrongly removes a
 package makes cargo add it again at its newest version, which nobody judged. `apply` also cannot
@@ -113,7 +135,13 @@ know that a new version was yanked after the plan was made.
   `.cargo/config.toml` uses `include`, the packages that depend on it are
   `source-not-assessed` and their names are not sent.
 - A package from git, a URL, a path outside the scanned directory or another registry, or
-  under a Cargo `paths` override, is not judged: it is `review` (`source-not-assessed`).
+  under a Cargo `paths` override, is not judged: it is `review` (`source-not-assessed`). So is a
+  direct Cargo dependency whose locked checksum is not that of crates.io; that entry is then not
+  looked up in OSV. The checksum is compared for direct dependencies only.
+- When a configuration replaces crates.io, taka trusts `Cargo.lock`: cargo requires a replacement
+  to hold only crates.io's crates. A private crate served by such a mirror is locked as if from
+  crates.io, so its name is sent to index.crates.io and OSV. Give private crates their own registry
+  (`registry = "..."`): their names are not sent.
 - Code of the project itself (workspace members, local paths inside it) is not judged.
 - pip: a requirements file that includes one taka does not read, such as `base.in` or a URL,
   is `source-not-assessed` as a whole. Abbreviated options

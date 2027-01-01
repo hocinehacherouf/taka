@@ -146,6 +146,10 @@ pub trait Ecosystem: Sync {
     }
     /// Every known version, current included, pin filled when the listing gives it.
     fn versions(&self, dep: &Dependency, net: &Net) -> Result<Vec<Release>, SourceError>;
+    /// Why the package in use is not the one of its name that `versions` lists, if so.
+    fn not_listed_as(&self, _dep: &Dependency, _versions: &[Release]) -> Option<String> {
+        None
+    }
     /// Digest or commit of that version.
     fn pin_of(&self, _dep: &Dependency, _version: &str, _net: &Net) -> Signal<String> {
         Signal::NotApplicable

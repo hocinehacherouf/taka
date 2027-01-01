@@ -1,0 +1,12 @@
+[package]
+name = "app"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+itoa = "=1.0.14"
+itoa-git = { package = "itoa", git = "https://github.com/dtolnay/itoa", tag = "1.0.14" }
+quote = "1"
+
+[patch.crates-io]
+unicode-ident = { git = "https://github.com/dtolnay/unicode-ident", tag = "1.0.18" }

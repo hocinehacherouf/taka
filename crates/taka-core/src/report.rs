@@ -60,12 +60,16 @@ pub struct DependencyReport {
     /// `None` when the versions could not be listed.
     pub newest: Option<String>,
     pub proposal: Option<Proposal>,
-    /// The newest candidate, when it is not the proposal.
+    /// The newest candidate, when it is not the proposal. For a transitive package, the version that
+    /// leaves the fewest advisories, when that is fewer than the proposal.
     pub held_back: Option<Proposal>,
-    /// The newest version newer than the proposal that the project's Rust is too old for. Only
-    /// `plan` answers.
+    /// The newest version newer than the proposal that the project's Rust is too old for. For a
+    /// transitive package, the one that leaves the fewest advisories. Only `plan` answers.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub newer_rust: Option<NewerRust>,
+    /// Why no update is proposed for a vulnerable transitive package. Only `plan` answers.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unfixed: Option<String>,
     pub candidates_capped: bool,
 }
 

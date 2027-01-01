@@ -75,7 +75,15 @@ pub fn run(
         message: message.clone(),
     }));
     let assessed = in_parallel(&covered, |(dep, ecosystem)| match locked(dep, *ecosystem) {
-        Some(package) => assess_locked(dep, config, *ecosystem, net, &known[&package]),
+        Some(package) => {
+            let known = &known[&package];
+            let found = assess_locked(dep, config, *ecosystem, net, known);
+            if mode == Mode::Plan && dep.locked.is_some() && !known.advisories.is_empty() {
+                fix(dep, config, *ecosystem, net, found)
+            } else {
+                found
+            }
+        }
         None if osv_alone(dep, *ecosystem) => {
             let unread = Known {
                 error: Some(UNMATCHED.into()),
@@ -360,8 +368,7 @@ fn assess(
         Fact::Unknown(reason) => Some(reason.clone()),
         _ => None,
     }));
-    let kev_missing =
-        matches!(&advisories, Signal::Value(all) if all.iter().any(|a| a.exploited.is_none()));
+    let kev_missing = exploitation_unknown(&advisories);
 
     let gap = listing_error.as_deref().unwrap_or(UNMATCHED);
     let affecting = affecting(&advisories, exact.as_deref(), pin, gap);
@@ -426,20 +433,8 @@ fn assess(
             let proposed = proposal.as_ref().map(|one| one.version.as_str());
             let above = (newer.iter()).take_while(|r| Some(r.version.as_str()) != proposed);
             let too_new = above.filter_map(|r| Some((*r, r.unusable.clone()?))).next();
-            let newer_rust = too_new.map(|(release, reason)| {
-                let date = ecosystem.date(dep, &release.version, net);
-                let date = noted(date, judge.errors);
-                let mut left_out = judge.judge(release, judge.kind(release), &date);
-                if let Some(proposal) = &proposal {
-                    left_out.fixes.retain(|id| !proposal.fixes.contains(id));
-                }
-                NewerRust {
-                    version: left_out.version,
-                    reason,
-                    verdict: left_out.verdict,
-                    fixes: left_out.fixes,
-                }
-            });
+            let newer_rust = too_new
+                .map(|(release, reason)| judge.newer_rust(release, reason, proposal.as_ref()));
             (proposal, held_back, newer_rust)
         }
         _ => (None, None, None),
@@ -459,6 +454,7 @@ fn assess(
         proposal,
         held_back,
         newer_rust,
+        unfixed: None,
         candidates_capped: judged && usable.len() > CANDIDATE_CAP,
     };
     Assessed {
@@ -561,6 +557,103 @@ fn assess_locked(
     }
 }
 
+/// Adds to `found`, a vulnerable transitive package, the update that fixes it, or why there is none.
+/// What `found` says of the version in use stays.
+fn fix(
+    dep: &Dependency,
+    config: &Config,
+    ecosystem: &dyn Ecosystem,
+    net: &Net,
+    mut found: Assessed,
+) -> Assessed {
+    let report = &mut found.report;
+    let versions = match ecosystem.versions(dep, net) {
+        Ok(versions) => versions,
+        Err(error) => {
+            report.unfixed = Some(error.to_string());
+            found.errors.insert(error.to_string());
+            return found;
+        }
+    };
+    // Before OSV is asked about a name that may be another package's.
+    if let Some(why) = ecosystem.not_listed_as(dep, &versions) {
+        report.unfixed = Some(why);
+        return found;
+    }
+    let advisories = noted(ecosystem.advisories(dep, net), &mut found.errors);
+    found.kev_missing |= exploitation_unknown(&advisories);
+    let (current, pin) = (&dep.reference.version, dep.reference.pin.as_deref());
+    let exact = ecosystem.exact_version(current.as_deref(), pin, &versions);
+    let current = current.as_deref().unwrap_or_default();
+    let affecting = affecting(&advisories, exact.as_deref(), pin, UNMATCHED);
+    let in_use = match &affecting {
+        Signal::Value(all) => all.len(),
+        Signal::Unknown(reason) => {
+            report.unfixed = Some(reason.clone());
+            return found;
+        }
+        Signal::NotApplicable | Signal::NotAssessed => {
+            report.unfixed = Some(UNMATCHED.into());
+            return found;
+        }
+    };
+    let mut judge = Judge {
+        dep,
+        current,
+        config,
+        ecosystem,
+        net,
+        versions: &versions,
+        advisories: &advisories,
+        affecting: &affecting,
+        errors: &mut found.errors,
+    };
+    // Each with the number of advisories it leaves: the fewest first, then the lowest version.
+    let newer = ecosystem.version_order().candidates(current, &versions);
+    let newer = newer.into_iter().rev().filter(|one| !one.withdrawn);
+    let fewer = newer.filter_map(|release| match judge.affecting_of(release) {
+        Signal::Value(left) if left.len() < in_use => Some((left.len(), release)),
+        _ => None,
+    });
+    let mut better: Vec<(usize, &Release)> = fewer.collect();
+    better.sort_by_key(|(left, _)| *left);
+    let in_range = better.iter().copied();
+    let in_range = in_range.filter(|(_, release)| judge.kind(release) != UpdateType::Major);
+    let (usable, too_new): (Vec<_>, Vec<_>) =
+        in_range.partition(|(_, release)| release.unusable.is_none());
+
+    let releases: Vec<&Release> = usable.iter().map(|(_, release)| *release).collect();
+    let (proposal, held_back) = judge.first_allowed(&releases);
+    let proposed = proposal.as_ref().map(|one| one.version.as_str());
+    let proposed = (usable.iter()).find(|(_, release)| Some(release.version.as_str()) == proposed);
+    let left = proposed.map(|(left, _)| *left);
+    // What is held back is the first one.
+    let held_back = held_back.filter(|_| usable.first().map(|(best, _)| *best) != left);
+    let too_new = too_new.first();
+    let too_new = too_new.filter(|(best, _)| left.is_none_or(|left| *best < left));
+    let newer_rust = too_new.and_then(|(_, release)| {
+        let reason = release.unusable.clone()?;
+        Some(judge.newer_rust(release, reason, proposal.as_ref()))
+    });
+
+    if proposal.is_some() || held_back.is_some() {
+        report.dependency.locked = dep.locked.clone();
+    } else if newer_rust.is_none() {
+        report.unfixed = Some(match better.first() {
+            Some((_, release)) => format!(
+                "{} fixes it, in another range: a package that needs {} must change",
+                release.version, dep.name
+            ),
+            None => "no newer version fixes it".into(),
+        });
+    }
+    report.candidates_capped = proposal.is_none() && usable.len() > CANDIDATE_CAP;
+    report.proposal = proposal;
+    report.held_back = held_back;
+    report.newer_rust = newer_rust;
+    found
+}
+
 /// The rule behind the verdict of a dependency that no source is asked about.
 fn fixed_rule(dep: &Dependency) -> Option<&'static str> {
     if dep.foreign.is_some() {
@@ -586,6 +679,7 @@ fn not_assessed(dep: &Dependency, rule: &str) -> Assessed {
         proposal: None,
         held_back: None,
         newer_rust: None,
+        unfixed: None,
         candidates_capped: false,
     };
     Assessed {
@@ -657,6 +751,11 @@ fn any_exploited(advisories: &[&Advisory]) -> Fact {
     }
 }
 
+/// Whether an advisory came without knowing if it is exploited.
+fn exploitation_unknown(advisories: &Signal<Vec<Advisory>>) -> bool {
+    matches!(advisories, Signal::Value(all) if all.iter().any(|a| a.exploited.is_none()))
+}
+
 /// vulnerabilities, malicious and exploited.
 fn advisory_facts(all: &Signal<Vec<Advisory>>, affecting: &Affecting) -> [(&'static str, Fact); 3] {
     // An advisory that could not be compared may be the one that would say yes.
@@ -707,7 +806,7 @@ struct Judge<'a> {
     errors: &'a mut BTreeSet<String>,
 }
 
-impl Judge<'_> {
+impl<'a> Judge<'a> {
     /// The proposal, and the newest candidate when that is another. An allowed version that the
     /// declarations admit is preferred to a newer one they do not.
     fn propose(
@@ -765,6 +864,43 @@ impl Judge<'_> {
         }
     }
 
+    /// The first allowed version of `better`, and the first of all when that is another.
+    fn first_allowed(&mut self, better: &[&Release]) -> (Option<Proposal>, Option<Proposal>) {
+        let mut first = None;
+        for release in better.iter().take(CANDIDATE_CAP) {
+            let date = self.ecosystem.date(self.dep, &release.version, self.net);
+            let date = noted(date, self.errors);
+            let mut proposal = self.judge(release, self.kind(release), &date);
+            proposal.pin = self.pin(release);
+            if proposal.verdict.action == Action::Allow {
+                return (Some(proposal), first);
+            }
+            first.get_or_insert(proposal);
+        }
+        (None, first)
+    }
+
+    /// `release`, left out of the candidates for `reason`, beside `proposal`.
+    fn newer_rust(
+        &mut self,
+        release: &Release,
+        reason: String,
+        proposal: Option<&Proposal>,
+    ) -> NewerRust {
+        let date = self.ecosystem.date(self.dep, &release.version, self.net);
+        let date = noted(date, self.errors);
+        let mut left_out = self.judge(release, self.kind(release), &date);
+        if let Some(proposal) = proposal {
+            left_out.fixes.retain(|id| !proposal.fixes.contains(id));
+        }
+        NewerRust {
+            version: left_out.version,
+            reason,
+            verdict: left_out.verdict,
+            fixes: left_out.fixes,
+        }
+    }
+
     /// The current version under its new digest, or pinned for the first time.
     fn same_version(&mut self, date: &Signal<Dated>) -> Option<Proposal> {
         let reference = &self.dep.reference;
@@ -800,11 +936,16 @@ impl Judge<'_> {
         order.update_type(self.current, &release.version)
     }
 
-    /// Leaves the pin out.
-    fn judge(&self, release: &Release, kind: UpdateType, date: &Signal<Dated>) -> Proposal {
+    /// The advisories that `release` still has.
+    fn affecting_of(&self, release: &Release) -> Affecting<'a> {
         let (version, commit) = (release.version.as_str(), release.pin.as_deref());
         let exact = (self.ecosystem).exact_version(Some(version), commit, self.versions);
-        let affecting = affecting(self.advisories, exact.as_deref(), commit, UNMATCHED);
+        affecting(self.advisories, exact.as_deref(), commit, UNMATCHED)
+    }
+
+    /// Leaves the pin out.
+    fn judge(&self, release: &Release, kind: UpdateType, date: &Signal<Dated>) -> Proposal {
+        let affecting = self.affecting_of(release);
         let introduced = only_in(&affecting, self.affecting);
         let fixed = only_in(self.affecting, &affecting);
         let mut facts = Facts::from([
@@ -829,7 +970,7 @@ impl Judge<'_> {
         facts.extend(advisory_facts(self.advisories, &affecting));
         let verdict = evaluate(&self.config.rules, Scope::Candidate, self.dep, &facts);
         Proposal {
-            version: version.into(),
+            version: release.version.clone(),
             pin: Signal::NotApplicable,
             update_type: kind,
             eligible_on: self.eligible_on(&verdict, date),

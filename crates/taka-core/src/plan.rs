@@ -455,8 +455,9 @@ pub fn build(
         files.insert(edit.path.clone(), sha256.clone());
         edits.push(edit);
     }
-    // In the order `apply` takes them: each is judged on what the earlier ones leave.
-    updates.sort_by_key(|update| update.at);
+    // In the order `apply` takes them: each is judged on what the earlier ones leave. The fixes of
+    // transitive packages come last, so that no direct update is lost to one.
+    updates.sort_by_key(|update| (update.dep.transitive, update.at));
     let mut run = Run {
         root,
         config,
@@ -485,7 +486,9 @@ pub fn build(
             }),
         }
     }
-    edits.sort_by(|a, b| (&a.path, a.line).cmp(&(&b.path, b.line)));
+    // Those of a lock file stay in the order they were made.
+    let line = |edit: &Edit| edit.lock.is_none().then_some(edit.line);
+    edits.sort_by(|a, b| (&a.path, line(a)).cmp(&(&b.path, line(b))));
     report.entering = run.entering.into_values().collect();
     for error in run.errors {
         if !report.errors.contains(&error) {
@@ -1215,6 +1218,7 @@ mod tests {
                 proposal: None,
                 held_back: None,
                 newer_rust: None,
+                unfixed: None,
                 candidates_capped: false,
             })
             .collect()

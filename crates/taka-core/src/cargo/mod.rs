@@ -384,7 +384,7 @@ impl Ecosystem for Cargo {
         match dep.reference.pin_source {
             // An entry that declarations cover is written through `relock`.
             Some(PinSource::Lockfile) => Err("no manifest that was read declares it".into()),
-            _ => Err(format!("taka does not write {} yet", files::MANIFEST)),
+            _ => Err("no lockfile: taka changes a requirement only together with one".into()),
         }
     }
 

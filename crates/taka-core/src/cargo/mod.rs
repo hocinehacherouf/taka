@@ -490,7 +490,7 @@ impl Ecosystem for Cargo {
             }
             Ok(graph::Known {
                 packages,
-                patches: members.patches,
+                patches: members.patches.map_err(cargo)?,
             })
         };
         let rust = members.rust.clone();

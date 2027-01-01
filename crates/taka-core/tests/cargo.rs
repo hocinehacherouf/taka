@@ -1869,11 +1869,14 @@ fn versions_that_need_a_newer_rust_are_marked() {
             .collect()
     };
     let newer: &[&str] = &["1.0.2", "1.0.3", "1.0.4"];
-    for (a, b, want) in [
-        ("1.80", "1.70", newer), // the lowest counts
-        ("", "1.70", newer),
-        ("workspace", "1.90", newer),
-        ("", "", &[]),
+    // One that the graph check does not read.
+    let patch = "[patch.\"https://example.com/x\"]\nq = { git = \"https://example.com/y\" }\n";
+    for (a, b, patch, want) in [
+        ("1.80", "1.70", "", newer), // the lowest counts
+        ("", "1.70", "", newer),
+        ("workspace", "1.90", "", newer),
+        ("workspace", "1.90", patch, newer),
+        ("", "", "", &[]),
     ] {
         let repo = tempfile::tempdir().unwrap();
         let write = |path: &str, text: &str| {
@@ -1891,10 +1894,9 @@ fn versions_that_need_a_newer_rust_are_marked() {
                 "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n{rust}[dependencies]\n{deps}"
             )
         };
-        write(
-            "Cargo.toml",
-            "[workspace]\nmembers = [\"a\", \"b\"]\n[workspace.package]\nrust-version = \"1.70\"\n",
-        );
+        let root =
+            "[workspace]\nmembers = [\"a\", \"b\"]\n[workspace.package]\nrust-version = \"1.70\"\n";
+        write("Cargo.toml", &format!("{root}{patch}"));
         write("a/Cargo.toml", &member("a", a, "p = \"1\"\n"));
         write("b/Cargo.toml", &member("b", b, ""));
         let own = |name: &str, rest: &str| {
@@ -1912,7 +1914,7 @@ fn versions_that_need_a_newer_rust_are_marked() {
         let dep = found.iter().find(|d| d.name == "p").unwrap();
         let marked = marked(dep);
         let versions: Vec<_> = marked.iter().map(|(version, _)| version.as_str()).collect();
-        assert_eq!(versions, want, "{a} {b}");
+        assert_eq!(versions, want, "{a} {b} {patch}");
         if a == "1.80" {
             let why = "needs Rust 1.80, more than the 1.70 a manifest declares";
             assert_eq!(marked[1].1, why);

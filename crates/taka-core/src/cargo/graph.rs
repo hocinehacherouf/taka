@@ -192,8 +192,9 @@ pub(super) struct Members {
     pub packages: BTreeMap<(String, semver::Version), Arc<Package>>,
     /// The lowest rust-version a member declares.
     pub rust: Option<semver::Version>,
-    /// What `[patch.crates-io]` of the root manifest puts in the place of each name.
-    pub patches: BTreeMap<String, Vec<Origin>>,
+    /// What `[patch.crates-io]` of the root manifest puts in the place of each name, or why taka
+    /// does not read its patches: the members and their Rust are known all the same.
+    pub patches: Result<BTreeMap<String, Vec<Origin>>, String>,
 }
 
 /// What [`Tables`] and [`Manifest`] leave out of a manifest.
@@ -366,7 +367,7 @@ pub(super) fn members(root: &Path, manifests: &[(&Path, &str)]) -> Result<Member
         workspace, patch, ..
     } = toml_document(first)?;
     let workspace = workspace.unwrap_or_default();
-    let patches = patches(patch)?;
+    let patches = patches(patch);
     let listed = toml_document::<toml::Table>(first)?;
     let listed = listed.get("workspace").map(|w| Listed::read(root, w));
 
@@ -1279,7 +1280,7 @@ mod tests {
         });
         Known {
             packages: own.chain(index.iter().cloned()).collect(),
-            patches: members.patches.clone(),
+            patches: members.patches.clone().unwrap(),
         }
     }
 
@@ -1614,7 +1615,8 @@ mod tests {
                 .into_iter()
                 .chain(others)
                 .collect();
-            let why = read(&files).err().unwrap_or_default();
+            let why = read(&files).and_then(|found| found.patches).err();
+            let why = why.unwrap_or_default();
             assert!(why.contains(expected), "{root}: {why:?}");
         }
     }

@@ -67,6 +67,7 @@ impl Ecosystem for Docker {
                 version,
                 pin: None,
                 withdrawn: false,
+                unusable: None,
             })
             .collect())
     }

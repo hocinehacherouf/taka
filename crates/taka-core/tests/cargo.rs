@@ -999,6 +999,7 @@ fn relocks_refuses() {
             at,
             declared: declared.map_err(Into::into),
             manifests: Default::default(),
+            rust: None,
         });
         if w.foreign {
             dep.foreign = Some("not from crates.io".into());
@@ -1841,6 +1842,84 @@ fn hand_made(declared: &[&str], locked: &[(&str, &[&str])]) -> tempfile::TempDir
     fs::write(repo.path().join("Cargo.toml"), manifest).unwrap();
     fs::write(repo.path().join("Cargo.lock"), lock_file(&packages)).unwrap();
     repo
+}
+
+#[test]
+fn versions_that_need_a_newer_rust_are_marked() {
+    let said = [
+        ("1.0.0", None),
+        ("1.0.1", Some("1.70")),
+        ("1.0.2", Some("1.70.1")),
+        ("1.0.3", Some("1.80")),
+        ("1.0.4", Some("nope")),
+    ];
+    let lines = said.map(|(version, rust)| ("p", version, json!({"rust_version": rust})));
+    let fetch = hand_index(&lines, &[]);
+    let env = Env::new();
+    let net = Net {
+        fetch: &fetch,
+        github_api_url: "",
+        now: "2026-12-31T00:00:00Z".parse().unwrap(),
+        env: &env,
+    };
+    let marked = |dep: &Dependency| -> Vec<(String, String)> {
+        let versions = Cargo::default().versions(dep, &net).unwrap().into_iter();
+        versions
+            .filter_map(|r| Some((r.version, r.unusable?)))
+            .collect()
+    };
+    let newer: &[&str] = &["1.0.2", "1.0.3", "1.0.4"];
+    for (a, b, want) in [
+        ("1.80", "1.70", newer), // the lowest counts
+        ("", "1.70", newer),
+        ("workspace", "1.90", newer),
+        ("", "", &[]),
+    ] {
+        let repo = tempfile::tempdir().unwrap();
+        let write = |path: &str, text: &str| {
+            let path = repo.path().join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        };
+        let member = |name: &str, rust: &str, deps: &str| {
+            let rust = match rust {
+                "" => String::new(),
+                "workspace" => "rust-version.workspace = true\n".into(),
+                rust => format!("rust-version = \"{rust}\"\n"),
+            };
+            format!(
+                "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n{rust}[dependencies]\n{deps}"
+            )
+        };
+        write(
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"a\", \"b\"]\n[workspace.package]\nrust-version = \"1.70\"\n",
+        );
+        write("a/Cargo.toml", &member("a", a, "p = \"1\"\n"));
+        write("b/Cargo.toml", &member("b", b, ""));
+        let own = |name: &str, rest: &str| {
+            format!("\n[[package]]\nname = \"{name}\"\nversion = \"0.1.0\"\n{rest}")
+        };
+        let p = format!(
+            "\n[[package]]\nname = \"p\"\nversion = \"1.0.0\"\nsource = \"{IO}\"\nchecksum = \"{}\"\n",
+            "b".repeat(64)
+        );
+        let packages = [own("a", "dependencies = [\n \"p\",\n]\n"), own("b", ""), p];
+        write("Cargo.lock", &lock_file(&packages));
+
+        let config = config::load(repo.path(), None).unwrap();
+        let found = discover(repo.path(), &config, &[&Cargo::default()]).dependencies;
+        let dep = found.iter().find(|d| d.name == "p").unwrap();
+        let marked = marked(dep);
+        let versions: Vec<_> = marked.iter().map(|(version, _)| version.as_str()).collect();
+        assert_eq!(versions, want, "{a} {b}");
+        if a == "1.80" {
+            let why = "needs Rust 1.80, more than the 1.70 a manifest declares";
+            assert_eq!(marked[1].1, why);
+        }
+    }
+    // As `check` has it: no lock file, so no Rust is known.
+    assert_eq!(marked(&Cargo::default().parse_arg("p@1.0.0").unwrap()), []);
 }
 
 /// The index file of each one-letter crate in `lines`, one line per version with what it depends on

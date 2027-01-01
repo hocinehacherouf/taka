@@ -76,6 +76,10 @@ pub struct LockEntry {
     /// Every manifest the lock file covers, the root one included, sorted.
     #[serde(skip)]
     pub manifests: Arc<[PathBuf]>,
+    /// The lowest Rust that the packages of the lock file declare, when one does and all could be
+    /// read.
+    #[serde(skip)]
+    pub rust: Option<semver::Version>,
 }
 
 fn declarations<S: Serializer>(
@@ -140,6 +144,8 @@ pub struct Release {
     pub pin: Option<String>,
     /// Yanked or deprecated: never proposed.
     pub withdrawn: bool,
+    /// Why the project cannot use it, such as the Rust it needs: never proposed.
+    pub unusable: Option<String>,
 }
 
 /// An answer from a source. `Unknown` and `NotAssessed` never mean clean.

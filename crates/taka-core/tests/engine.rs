@@ -422,6 +422,7 @@ impl Ecosystem for Stub {
                 version: version.clone(),
                 pin: None,
                 withdrawn: withdrawn == true,
+                unusable: None,
             })
             .collect())
     }

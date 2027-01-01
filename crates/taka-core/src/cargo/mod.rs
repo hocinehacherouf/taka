@@ -341,10 +341,16 @@ impl Ecosystem for Cargo {
     }
 
     fn versions(&self, dep: &Dependency, net: &Net) -> Result<Vec<Release>, SourceError> {
-        let releases = index(&dep.name, net)?.into_iter().map(|line| Release {
-            version: line.vers,
-            pin: Some(line.cksum),
-            withdrawn: line.yanked,
+        let rust = dep.locked.as_ref().and_then(|entry| entry.rust.as_ref());
+        let releases = index(&dep.name, net)?.into_iter().map(|line| {
+            let unusable = too_new(line.rust_version.as_deref(), rust)
+                .unwrap_or_else(|why| Some(format!("cannot be read: {why}")));
+            Release {
+                version: line.vers,
+                pin: Some(line.cksum),
+                withdrawn: line.yanked,
+                unusable,
+            }
         });
         Ok(releases.collect())
     }

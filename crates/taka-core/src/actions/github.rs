@@ -103,6 +103,7 @@ pub fn tags(repo: &str, net: &Net) -> Result<Vec<Release>, SourceError> {
                 version: tag.name,
                 pin: Some(tag.commit.sha),
                 withdrawn: false,
+                unusable: None,
             })
             .ok_or_else(|| unexpected("tag"))
     };
@@ -244,6 +245,7 @@ mod tests {
             version: "v4.2.2-rc1".into(),
             pin: Some(PINNED.into()),
             withdrawn: false,
+            unusable: None,
         });
         for (version, pin, want) in [
             (Some("v4.2.2"), None, Some("v4.2.2")),

@@ -748,6 +748,7 @@ impl Judge<'_> {
             version: self.current.into(),
             pin: Some(now.clone()),
             withdrawn: false,
+            unusable: None,
         };
         Some(Proposal {
             pin,

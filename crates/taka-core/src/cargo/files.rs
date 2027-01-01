@@ -402,10 +402,7 @@ pub(super) fn requirements(
 ) -> Result<Vec<RequirementChange>, String> {
     let shown = path.display();
     let lines = Lines::new(content);
-    let root = DeTable::parse(content).map_err(|error| match error.span() {
-        Some(at) => format!("{shown}: line {}: {}", lines.at(at.start), error.message()),
-        None => format!("{shown}: {}", error.message()),
-    })?;
+    let root = DeTable::parse(content).map_err(|error| format!("{shown}: {}", error.message()))?;
     let root = root.get_ref();
     let targets = under(root, "target").into_iter().flat_map(|t| t.values());
     let targets = targets.filter_map(|target| target.get_ref().as_table());

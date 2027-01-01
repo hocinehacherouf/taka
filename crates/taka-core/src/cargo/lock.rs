@@ -52,6 +52,8 @@ impl PartialOrd for Id {
 }
 
 /// A source as cargo orders them: by kind, then as text.
+// shortcut: cargo puts a git `?tag=` source before `?rev=`, taka orders them by text, so a lock
+// with the same name and version from both is refused. Upgrade when a real project needs it.
 fn ranked(source: &str) -> (usize, &str) {
     let kinds = ["registry+", "sparse+", "git+"];
     let kind = kinds.iter().position(|kind| source.starts_with(kind));

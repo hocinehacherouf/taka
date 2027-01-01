@@ -474,6 +474,28 @@ fn relock_refuses() {
     let dep = locked(&lock, "p", "1.0.0");
     let result = Cargo::default().relock(&dep, &lock, "1.0.1", Some(&pin), &dropped);
     refused(result, why);
+    // Nor move, even by a plan that says so of an entry that is not `p`.
+    let r = block("r", "1.0.0", "a", &[]);
+    let needed = "dependencies = [\n \"r\",\n]\n";
+    let lock = lock_file(&[
+        block("app", "0.1.0", "", &["p", "q"]),
+        package("1.0.0"),
+        q(needed),
+        r,
+    ]);
+    let forged = LockChange {
+        entries: vec![EntryChange {
+            name: "r".into(),
+            from: Some("1.0.0".into()),
+            version: "1.0.1".into(),
+            checksum: Some(pin.clone()),
+            ..EntryChange::default()
+        }],
+        ..LockChange::default()
+    };
+    let dep = locked(&lock, "p", "1.0.0");
+    let result = Cargo::default().relock(&dep, &lock, "1.0.1", Some(&pin), &forged);
+    refused(result, why);
 
     // Endings are kept.
     let lock = plain.replace('\n', "\r\n");

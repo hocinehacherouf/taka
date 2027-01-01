@@ -378,7 +378,7 @@ fn exit_code(report: &Report, detailed: bool) -> u8 {
     if all.clone().any(|d| d.finding.action >= Action::Review) {
         // `wait` is never a verdict on the current reference.
         3
-    } else if all.any(|d| d.proposal.is_some() || d.held_back.is_some()) {
+    } else if all.any(|d| d.proposal.is_some() || d.held_back.is_some() || d.newer_rust.is_some()) {
         2
     } else {
         0

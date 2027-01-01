@@ -1922,6 +1922,174 @@ fn versions_that_need_a_newer_rust_are_marked() {
     assert_eq!(marked(&Cargo::default().parse_arg("p@1.0.0").unwrap()), []);
 }
 
+/// `p` 1.0.0 in a project that declares Rust 1.70; "1.80" is what a version needs.
+#[test]
+fn the_newest_version_the_rust_version_allows_is_proposed() {
+    const RUST: &str = "rust-version = \"1.70\"\n";
+    const KEV: &str = "https://www.cisa.gov/sites/default/files/feeds/\
+                       known_exploited_vulnerabilities.json";
+    struct Case {
+        name: &'static str,
+        rust: &'static str,
+        /// After 1.0.0.
+        versions: Vec<(String, Value)>,
+        vulnerable: bool,
+        accept: &'static [&'static str],
+        proposal: Option<&'static str>,
+        held_back: Option<(&'static str, Action)>,
+        newer_rust: Option<&'static str>,
+        edits: &'static [&'static str],
+    }
+    let fits = |version: &str| (version.to_string(), json!([]));
+    let of = |version: &str, day: &str| {
+        let at = format!("2026-12-{day}T00:00:00Z");
+        (version.to_string(), json!({"pubtime": at}))
+    };
+    let newer = |version: &str| (version.to_string(), json!({"rust_version": "1.80"}));
+    let later = || {
+        let fields = json!({"rust_version": "1.80", "pubtime": "2026-12-10T00:00:00Z"});
+        vec![fits("1.0.1"), ("1.0.2".to_string(), fields)]
+    };
+    let case = |name, versions| Case {
+        name,
+        rust: RUST,
+        versions,
+        vulnerable: false,
+        accept: &[],
+        proposal: None,
+        held_back: None,
+        newer_rust: Some("1.0.2"),
+        edits: &[],
+    };
+    let past_the_cap = (0..25).map(|patch| newer(&format!("1.1.{patch}")));
+    let cases = [
+        Case {
+            proposal: Some("1.0.1"),
+            edits: &["1.0.1"],
+            ..case("the newest does not fit", later())
+        },
+        Case {
+            vulnerable: true,
+            proposal: Some("1.0.1"),
+            edits: &["1.0.1"],
+            ..case("only it fixes RUSTSEC-1", later())
+        },
+        Case {
+            proposal: Some("1.0.1"),
+            newer_rust: Some("1.1.24"),
+            edits: &["1.0.1"],
+            ..case(
+                "past the cap",
+                [fits("1.0.1")].into_iter().chain(past_the_cap).collect(),
+            )
+        },
+        Case {
+            accept: &["p"],
+            held_back: Some(("1.0.1", Action::Wait)),
+            ..case(
+                "a fitting one in cooldown",
+                vec![of("1.0.1", "29"), newer("1.0.2")],
+            )
+        },
+        Case {
+            accept: &["p"],
+            held_back: Some(("2.0.0", Action::Review)),
+            newer_rust: Some("3.0.0"),
+            edits: &["2.0.0"],
+            ..case("a fitting major", vec![fits("2.0.0"), newer("3.0.0")])
+        },
+        Case {
+            accept: &["p"],
+            ..case("nothing fits", vec![newer("1.0.2")])
+        },
+        Case {
+            rust: "",
+            proposal: Some("1.0.2"),
+            newer_rust: None,
+            edits: &["1.0.2"],
+            ..case("no rust-version", vec![fits("1.0.1"), newer("1.0.2")])
+        },
+    ];
+    for case in cases {
+        let name = case.name;
+        let repo = hand_made(&["p"], &[("p", &[])]);
+        let manifest = read(repo.path(), "Cargo.toml");
+        let manifest = manifest.replace("\n[dep", &format!("{}\n[dep", case.rust));
+        fs::write(repo.path().join("Cargo.toml"), manifest).unwrap();
+        let affects = |id: &str, versions: &[&str]| {
+            json!({"id": id, "affected": [{
+                "package": {"ecosystem": "crates.io", "name": "p"}, "versions": versions}]})
+        };
+        let known = json!({"vulns": [
+            affects("RUSTSEC-1", &["1.0.0", "1.0.1"]), affects("RUSTSEC-2", &["1.0.0"])]});
+        let first = [
+            osv("p", 200, &known.to_string()),
+            json!({"method": "GET", "url": KEV, "status": 200,
+                "body": json!({"vulnerabilities": []}).to_string()}),
+        ];
+        let mut lines = vec![("p", "1.0.0", json!([]))];
+        let after = case.versions.iter();
+        lines.extend(after.map(|(version, rest)| ("p", version.as_str(), rest.clone())));
+        let fetch = hand_index(&lines, if case.vulnerable { &first } else { &[] });
+        let config = config::load(repo.path(), None).unwrap();
+        let env = Env::new();
+        let net = Net {
+            fetch: &fetch,
+            github_api_url: "",
+            now: "2026-12-31T00:00:00Z".parse().unwrap(),
+            env: &env,
+        };
+        let cargo = Cargo::default();
+        let mut report = engine::run(repo.path(), &config, &[&cargo], &net, Mode::Plan);
+        let plan = planned(repo.path(), &fetch, Some(&mut report), case.accept);
+
+        let [p] = &report.dependencies[..] else {
+            panic!("{name}: {:?}", report.dependencies);
+        };
+        let proposal = p.proposal.as_ref();
+        assert_eq!(
+            proposal.map(|one| one.version.as_str()),
+            case.proposal,
+            "{name}"
+        );
+        let held_back = p.held_back.as_ref();
+        let held_back = held_back.map(|one| (one.version.as_str(), one.verdict.action));
+        assert_eq!(held_back, case.held_back, "{name}");
+        let newer_rust = p.newer_rust.as_ref();
+        assert_eq!(
+            newer_rust.map(|one| one.version.as_str()),
+            case.newer_rust,
+            "{name}"
+        );
+        let newest = case.versions.last().map(|(version, _)| version);
+        assert_eq!(p.newest.as_ref(), newest, "{name}");
+        assert!(!p.candidates_capped, "{name}");
+        let edits: Vec<_> = plan.edits.iter().map(|e| e.version.as_str()).collect();
+        assert_eq!(edits, case.edits, "{name}: {:?}", plan.skipped);
+        if let Some(version) = case.newer_rust {
+            let why =
+                format!("p {version} needs Rust 1.80, more than the 1.70 a manifest declares");
+            let reasons: Vec<_> = plan.skipped.iter().map(|s| &s.reason).collect();
+            assert!(reasons.contains(&&why), "{name}: {reasons:?}");
+        }
+        match name {
+            "the newest does not fit" => assert_eq!(report.summary.libyears_total, 0.02),
+            "only it fixes RUSTSEC-1" => {
+                assert_eq!(p.finding.rule, "vulnerable-current");
+                assert_eq!(proposal.unwrap().fixes, ["RUSTSEC-2"]);
+                assert_eq!(newer_rust.unwrap().fixes, ["RUSTSEC-1"]);
+            }
+            _ => {}
+        }
+        if ["the newest does not fit", "a fitting major"].contains(&name) {
+            written(repo.path(), &plan).unwrap();
+            locked(&read(repo.path(), "Cargo.lock"), "p", case.edits[0]);
+            let major = read(repo.path(), "Cargo.toml").contains("p = \"2\"\n");
+            assert_eq!(major, name == "a fitting major");
+        }
+    }
+}
+
 /// The index file of each one-letter crate in `lines`, one line per version with what it depends on
 /// or, as an object, the fields that differ. OSV knows nothing of them. `first` answers before.
 fn hand_index(lines: &[(&str, &str, Value)], first: &[Value]) -> FixtureFetch {
@@ -1978,6 +2146,7 @@ fn all_proposed(root: &Path, version: &str) -> Report {
             fixes: Vec::new(),
         }),
         held_back: None,
+        newer_rust: None,
         candidates_capped: false,
     });
     Report {

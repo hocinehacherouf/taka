@@ -7,7 +7,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Output;
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
 fn fixtures(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -82,6 +82,29 @@ fn exit_codes() {
         "index.json",
         r#"[{"method":"GET","url":"https://registry-1.docker.io/v2/library/nginx/tags/list?n=1000","error":"timeout"}]"#,
     );
+    // Its one newer version needs a newer Rust than the project declares.
+    let index = ["1.0.0", "1.0.2"].map(|version| {
+        let rust = (version == "1.0.2").then_some("1.80");
+        json!({"name": "p", "vers": version, "cksum": "b".repeat(64), "deps": [],
+            "pubtime": "2026-12-01T00:00:00Z", "rust_version": rust})
+        .to_string()
+    });
+    let crate_p = json!([
+        {"method": "GET", "url": "https://index.crates.io/1/p", "status": 200,
+            "body": index.join("\n")},
+        {"method": "POST", "url": "https://api.osv.dev/v1/query", "status": 200, "body": "{}"},
+    ]);
+    let old_rust = repo("index.json", &crate_p.to_string());
+    let app = "[package]\nname = \"app\"\nversion = \"0.1.0\"\nrust-version = \"1.70\"\n\n\
+               [dependencies]\np = \"1\"\n";
+    fs::write(old_rust.path().join("Cargo.toml"), app).unwrap();
+    let lock = format!(
+        "version = 4\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\n\
+         dependencies = [\n \"p\",\n]\n\n[[package]]\nname = \"p\"\nversion = \"1.0.0\"\n\
+         source = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"{}\"\n",
+        "b".repeat(64)
+    );
+    fs::write(old_rust.path().join("Cargo.lock"), lock).unwrap();
     let mixed = mixed();
     let http = fixtures("http/mixed");
     let cases: [(&[&str], &Path, i32); 5] = [
@@ -96,6 +119,16 @@ fn exit_codes() {
         let output = taka(args, http, &[]);
         assert_eq!(code(&output), want, "{args:?}: {}", text(&output.stderr));
     }
+    let output = taka(
+        &["plan", path(&old_rust), "--exit-code"],
+        old_rust.path(),
+        &[],
+    );
+    let stdout = text(&output.stdout);
+    assert_eq!(code(&output), 2, "{stdout}{}", text(&output.stderr));
+    let shown = "  newer Rust  1.0.2  ALLOW  default-candidate (balanced)\n            \
+                 needs Rust 1.80, more than the 1.70 a manifest declares\n";
+    assert!(stdout.contains(shown), "{stdout}");
 }
 
 #[test]

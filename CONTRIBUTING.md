@@ -38,7 +38,7 @@ For the maintainer. Pushing a tag `vX.Y.Z` runs `.github/workflows/release.yml`,
 Once, before the first release:
 
 1. Create the public repository `hocinehacherouf/homebrew-tap`, with a README.
-2. Create a private GitHub App with the single permission "contents: write" and install it on `homebrew-tap` only. In this repository, create the environment `release`, limited to `v*` tags, with the secret `TAP_APP_PRIVATE_KEY` and the variable `TAP_APP_CLIENT_ID`.
+2. Create a private GitHub App with the single permission "contents: write" and install it on `homebrew-tap` only. In this repository, create the environment `release`, limited to `v*` tags, with the secret `TAP_APP_PRIVATE_KEY` and the variable `TAP_APP_CLIENT_ID`. Without that variable the `tap` job commits nothing, and the README must not offer Homebrew.
 3. Add `rust-lang/crates-io-auth-action@*` to the allowed actions.
 
 Once, after the workflow has released `v0.1.0`:

@@ -724,6 +724,9 @@ impl Search<'_> {
     }
 
     /// The versions `holder` could move to, newest first, that admit `new`.
+    ///
+    /// shortcut: each holder is lifted alone, against what the lock file has of the others, so two
+    /// that pin each other do not move. Choose them together if real updates are left out for it.
     fn lifts(
         &self,
         found: &BTreeMap<&Id, Found>,

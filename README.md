@@ -50,8 +50,8 @@ path outside the workspace.
 
 #### The `rust-version`
 
-The version proposed is the newest that the lowest `rust-version` declared by the manifests of the
-lock file allows. This is stricter than cargo, which prefers such a version only with resolver 3,
+The version proposed is the newest that the lowest `rust-version` declared by the members of the
+workspace allows; a package taken from a path outside of them does not count, as for cargo. This is stricter than cargo, which prefers such a version only with resolver 3,
 and takes a newer one when none fits. A version that declares no Rust fits,
 `resolver.incompatible-rust-versions` is not read, and without a `rust-version` nothing is left out.
 

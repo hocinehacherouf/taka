@@ -76,8 +76,8 @@ pub struct LockEntry {
     /// Every manifest the lock file covers, the root one included, sorted.
     #[serde(skip)]
     pub manifests: Arc<[PathBuf]>,
-    /// The lowest Rust declared by the manifests read for the lock file. One not read may declare
-    /// less, and then nothing is written.
+    /// The lowest Rust declared by the members of the workspace that were read. One not read may
+    /// declare less, and then nothing is written.
     #[serde(skip)]
     pub rust: Option<semver::Version>,
 }

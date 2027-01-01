@@ -352,6 +352,13 @@ fn package_name(content: &str) -> Option<String> {
     name.as_str().map(String::from)
 }
 
+/// Where `package.workspace` says the workspace of a manifest is.
+fn workspace_of(content: &str) -> Option<String> {
+    let manifest: toml::Table = toml_document(content).ok()?;
+    let workspace = manifest.get("package")?.get("workspace")?;
+    workspace.as_str().map(String::from)
+}
+
 /// What a workspace's `members` and `exclude` say.
 pub(super) struct Listed {
     members: GlobSet,
@@ -599,12 +606,22 @@ pub(super) fn pair(files: &mut [ExtractedFile]) {
             covering.entry(lock).or_default().push(file.path.clone());
         }
         let under_replaced = replaced.iter().any(|r| dir.starts_with(r));
+        // A member may be outside the directory of its workspace, whose patches count for it too.
+        let pointer = workspace_of(&file.content)
+            .map(|at| inside(&dir, &at).filter(|at| manifest_dirs.contains(at)));
+        // One that names a manifest taka did not read may patch any name.
+        let unknown = pointer
+            .as_ref()
+            .is_some_and(|at| at.as_ref().is_none_or(|at| unread.contains(at)));
+        let above = pointer.flatten();
         let patched = elsewhere.patched.iter();
-        let patched = patched.filter(|(d, _)| dir.starts_with(d));
+        let patched = patched.filter(|(d, _)| {
+            dir.starts_with(d) || above.as_ref().is_some_and(|at| at.starts_with(d))
+        });
         let patched: BTreeSet<String> = patched.map(|(_, name)| crate_key(name)).collect();
         let mut left = Vec::new();
         for mut dep in declared {
-            if patched.contains(&crate_key(&dep.name)) {
+            if unknown || patched.contains(&crate_key(&dep.name)) {
                 dep.foreign = Some(FOREIGN.into());
             }
             if let (Some(lock), Some(at)) = (lock, &dep.location) {

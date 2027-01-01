@@ -1706,7 +1706,6 @@ fn no_name_from_elsewhere_is_sent() {
         block("q", "1.0.0", "b", &["acme-deep"]),
     ]);
     fs::write(root.join("Cargo.lock"), &before).unwrap();
-
     let on_deep = json!([{"name": "acme-deep", "req": "^1", "kind": "normal"}]);
     let lines = [
         ("p", "1.0.0", json!([])),
@@ -1736,6 +1735,19 @@ fn no_name_from_elsewhere_is_sent() {
         read(root, "Cargo.lock"),
         before.replace(&p("1.0.0", "b"), &p("1.0.1", "b"))
     );
+
+    // A member outside the directory of the manifest that patches for it.
+    let ws = "[workspace]\nmembers = [\"../b\"]\n\n[patch.crates-io]\n\
+        acme-away = { path = \"../vendor/acme-away\" }\n";
+    let b = "[package]\nname = \"b\"\nworkspace = \"../ws\"\n\n[dependencies]\n\
+        acme-away = \"=1.0.5\"\n";
+    for (dir, manifest) in [("ws", ws), ("b", b)] {
+        fs::create_dir(root.join(dir)).unwrap();
+        fs::write(root.join(dir).join("Cargo.toml"), manifest).unwrap();
+    }
+
+    engine::run(root, &config, &[&cargo], &net, Mode::Plan);
+    assert_not_sent(&fetch, "acme");
 }
 
 /// The lock file has another package of that name than the one crates.io lists.

@@ -562,9 +562,6 @@ pub(super) struct Stop {
     pub why: String,
     /// The source that did not answer.
     pub failed: Option<ReportError>,
-    /// Whether the cargo command may be proposed: not for a version the policy or Rust keeps out,
-    /// nor when a source failed.
-    pub command: bool,
 }
 
 /// What the search asks for beyond the lock file.
@@ -596,17 +593,11 @@ struct Search<'a> {
     entered: usize,
     /// How many versions were judged for the dependency at hand.
     judged: usize,
-    /// Whether one was kept out: cargo would lock it.
-    kept_out: bool,
 }
 
 impl Search<'_> {
     fn stop(&self, why: String) -> Stop {
-        Stop {
-            why,
-            failed: None,
-            command: !self.kept_out,
-        }
+        Stop { why, failed: None }
     }
 
     fn versions(&self, name: &str) -> Result<impl Iterator<Item = Id> + use<>, Stop> {
@@ -626,9 +617,7 @@ impl Search<'_> {
             )));
         }
         self.judged += 1;
-        let why = (self.offers.kept_out)(id)?;
-        self.kept_out |= why.is_some();
-        Ok(why)
+        (self.offers.kept_out)(id)
     }
 
     /// The newest version that meets `unmet` and may enter, and those that have to with it.
@@ -781,7 +770,6 @@ pub(super) fn solve(
         offers,
         entered: 0,
         judged: 0,
-        kept_out: false,
     };
     check(lock, packages).map_err(|why| {
         search.stop(format!(
@@ -1316,8 +1304,8 @@ mod tests {
             &'a str,
             String,
             &'a [&'a str],
-            // Why, and whether the cargo command is proposed.
-            Result<&'a str, (&'a str, bool)>,
+            // Or why not.
+            Result<&'a str, &'a str>,
         );
         let rows: Vec<Row> = vec![
             (p, with_d, from_to(needs_d, needs_d, d), &[], Ok("")),
@@ -1361,7 +1349,7 @@ mod tests {
                 with_d,
                 from_to(needs_d, &wants("^1.2"), d),
                 &[],
-                Err(("p 1.1.0 needs d ^1.2, which no version fits", true)),
+                Err("p 1.1.0 needs d ^1.2, which no version fits"),
             ),
             (
                 "p = \"1\"\no = \"1\"",
@@ -1375,10 +1363,7 @@ mod tests {
                 with_d,
                 from_to("{}", "{}", d),
                 &[],
-                Err((
-                    "taka does not resolve this lock file as cargo does: the dependencies of p",
-                    true,
-                )),
+                Err("taka does not resolve this lock file as cargo does: the dependencies of p"),
             ),
             // `o/g` turns on the feature `o` too, which takes `z`.
             (
@@ -1401,25 +1386,7 @@ mod tests {
                 &["d 1.2.0"],
                 Ok("d 1.0.0>1.1.0"),
             ),
-            (
-                p_d,
-                both,
-                newer_d,
-                &["d 1.2.0", "d 1.1.0"],
-                Err((waits, false)),
-            ),
-            // One kept out, though the next one did, leaves no command for a later stop.
-            (
-                p_d,
-                both,
-                from_to(
-                    needs_d,
-                    r#"{"deps":[{"name":"d","req":"^1.1"},{"name":"e","req":"^9"}]}"#,
-                    "\nd 1.0.0\nd 1.1.0\nd 1.2.0",
-                ),
-                &["d 1.2.0"],
-                Err(("p 1.1.0 needs e ^9, which no version fits", false)),
-            ),
+            (p_d, both, newer_d, &["d 1.2.0", "d 1.1.0"], Err(waits)),
             // The newest is in a free range.
             (
                 p_d,
@@ -1442,28 +1409,28 @@ mod tests {
                 with_h,
                 lifted,
                 &["h 1.1.0"],
-                Err(("d 1.1.0 is not admitted by h 1.0.0", false)),
+                Err("d 1.1.0 is not admitted by h 1.0.0"),
             ),
             (
                 p_h,
                 with_h,
                 held,
                 &[],
-                Err(("d 1.1.0 is not admitted by h 1.0.0", true)),
+                Err("d 1.1.0 is not admitted by h 1.0.0"),
             ),
             (
                 "p = \"1\"\nd = \"=1.0.0\"",
                 both,
                 pinned(""),
                 &[],
-                Err(("d 1.1.0 is not admitted by app 0.1.0", true)),
+                Err("d 1.1.0 is not admitted by app 0.1.0"),
             ),
             (
                 p_d,
                 "*app 0.1.0:d,p\nd 1.1.0:\np 1.0.0:d",
                 from_to(needs_d, &wants("=1.0.0"), "\nd 1.0.0\nd 1.1.0"),
                 &[],
-                Err(("d 1.0.0 is older than the 1.1.0 locked", true)),
+                Err("d 1.0.0 is older than the 1.1.0 locked"),
             ),
             (
                 p_h,
@@ -1474,7 +1441,7 @@ mod tests {
                     &format!("\nd 1.0.0 {{\"features\":{{\"f\":[]}}}}\nd 1.1.0\nh 1.0.0 {feature}"),
                 ),
                 &[],
-                Err(("d 1.1.0 has no feature `f`", true)),
+                Err("d 1.1.0 has no feature `f`"),
             ),
             // `h` still needs the version that `p` leaves for another range.
             (
@@ -1482,16 +1449,15 @@ mod tests {
                 "*app 0.1.0:h,p\nh 1.0.0:p\np 1.0.0:",
                 "p 1.0.0\np 2.0.0\nh 1.0.0 {\"deps\":[{\"name\":\"p\",\"req\":\"^1\"}]}".into(),
                 &[],
-                Err(("p 1.0.0 is the version this update replaces", true)),
+                Err("p 1.0.0 is the version this update replaces"),
             ),
         ];
         for (dependencies, lock, lines, kept, expected) in rows {
             let (found, _) = solved((dependencies, lock, &lines), kept);
             match (found, expected) {
                 (Ok(found), Ok(expected)) => assert_eq!(shown(&found), expected, "{lines}"),
-                (Err(Stop { why, command, .. }), Err((expected, proposed))) => {
+                (Err(Stop { why, .. }), Err(expected)) => {
                     assert!(why.contains(expected), "{lines}\n{why}");
-                    assert_eq!(command, proposed, "{lines}\n{why}");
                 }
                 (found, expected) => panic!("{lines}\n{found:?}\n{expected:?}"),
             }
@@ -1545,7 +1511,6 @@ mod tests {
                         scope: name.into(),
                         message: "503".into(),
                     }),
-                    command: true,
                 })
             },
             package: &|_| unreachable!(),
@@ -1554,6 +1519,6 @@ mod tests {
         let known = packages(&app(dependencies), &lines);
         let stop = solve(&lock, &known, &old, "1.1.0", PIN, &offers).unwrap_err();
         assert_eq!(stop.failed.map(|failed| failed.scope).as_deref(), Some("d"));
-        assert_eq!((stop.why.as_str(), stop.command), ("no answer", true));
+        assert_eq!(stop.why, "no answer");
     }
 }

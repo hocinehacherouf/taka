@@ -59,11 +59,10 @@ them lets nothing enter.
 
 An update is skipped, with the reason, when no allowed version fits, when more than 20 packages
 would have to move or be added, or when a package that does not move holds another back. The
-reason comes with the cargo command that does the update when there is one to propose: not when
-the policy or `rust-version` is why, nor when a source failed to answer. When a requirement in
-`Cargo.toml` is what keeps the version out, change it first: `Cargo.toml` is never written, and
-the newest allowed version that its requirement admits is proposed. When there is none, the newest
-allowed one is reported and left out.
+reason then comes without a cargo command: most would fail, and the others would lock versions
+taka has not judged. When a requirement in `Cargo.toml` is what keeps the version out, change it
+first: `Cargo.toml` is never written, and the newest allowed version that its requirement admits
+is proposed. When there is none, the newest allowed one is reported and left out.
 
 No `Cargo.lock` is written, for any of its packages, when:
 

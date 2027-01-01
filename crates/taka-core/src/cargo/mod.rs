@@ -480,7 +480,6 @@ impl Ecosystem for Cargo {
         let failed = |error: ReportError| graph::Stop {
             why: format!("{}: {}", error.scope, error.message),
             failed: Some(error),
-            command: false,
         };
         let line = |id: &lock::Id| -> Result<Arc<IndexLine>, String> {
             let listed = self.listed(&id.name, net)?;
@@ -514,13 +513,7 @@ impl Ecosystem for Cargo {
             },
         };
         let found = graph::solve(&lock, &packages, &old, version, &next.cksum, &offers);
-        found.map_err(|stop| {
-            let why = if stop.command {
-                with_command(dep, version, stop.why)
-            } else {
-                stop.why
-            };
-            (why, stop.failed)
-        })
+        // No command: most would fail, and the others would lock versions nobody judged.
+        found.map_err(|stop| (stop.why, stop.failed))
     }
 }

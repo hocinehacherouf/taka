@@ -5,14 +5,17 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use taka_core::cargo::Cargo;
 use taka_core::config;
 use taka_core::discovery::discover;
-use taka_core::ecosystem::{Ecosystem, EntryChange, Env, LockChange, MayEnter, Net};
+use taka_core::ecosystem::{
+    Ecosystem, EntryChange, Env, LockChange, MayEnter, Net, RequirementChange,
+};
 use taka_core::engine::{self, Mode};
 use taka_core::fetch::FixtureFetch;
-use taka_core::model::{Declared, Dependency, Fact, Facts, LockEntry, Signal};
-use taka_core::plan::{self, Plan};
+use taka_core::model::{Declared, Dependency, EcosystemId, Fact, Facts, LockEntry, Signal};
+use taka_core::plan::{self, Plan, PlannedFile};
 use taka_core::policy::{Action, Verdict};
 use taka_core::report::{DependencyReport, Proposal, Report, ReportError, SCHEMA_VERSION, Summary};
 use taka_core::version::UpdateType;
@@ -1603,6 +1606,173 @@ fn apply_checks_a_plan_that_adds_a_package_against_the_lock_file_alone() {
     let after = read(&fixtures("relock/added-older"), "after.lock");
     let forged = after.replace("version = \"1.0.22\"", "version = \"1.0.23\"");
     assert_eq!(read(repo.path(), "Cargo.lock"), forged);
+}
+
+/// The manifests and lock file of a golden case in each of `folders`, and the plan, written by hand, of
+/// its update in the first.
+fn golden_requirement(case: &str, folders: &[&str]) -> (tempfile::TempDir, Plan) {
+    type Line = (&'static str, u32, &'static str, &'static str);
+    let (files, lines): (&[&str], &[Line]) = match case {
+        "requirement-kept" => (
+            &["Cargo.lock", "Cargo.toml"],
+            &[("Cargo.toml", 7, r#"bitflags = "1""#, r#"bitflags = "2""#)],
+        ),
+        _ => (
+            &[
+                "Cargo.lock",
+                "Cargo.toml",
+                "a/Cargo.toml",
+                "b/Cargo.toml",
+                "c/Cargo.toml",
+            ],
+            &[
+                (
+                    "Cargo.toml",
+                    6,
+                    r#"itoa = { version = "0.4", default-features = false }"#,
+                    r#"itoa = { version = "1.0", default-features = false }"#,
+                ),
+                (
+                    "c/Cargo.toml",
+                    7,
+                    r#"version = "^0.4.8""#,
+                    r#"version = "^1.0.15""#,
+                ),
+            ],
+        ),
+    };
+    let golden = fixtures("relock").join(case);
+    let at = |folder: &str, file: &str| Path::new(folder).join(file).to_str().unwrap().to_string();
+    let repo = tempfile::tempdir().unwrap();
+    let mut listed = Vec::new();
+    for folder in folders {
+        for file in files {
+            let path = at(folder, file);
+            let text = read(&golden, &format!("before/{file}"));
+            let hash = Sha256::digest(text.as_bytes());
+            let target = repo.path().join(&path);
+            fs::create_dir_all(target.parent().unwrap()).unwrap();
+            fs::write(target, text).unwrap();
+            let sha256 = hash.iter().map(|byte| format!("{byte:02x}")).collect();
+            listed.push(PlannedFile { path, sha256 });
+        }
+    }
+    let update = read(&golden, "case.txt");
+    let [name, from, version] = update.split_whitespace().collect::<Vec<_>>()[..] else {
+        panic!("{case}: case.txt is not `P A B`");
+    };
+    let entry = locked(&read(&golden, "before/Cargo.lock"), name, from);
+    let line = format!("name = \"{name}\"");
+    let requirements = lines
+        .iter()
+        .map(|&(path, line, before, after)| RequirementChange {
+            path: at(folders[0], path),
+            line,
+            before: before.into(),
+            after: after.into(),
+        });
+    let edit = plan::Edit {
+        ecosystem: EcosystemId::Cargo,
+        name: name.into(),
+        path: at(folders[0], "Cargo.lock"),
+        line: entry.location.unwrap().line,
+        raw: from.into(),
+        from: from.into(),
+        version: version.into(),
+        pin: locked(&read(&golden, "after.lock"), name, version)
+            .reference
+            .pin,
+        before: line.clone(),
+        after: line,
+        lock: Some(golden_change(case)),
+        requirements: requirements.collect(),
+        verdict: Action::Review,
+        accepted: true,
+    };
+    let plan = Plan {
+        expires_at: "2027-01-01T00:00:00Z".parse().unwrap(),
+        files: listed,
+        edits: vec![edit],
+        skipped: Vec::new(),
+    };
+    (repo, plan)
+}
+
+#[test]
+fn apply_writes_the_requirement_with_the_lock() {
+    // `two/` is a project of its own that declares and locks the same.
+    for (case, folders) in [
+        ("requirement-kept", &[""][..]),
+        ("requirement-inherited", &[""]),
+        ("requirement-inherited", &["one", "two"]),
+    ] {
+        let (repo, plan) = golden_requirement(case, folders);
+        written(repo.path(), &plan).unwrap();
+        let golden = fixtures("relock").join(case);
+        for PlannedFile { path, .. } in &plan.files {
+            let file = path.trim_start_matches("one/").trim_start_matches("two/");
+            let after = match file {
+                "Cargo.lock" => "after.lock".into(),
+                _ => format!("after/{file}"),
+            };
+            let changed = !path.starts_with("two/") && golden.join(&after).exists();
+            let want = if changed {
+                after
+            } else {
+                format!("before/{file}")
+            };
+            assert_eq!(
+                read(repo.path(), path),
+                read(&golden, &want),
+                "{case}: {path}"
+            );
+        }
+    }
+}
+
+#[test]
+fn apply_refuses_requirements_it_would_not_compute() {
+    fn unlist(plan: &mut Plan, path: &str) {
+        plan.files.retain(|file| file.path != path);
+        plan.edits[0].requirements.retain(|one| one.path != path);
+    }
+    fn reword(plan: &mut Plan, from: &str, to: &str) {
+        let after = &mut plan.edits[0].requirements[0].after;
+        *after = after.replace(from, to);
+    }
+    let (repo, good) = golden_requirement("requirement-inherited", &[""]);
+    let texts = || -> Vec<String> {
+        let files = good.files.iter();
+        files.map(|file| read(repo.path(), &file.path)).collect()
+    };
+    let before = texts();
+    type Case = (&'static str, fn(&mut Plan));
+    let cases: [Case; 8] = [
+        ("not those of this update", |p| reword(p, "1.0", "1")),
+        ("not those of this update", |p| reword(p, "false", "true")),
+        ("not those of this update", |p| {
+            p.edits[0].requirements.pop();
+        }),
+        // The lock file alone, then the manifests alone.
+        ("not those of this update", |p| {
+            p.edits[0].requirements.clear()
+        }),
+        ("does not match", |p| p.edits[0].lock = None),
+        ("not those of this update", |p| {
+            p.edits[0].version = "2.0.0".into()
+        }),
+        ("the manifest of `c` was not read", |p| {
+            unlist(p, "c/Cargo.toml")
+        }),
+        (": Cargo.toml was not read", |p| unlist(p, "Cargo.toml")),
+    ];
+    for (number, (why, tamper)) in cases.into_iter().enumerate() {
+        let mut plan = good.clone();
+        tamper(&mut plan);
+        let error = written(repo.path(), &plan).expect_err(&format!("case {number}: {why}"));
+        assert!(error.contains(why), "case {number}: {error}, not {why}");
+        assert_eq!(texts(), before, "case {number}");
+    }
 }
 
 /// A repository of the package `app`, which declares `declared`, with the lock file of `locked`: each

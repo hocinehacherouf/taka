@@ -817,12 +817,17 @@ pub(super) fn pair(files: &mut [ExtractedFile]) {
         let skipped = roots
             .get(dir)
             .is_some_and(|listed| listed.misses(&manifest_dirs));
-        let incomplete = if unread.iter().any(near) || skipped {
+        let incomplete = if unread.iter().any(near) {
             Some("a manifest could not be read".into())
+        } else if !manifest_dirs.contains(dir) {
+            // That of a workspace without a package: no name in the lock file tells of it.
+            Some(format!("{} was not read", dir.join(MANIFEST).display()))
         } else if let Some(member) = missing {
             Some(format!(
                 "the manifest of `{member}` was not read for this lock file"
             ))
+        } else if skipped {
+            Some("a manifest could not be read".into())
         } else if let Some(added) = added {
             Some(format!("`{added}` is not in the lock file"))
         } else {

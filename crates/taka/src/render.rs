@@ -506,6 +506,7 @@ mod tests {
                 ],
                 removed: names(&["d 1.0.0"]),
             }),
+            requirements: Vec::new(),
             verdict: Action::Allow,
             accepted: false,
         };

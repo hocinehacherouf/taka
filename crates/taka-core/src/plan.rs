@@ -16,9 +16,11 @@ use crate::actions::LOCK_PATH;
 use crate::cargo;
 use crate::config::Config;
 use crate::discovery::ignore_set;
-use crate::ecosystem::{Ecosystem, EntryChange, LockChange, Net, max_bytes};
+use crate::ecosystem::{
+    Ecosystem, EntryChange, ExtractedFile, LockChange, Net, RequirementChange, max_bytes,
+};
 use crate::engine;
-use crate::model::{Dependency, EcosystemId, Location, PinSource, Reference, Signal};
+use crate::model::{Dependency, EcosystemId, Location, LockEntry, PinSource, Reference, Signal};
 use crate::parse::{made_of, read_text_up_to, slashed};
 use crate::policy::{Action, Verdict};
 use crate::report::{DependencyReport, Proposal, Report, ReportError, SCHEMA_VERSION};
@@ -60,8 +62,19 @@ pub struct Edit {
     /// Of a lock file update, whose `before` and `after` are the line that names the package.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lock: Option<LockChange>,
+    /// The manifest lines that change with the lock file.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requirements: Vec<RequirementChange>,
     pub verdict: Action,
     pub accepted: bool,
+}
+
+impl Edit {
+    /// Every file it writes.
+    pub fn files(&self) -> BTreeSet<&str> {
+        let manifests = self.requirements.iter().map(|one| one.path.as_str());
+        manifests.chain([self.path.as_str()]).collect()
+    }
 }
 
 /// A proposal that is not an edit.
@@ -138,6 +151,43 @@ fn extracted(
     Ok(found)
 }
 
+/// What the lock file entries among `texts` are paired with, from the files the plan lists alone.
+fn paired(ecosystems: &[&dyn Ecosystem], texts: &BTreeMap<&str, String>) -> Vec<LockEntry> {
+    let mut entries = Vec::new();
+    for ecosystem in ecosystems {
+        let read = texts
+            .iter()
+            .filter(|(path, _)| ecosystem.matches(Path::new(path)));
+        let read = read.map(|(path, text)| ExtractedFile {
+            path: path.into(),
+            content: text.clone(),
+            dependencies: ecosystem.extract(Path::new(path), text),
+        });
+        let mut files: Vec<_> = read.collect();
+        ecosystem.pair(&mut files);
+        let found = files.into_iter().flat_map(|file| file.dependencies);
+        entries.extend(found.flatten().filter_map(|dep| dep.locked));
+    }
+    entries
+}
+
+/// `text` with these lines, each as number, before and after, keeping its ending. `Err` when one
+/// is not `before`.
+fn with_lines<'a>(
+    text: &str,
+    lines: impl IntoIterator<Item = (u32, &'a str, &'a str)>,
+) -> Result<String, String> {
+    let mut all: Vec<String> = text.split_inclusive('\n').map(Into::into).collect();
+    for (number, before, after) in lines {
+        let line = (number as usize).checked_sub(1);
+        let line = line.and_then(|index| all.get_mut(index));
+        let line = line.filter(|line| line.lines().next().unwrap_or_default() == before);
+        let line = line.ok_or_else(|| format!("line {number} is not `{before}`"))?;
+        line.replace_range(..before.len(), after);
+    }
+    Ok(all.concat())
+}
+
 /// `text` with the edited lines, each keeping its own ending. `Err` unless it reads back as
 /// the edits say: the right text on a line is not enough to be the reference.
 fn rewritten(
@@ -146,12 +196,10 @@ fn rewritten(
     text: &str,
     edits: &[&Edit],
 ) -> Result<String, String> {
-    let mut lines: Vec<String> = text.split_inclusive('\n').map(Into::into).collect();
-    for edit in edits {
-        let line = &mut lines[edit.line as usize - 1];
-        line.replace_range(..edit.before.len(), &edit.after);
-    }
-    let content = lines.concat();
+    let lines = edits
+        .iter()
+        .map(|edit| (edit.line, &*edit.before, &*edit.after));
+    let content = with_lines(text, lines)?;
     let old = extracted(ecosystems, path, text)?;
     let new = extracted(ecosystems, path, &content)?;
     let as_said = |(old, new): (&Dependency, &Dependency)| {
@@ -388,6 +436,7 @@ pub fn build(
             before: before.into(),
             after,
             lock: None,
+            requirements: Vec::new(),
             verdict: proposal.verdict.action,
             accepted,
         };
@@ -684,6 +733,7 @@ fn lock_edit(
         before: line.into(),
         after: line.into(),
         lock: Some(change),
+        requirements: Vec::new(),
         verdict: proposal.verdict.action,
         accepted: update.accepted,
     };
@@ -784,8 +834,8 @@ pub fn apply(
     if let Some(error) = errors.first() {
         return Err(format!("{}: {}", error.path.display(), error.message).into());
     }
-    let paths = plan.files.iter().map(|file| &file.path);
-    for path in paths.chain(plan.edits.iter().map(|edit| &edit.path)) {
+    let paths = plan.files.iter().map(|file| file.path.as_str());
+    for path in paths.chain(plan.edits.iter().flat_map(Edit::files)) {
         check_path(root, path)?;
         // As `discover`: what it leaves out is not a file taka reads.
         let relative = Path::new(path);
@@ -796,9 +846,10 @@ pub fn apply(
             return Err(format!("{path}: not a file taka reads").into());
         }
     }
-    let listed = |edit: &&Edit| plan.files.iter().any(|file| file.path == edit.path);
-    if let Some(edit) = plan.edits.iter().find(|edit| !listed(edit)) {
-        return Err(format!("{}: edited but not listed in `files`", edit.path).into());
+    let listed = |path: &&str| plan.files.iter().any(|file| file.path == *path);
+    let mut edited = plan.edits.iter().flat_map(Edit::files);
+    if let Some(path) = edited.find(|path| !listed(path)) {
+        return Err(format!("{path}: edited but not listed in `files`").into());
     }
     let wanted = |edit: &Edit| match edit.verdict {
         Action::Allow => true,
@@ -838,13 +889,17 @@ pub fn apply(
         texts.insert(path.as_str(), text);
     }
 
-    let mut changes = Vec::new();
+    let entries = if plan.edits.iter().any(|edit| edit.lock.is_some()) {
+        paired(&enabled, &texts)
+    } else {
+        Vec::new()
+    };
+    // The files as the earlier edits leave them.
+    let mut updated = texts.clone();
     for (path, text) in &texts {
         let found = extracted(&enabled, path, text).map_err(|error| format!("{path}: {error}"))?;
         let mut here = Vec::new();
         let mut taken = BTreeSet::new();
-        // The lock file as the earlier updates leave it.
-        let mut updated = text.clone();
         for edit in plan.edits.iter().filter(|edit| edit.path == *path) {
             let refused = |why: &str| format!("{path}:{}: {why}", edit.line);
             let dep = found
@@ -873,8 +928,8 @@ pub fn apply(
                 }
                 edit.lock.is_some() && body == edit.after
             } else {
-                if edit.lock.is_some() {
-                    let why = "only a lock file update changes other packages";
+                if edit.lock.is_some() || !edit.requirements.is_empty() {
+                    let why = "only a lock file update changes other packages or requirements";
                     return Err(refused(why).into());
                 }
                 let after = ecosystem
@@ -889,28 +944,59 @@ pub fn apply(
                 return Err(refused("two edits on one line").into());
             }
             if let Some(change) = &edit.lock {
+                let is_it = |entry: &&LockEntry| {
+                    entry.at.path == Path::new(path) && entry.at.line == edit.line
+                };
+                let entry = entries.iter().find(is_it);
+                let entry =
+                    entry.ok_or_else(|| refused("no manifest the plan lists declares it"))?;
+                if let Err(why) = &entry.declared {
+                    return Err(refused(why).into());
+                }
+                let manifests = entry.manifests.iter().filter_map(|manifest| {
+                    let text = updated.get(manifest.to_str()?)?;
+                    Some((manifest.as_path(), text.as_str()))
+                });
+                let manifests: Vec<(&Path, &str)> = manifests.collect();
+                let wanted = ecosystem
+                    .requirements(dep, &edit.version, &manifests)
+                    .map_err(|error| refused(&error))?;
+                if wanted != edit.requirements {
+                    let why = "the requirement changes are not those of this update";
+                    return Err(refused(why).into());
+                }
                 let pin = edit.pin.as_deref();
                 let new = ecosystem
-                    .relock(dep, &updated, &edit.version, pin, change)
+                    .relock(dep, &updated[path], &edit.version, pin, change)
                     .map_err(|error| refused(&error))?;
-                reads_back(&enabled, &updated, &new, edit).map_err(|error| refused(&error))?;
-                updated = new;
+                reads_back(&enabled, &updated[path], &new, edit)
+                    .map_err(|error| refused(&error))?;
+                updated.insert(path, new);
+                for one in &edit.requirements {
+                    let manifest = one.path.as_str();
+                    let line = (one.line, one.before.as_str(), one.after.as_str());
+                    let new =
+                        with_lines(&updated[manifest], [line]).map_err(|error| refused(&error))?;
+                    updated.insert(manifest, new);
+                }
             }
             here.push(edit);
         }
-        if here.is_empty() {
+        if here.iter().all(|edit| edit.lock.is_some()) {
             continue;
         }
-        let content = if here.iter().all(|edit| edit.lock.is_some()) {
-            updated
-        } else if here.iter().all(|edit| edit.lock.is_none()) {
-            rewritten(&enabled, path, text, &here).map_err(|error| format!("{path}: {error}"))?
-        } else {
+        if here.iter().any(|edit| edit.lock.is_some()) {
             return Err(format!("{path}: line edits and lock file updates in one file").into());
-        };
-        changes.push((*path, content));
+        }
+        let new = rewritten(&enabled, path, &updated[path], &here)
+            .map_err(|error| format!("{path}: {error}"))?;
+        updated.insert(path, new);
     }
 
+    let changed = updated
+        .into_iter()
+        .filter(|(path, new)| texts[path] != *new);
+    let changes: Vec<(&str, String)> = changed.collect();
     write_all(root, &changes)?;
     Ok(plan.edits.clone())
 }

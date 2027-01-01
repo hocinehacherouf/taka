@@ -290,10 +290,13 @@ pub fn build(
         // Nor may a refused version enter through the update of another package.
         let from = dep.reference.version.clone().unwrap_or_default();
         let held = one.held_back.as_ref().map(|held| &held.version);
+        let lock = place(dep).and_then(|at| slashed(&at.path));
         for version in one.refused.iter().chain(held) {
-            if accepted.is_none_or(|(proposal, _)| proposal.version != *version) {
+            if accepted.is_none_or(|(proposal, _)| proposal.version != *version)
+                && let Some(lock) = &lock
+            {
                 let update = (
-                    dep.ecosystem,
+                    lock.clone(),
                     dep.name.clone(),
                     from.clone(),
                     version.clone(),
@@ -478,8 +481,9 @@ struct Run<'a> {
     sources: BTreeMap<String, Source>,
     /// Each lock file with the accepted updates so far.
     texts: BTreeMap<String, String>,
-    /// What the report holds back of the direct dependencies: a name, the version in use, that one.
-    held_back: BTreeSet<(EcosystemId, String, String, String)>,
+    /// What the report holds back of the direct dependencies: the lock file, a name, the version in
+    /// use, that one.
+    held_back: BTreeSet<(String, String, String, String)>,
     judged: RefCell<BTreeMap<Named, Result<DependencyReport, ReportError>>>,
     /// The versions that the accepted updates bring in.
     entering: BTreeMap<Named, DependencyReport>,
@@ -640,7 +644,7 @@ fn lock_edit(
         // As `check` judges it, it may enter; as an update of what the project declares, not.
         if let Some(from) = from {
             let from = version_read(name, from, &path, earlier).to_string();
-            let update = (ecosystem.id(), name.clone(), from, version.clone());
+            let update = (path.clone(), name.clone(), from, version.clone());
             if run.held_back.contains(&update) {
                 return Err(format!(
                     "the policy holds back the update of {name} to {version}, which this one needs"

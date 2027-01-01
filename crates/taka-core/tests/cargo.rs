@@ -1813,6 +1813,35 @@ fn accept_lets_in_the_accepted_version_alone() {
     );
 }
 
+/// `two` declares `d`, whose patches are reviewed: that says nothing of the `d` that `one` only
+/// has through `p`.
+#[test]
+fn a_refusal_stays_with_its_lock_file() {
+    let repo = tempfile::tempdir().unwrap();
+    let one = hand_made(&["p"], &[("d", &[]), ("p", &["d"])]);
+    let two = hand_made(&["d"], &[("d", &[])]);
+    for (dir, made) in [("one", &one), ("two", &two)] {
+        fs::create_dir(repo.path().join(dir)).unwrap();
+        for file in ["Cargo.toml", "Cargo.lock"] {
+            fs::copy(made.path().join(file), repo.path().join(dir).join(file)).unwrap();
+        }
+    }
+    let rules = "extends: [balanced]\nrules:\n  \
+                 - { name: patch, match: { name: d, update_type: patch }, action: review }\n";
+    fs::write(repo.path().join(".taka.yaml"), rules).unwrap();
+    let on_d = |req: &str| json!([{"name": "d", "req": req, "kind": "normal"}]);
+    let lines = [
+        ("d", "1.0.0", json!([])),
+        ("d", "1.0.1", json!([])),
+        ("p", "1.0.0", on_d("^1")),
+        ("p", "1.0.1", on_d("^1.0.1")),
+    ];
+    let plan = planned(repo.path(), &hand_index(&lines, &[]), None);
+    let edits = plan.edits.iter().map(|e| (&*e.path, &*e.name));
+    let edits: Vec<_> = edits.collect();
+    assert_eq!(edits, [("one/Cargo.lock", "p")], "{:?}", plan.skipped);
+}
+
 /// `a` 1.0.1 needs `b` ^1.0.1: its update does that of `b` too.
 #[test]
 fn an_update_an_earlier_one_did_is_left_out() {

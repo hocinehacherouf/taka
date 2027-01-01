@@ -8,6 +8,7 @@ use std::sync::Arc;
 use super::files::{CRATES_IO, FOREIGN, dangling, named, parsed, without_commit};
 use super::is_crate_name;
 use crate::ecosystem::{EntryChange, LockChange};
+use crate::version::range;
 
 /// Ordered as cargo orders packages.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -98,15 +99,6 @@ fn checksum<'a>(pin: Option<&'a str>, of: &str) -> Result<&'a str, String> {
     let hex = |b: u8| matches!(b, b'0'..=b'9' | b'a'..=b'f');
     pin.filter(|pin| pin.len() == 64 && pin.bytes().all(hex))
         .ok_or_else(|| format!("{of} is not 64 lowercase hexadecimal characters"))
-}
-
-/// Cargo locks one version of a crate per range: a major, or under 0 a minor or a patch.
-pub(super) fn range(version: &semver::Version) -> (u64, u64, u64) {
-    match (version.major, version.minor) {
-        (0, 0) => (0, 0, version.patch),
-        (0, minor) => (0, minor, 0),
-        (major, _) => (major, 0, 0),
-    }
 }
 
 impl Lock {

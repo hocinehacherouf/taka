@@ -2117,7 +2117,8 @@ fn apply_writes_an_update_after_one_that_removes_entries() {
     assert_eq!(lock.matches("version = \"1.0.1\"").count(), 2, "{lock}");
 }
 
-/// `rand_core = "0.6"`: the presets allow 0.10.1 too, which the requirement does not.
+/// `rand_core = "0.6"`: 0.10 is another range, so a major update that the presets send to review,
+/// and the requirement does not admit it either.
 #[test]
 fn the_newest_version_the_requirement_admits_is_proposed() {
     let repo = tempfile::tempdir().unwrap();
@@ -2154,7 +2155,11 @@ fn the_newest_version_the_requirement_admits_is_proposed() {
     let plan = planned(repo.path(), &FixtureFetch::new(http.path()), None);
     let versions: Vec<_> = plan.edits.iter().map(|e| e.version.as_str()).collect();
     assert_eq!(versions, ["0.6.4"], "{:?}", plan.skipped);
-    assert!(plan.skipped.is_empty(), "{:?}", plan.skipped);
+    let skipped: Vec<_> = plan.skipped.iter().map(|s| s.reason.as_str()).collect();
+    assert_eq!(
+        skipped,
+        ["verdict is review; pass --accept p to include it"]
+    );
     assert_eq!(written(repo.path(), &plan).unwrap().len(), 1);
     assert!(read(repo.path(), "Cargo.lock").contains("version = \"0.6.4\""));
 }

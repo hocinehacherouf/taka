@@ -22,6 +22,9 @@ Each breaking change is listed here.
   a lock file has `locked`.
 - A direct Cargo dependency whose locked checksum is not that of crates.io is `review`
   (`source-not-assessed`).
+- An update to another semver range is `major`: under 1.0, another minor (`0.12` to `0.13`) or,
+  under 0.1, another patch. The presets send it to `review`. Docker images, GitHub Actions and
+  Python packages do not change.
 - New fact `withdrawn` (yanked or deprecated). The presets send it to `review`.
 - The JSON report summary has `advisories_only`, and a report can show the rule
   `source-not-assessed`.

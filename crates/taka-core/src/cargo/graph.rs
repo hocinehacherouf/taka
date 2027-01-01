@@ -8,12 +8,13 @@ use serde::Deserialize;
 use toml::Value;
 
 use super::files::{CRATES_IO, FOREIGN, Listed, MANIFEST, Manifest, Tables, without_commit};
-use super::lock::{Entry, Id, Lock, range, version_of};
+use super::lock::{Entry, Id, Lock, version_of};
 use super::{IndexLine, requirement};
 use crate::ecosystem::LockChange;
 use crate::engine::CANDIDATE_CAP;
 use crate::parse::{inside, made_of, toml_document};
 use crate::report::ReportError;
+use crate::version::range;
 
 /// What a package asks for: a member, or a version the index lists.
 pub(super) struct Package {

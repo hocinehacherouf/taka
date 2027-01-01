@@ -518,6 +518,8 @@ priv fn py_artifact_of(artifact: toml.Value, name: str, version: str, at: str) -
     if !url.starts_with("https://files.pythonhosted.org/") { return false }
     let parts = url.split("/")
     let file = parts[parts.len() - 1].replace("%21", "!").replace("%2B", "+")
+    // Each dash of it is tried as the end of the name.
+    if file.len() > 512 { return false }
     let .Some(found) = pypi_version_in(file, python_key(name)) else { return false }
     Pep440.parse(found) is .Some(a) && Pep440.parse(version) is .Some(b) && a.cmp(b) is .Equal
 }

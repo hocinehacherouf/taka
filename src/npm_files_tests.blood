@@ -30,6 +30,7 @@ test "a locked package that downloads another one is not judged by its name" {
         ("lodash", "$registry/lodash/-/lodash-1.0.0.tgz", false), ("@a/b", "$registry/@a%2fb/-/b-1.0.0.tgz", false),
         ("lodash", "$registry/evil/-/evil-1.0.0.tgz", true), ("lodash", "$registry/lodash/-/lodash-0.9.0.tgz", true),
         ("lodash", "$registry/evil/-/evil-1.0.0.tgz?/lodash/-/lodash-1.0.0.tgz", true),
+        ("lodash", "$registry/evil/-/evil-1.0.0.tgz#$registry/lodash/-/lodash-1.0.0.tgz", true),
     ] {
         let npm = "{\"lockfileVersion\": 3, \"packages\": {\"node_modules/$name\": {\"version\": \"1.0.0\", \"resolved\": \"$url\"}}}"
         let pnpm = "lockfileVersion: '9.0'\npackages:\n  '$name@1.0.0':\n    resolution: {tarball: '$url'}\n"

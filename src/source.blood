@@ -94,7 +94,7 @@ pub fn is_next(link: str) -> bool {
 
 /// The links of an answer: a server can send them in one header or in several.
 pub fn links_of(headers: [(str, str)]) -> str {
-    std.text.join([value.clone() for (key, value) in headers if std.text.eq_ignore_ascii_case(key, "link")], ", ")
+    std.text.join([value.clone() for (key, value) in headers if std.text.eq_ignore_ascii_case(key, "link") && !value.is_empty()], ", ")
 }
 
 /// The URL of the next page of a listing, refused when it leaves `base`.

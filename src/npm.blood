@@ -166,9 +166,10 @@ priv fn is_public(url: str) -> bool {
 
 /// Whether `url`, on the public registry, is the archive of `name` at `version`.
 priv fn is_archive_of(url: str, name: str, version: str) -> bool {
-    let parts = url.split("://")
-    let rest = parts[parts.len() - 1].split("?")[0].split("#")[0].clone()
-    let after = rest[rest.split("/")[0].len()..].clone()
+    // What follows `?` or `#` may hold another URL.
+    let parts = url.split("?")[0].split("#")[0].split("://")
+    if parts.len() != 2 { return false }
+    let after = parts[1][parts[1].split("/")[0].len()..].clone()
     let path = after.replace("%2f", "/").replace("%2F", "/").replace("%40", "@")
     let words = name.split("/")
     // Some old scoped packages have their scope twice.
@@ -181,6 +182,7 @@ priv fn read_npmrc(text: str, mut registries: std.BTreeMap<str, bool>) -> str fa
     for line in without_bom(text).replace("\r", "\n").split("\n") {
         // What follows a section is in it, and npm reads none.
         if trim_spaces(line).starts_with("[") { break }
+        if trim_spaces(line).starts_with("#") || trim_spaces(line).starts_with(";") { continue }
         let parts = line.split("=")
         if parts.len() < 2 { continue }
         let key = std.text.trim_matches(trim_spaces(parts[0]), "\"'")

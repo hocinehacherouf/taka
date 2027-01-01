@@ -112,7 +112,9 @@ priv fn NextLines.new(lines: [str], untabbed: bool) -> NextLines {
         i -= 1
         let from: u64 = 0
         while untabbed && from < lines[i].len() && lines[i].byte(from) == '\t' { from += 1 }
-        let text = lines[i][from..].clone()
+        // The last line of the file keeps its `\r` when no `\n` follows.
+        let to = if lines[i].len() > from && lines[i].ends_with("\r") { lines[i].len() - 1 } else { lines[i].len() }
+        let text = lines[i][from..to].clone()
         after[i] = first.get_cloned(text) ?? lines.len()
         first.insert(text, i)
     }
@@ -215,6 +217,8 @@ priv fn unread_image(raw: str, why: str, at: Location) -> Dependency {
     one
 }
 
+const LATER_STAGE: str = "a stage of a later build, or an image"
+
 /// The images of `FROM`, `COPY --from=` and `RUN --mount=from=`, without `scratch` and earlier stages. A
 /// line that starts with `FROM` and was not read as an instruction is unresolved: Docker may split the
 /// file otherwise. So is a stage named after the first heredoc, whose text could be what names it.
@@ -258,7 +262,8 @@ priv fn dockerfile_images(path: str, content: str) -> Vec<Dependency> {
             let place = Location { path: path.clone(), line: one.line }
             match stages.get_cloned(std.text.ascii_lower_str(name)) {
                 // The stages it will find are those of the other file.
-                .Some(_) if later => found.push(unread_image(name, "a stage of a later build, or an image", place))
+                .Some(_) if later => found.push(unread_image(name, LATER_STAGE, place))
+                .None if later && made_of(name, "-_.") => found.push(unread_image(name, LATER_STAGE, place))
                 .Some(true) => {}
                 .Some(false) => found.push(unread_image(name, "a stage named after a heredoc, or an image", place))
                 .None => found.push(image_dependency(name, .Some(place)))

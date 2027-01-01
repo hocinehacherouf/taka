@@ -14,5 +14,6 @@ memchr = "2"
 once_cell = "1"
 ryu = "1"
 scopeguard = "1"
+serde = ">=1.0.219, <1.0.229"
 tokio-util = { version = ">=0.7.10, <0.7.12", features = ["codec"] }
 unicode-ident = "1"

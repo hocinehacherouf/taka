@@ -9,6 +9,7 @@ use crate::advisories::{self, Advisory};
 use crate::fetch::{Fetch, SourceError, host_of};
 use crate::model::{Dated, Dependency, EcosystemId, Fact, Facts, Release, Signal, fact};
 use crate::parse::MAX_BYTES;
+use crate::policy::Verdict;
 use crate::report::ReportError;
 use crate::version::VersionOrder;
 
@@ -46,10 +47,35 @@ pub struct LockChange {
     pub added: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dropped: Vec<String>,
+    /// The other entries that change, sorted by name and version.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub entries: Vec<EntryChange>,
     /// The entries that nothing needs any more.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub removed: Vec<String>,
 }
+
+/// An entry that moves, is added, or only gains or loses dependencies.
+/// What names a package that moves follows it: `added` and `dropped` are what changes after that.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct EntryChange {
+    pub name: String,
+    /// The version locked before. None for a package that is added.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+    pub version: String,
+    /// None when the version stays.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checksum: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub added: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dropped: Vec<String>,
+}
+
+/// The verdict on a version that would enter a lock file: its name, the version it takes the place
+/// of if it moves one, and the version.
+pub type MayEnter<'a> = dyn Fn(&str, Option<&str>, &str) -> Result<Verdict, ReportError> + 'a;
 
 /// A file an ecosystem matched, for [`Ecosystem::pair`].
 #[derive(Debug)]
@@ -175,6 +201,7 @@ pub trait Ecosystem: Sync {
     }
     /// What `relock` has to change for that update, from what the registry says and `manifests`,
     /// each a path and its text, those of the whole lock file.
+    /// `judge` says what may enter beside `dep`: only what it allows does.
     /// `Err` says why it cannot be written and, when a source failed to answer, that failure.
     fn relocks(
         &self,
@@ -182,6 +209,7 @@ pub trait Ecosystem: Sync {
         _lock: &str,
         _version: &str,
         _manifests: &[(&Path, &str)],
+        _judge: &MayEnter,
         _net: &Net,
     ) -> Result<LockChange, (String, Option<ReportError>)> {
         Err(("taka does not write this lock file yet".into(), None))

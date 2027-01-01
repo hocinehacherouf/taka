@@ -4,7 +4,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write;
 
 use super::files::{CRATES_IO, FOREIGN, dangling, named, parsed, without_commit};
-use crate::ecosystem::LockChange;
+use super::is_crate_name;
+use crate::ecosystem::{EntryChange, LockChange};
 
 /// Ordered as cargo orders packages.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -39,6 +40,22 @@ pub(super) fn version_of(text: &str) -> Result<semver::Version, String> {
     semver::Version::parse(text).map_err(|_| format!("`{text}` is not a version"))
 }
 
+/// Whether a lock file of that many packages is written.
+fn few(packages: usize) -> Result<(), String> {
+    // shortcut: at most 2,000 packages. Raise it if a real project locks more.
+    if packages > 2000 {
+        return Err("taka does not write a lock file of more than 2,000 packages".into());
+    }
+    Ok(())
+}
+
+/// `pin` as a checksum is written. `of` says whose it is.
+fn checksum<'a>(pin: Option<&'a str>, of: &str) -> Result<&'a str, String> {
+    let hex = |b: u8| matches!(b, b'0'..=b'9' | b'a'..=b'f');
+    pin.filter(|pin| pin.len() == 64 && pin.bytes().all(hex))
+        .ok_or_else(|| format!("{of} is not 64 lowercase hexadecimal characters"))
+}
+
 /// Cargo locks one version of a crate per range: a major, or under 0 a minor or a patch.
 pub(super) fn range(version: &semver::Version) -> (u64, u64, u64) {
     match (version.major, version.minor) {
@@ -53,10 +70,7 @@ impl Lock {
     /// differs by the update alone.
     pub fn read(content: &str) -> Result<Lock, String> {
         let file = parsed(content)?;
-        // shortcut: at most 2,000 packages. Raise it if a real project locks more.
-        if file.package.len() > 2000 {
-            return Err("taka does not write a lock file of more than 2,000 packages".into());
-        }
+        few(file.package.len())?;
         if let Some(text) = dangling(&file.package) {
             return Err(format!("`{text}` names no package, or more than one"));
         }
@@ -202,15 +216,30 @@ impl Lock {
         found
     }
 
-    /// The lock with `old` at `version`, and all that this changes.
+    /// The lock with `old` at `version`, changed as `change` says. `Err` unless `change` is what
+    /// [`Lock::changes`] finds between the two.
     pub fn updated(
         &self,
         old: &Id,
         version: &str,
         pin: Option<&str>,
-        added: &[String],
-        dropped: &[String],
-    ) -> Result<(Lock, LockChange), String> {
+        change: &LockChange,
+    ) -> Result<Lock, String> {
+        let (new, moves) = self.applied(old, version, pin, change)?;
+        if self.changes(&new, old, &moves) != *change {
+            return Err("the change is not the one this lock file gives".into());
+        }
+        Ok(new)
+    }
+
+    /// [`Lock::updated`] with what moves, and without comparing: `change.removed` is not read.
+    pub fn applied(
+        &self,
+        old: &Id,
+        version: &str,
+        pin: Option<&str>,
+        change: &LockChange,
+    ) -> Result<(Lock, BTreeMap<Id, Id>), String> {
         if old.source.as_deref() != Some(CRATES_IO[0]) {
             return Err(FOREIGN.into());
         }
@@ -223,10 +252,7 @@ impl Lock {
         if !new.cmp_precedence(&old.version).is_gt() {
             return Err(format!("{version} is not newer than {}", old.version));
         }
-        let hex = |b: u8| matches!(b, b'0'..=b'9' | b'a'..=b'f');
-        let pin = pin
-            .filter(|pin| pin.len() == 64 && pin.bytes().all(hex))
-            .ok_or("the new checksum is not 64 lowercase hexadecimal characters")?;
+        let pin = checksum(pin, "the new checksum")?;
         let mut others = self
             .packages
             .keys()
@@ -237,58 +263,198 @@ impl Lock {
                 other.version
             ));
         }
+        let new = Id {
+            version: new,
+            ..old.clone()
+        };
 
-        let mut dependencies = entry.dependencies.clone();
-        for text in dropped {
-            let found = dependencies.iter().find(|id| id.label() == *text).cloned();
-            let not_one = || format!("`{text}` is not a dependency of {name} {}", old.version);
-            dependencies.remove(&found.ok_or_else(not_one)?);
-        }
-        for text in added {
-            let (of, at) = text.split_once(' ').unwrap_or((text, ""));
-            let id = self.entry(of, at)?;
-            if id == *old || entry.dependencies.contains(&id) {
-                return Err(format!("`{text}` cannot be added to {name} {version}"));
+        // Each entry of the change, under the name it has afterwards.
+        let mut moves = BTreeMap::from([(old.clone(), new.clone())]);
+        let mut pins = vec![(new.clone(), pin)];
+        let mut adds = Vec::new();
+        let mut lists = vec![(new.clone(), &change.added, &change.dropped)];
+        for one in &change.entries {
+            let (name, text) = (one.name.as_str(), one.version.as_str());
+            if !is_crate_name(name) {
+                return Err(format!("`{name}` is not a crate name"));
             }
-            dependencies.insert(id);
+            let to = version_of(text)?;
+            let id = match &one.from {
+                Some(from) => {
+                    let was = self.entry(name, from)?;
+                    let id = Id {
+                        version: to,
+                        ..was.clone()
+                    };
+                    if *from != text {
+                        if !id.version.cmp_precedence(&was.version).is_gt() {
+                            return Err(format!("{text} is not newer than {from}"));
+                        }
+                        if range(&id.version) != range(&was.version) {
+                            return Err(format!("{text} is not in the range of {from}"));
+                        }
+                        pins.push((
+                            id.clone(),
+                            checksum(one.checksum.as_deref(), &format!("the checksum of {name}"))?,
+                        ));
+                        moves.insert(was, id.clone());
+                    }
+                    id
+                }
+                None => {
+                    let locked = |id: &Id| id.name == name && id.version == to;
+                    if self.packages.keys().any(locked) {
+                        return Err(format!("`{name} {text}` is already locked"));
+                    }
+                    let id = Id {
+                        name: name.into(),
+                        version: to,
+                        source: Some(CRATES_IO[0].into()),
+                    };
+                    pins.push((
+                        id.clone(),
+                        checksum(one.checksum.as_deref(), &format!("the checksum of {name}"))?,
+                    ));
+                    adds.push(id.clone());
+                    id
+                }
+            };
+            lists.push((id, &one.added, &one.dropped));
         }
+
+        // The entries that move, what names them following, then those that are added.
+        let mut lock = self.clone();
+        let moved: Vec<(Id, Entry)> = moves
+            .iter()
+            .filter_map(|(was, to)| Some((to.clone(), lock.packages.remove(was)?)))
+            .collect();
+        for (id, entry) in moved {
+            if lock.packages.insert(id.clone(), entry).is_some() {
+                return Err(format!("`{}` is already locked", id.label()));
+            }
+        }
+        for entry in lock.packages.values_mut() {
+            let named = std::mem::take(&mut entry.dependencies).into_iter();
+            entry.dependencies = named
+                .map(|id| moves.get(&id).cloned().unwrap_or(id))
+                .collect();
+        }
+        for id in &adds {
+            let entry = Entry {
+                checksum: None,
+                dependencies: BTreeSet::new(),
+            };
+            lock.packages.insert(id.clone(), entry);
+        }
+        // Before the edges, which a crafted plan can have by the million.
+        few(lock.packages.len())?;
+        for (id, pin) in pins {
+            if let Some(entry) = lock.packages.get_mut(&id) {
+                entry.checksum = Some(pin.into());
+            }
+        }
+
+        for (id, added, dropped) in lists {
+            let of = id.label();
+            let not_locked = || format!("`{of}` is not locked");
+            let mut dependencies = lock
+                .packages
+                .get(&id)
+                .ok_or_else(not_locked)?
+                .dependencies
+                .clone();
+            for text in dropped {
+                let found = dependencies.iter().find(|to| to.label() == *text).cloned();
+                let not_one = || format!("`{text}` is not a dependency of {of}");
+                dependencies.remove(&found.ok_or_else(not_one)?);
+            }
+            for text in added {
+                let (to, at) = text.split_once(' ').unwrap_or((text, ""));
+                let to = lock.entry(to, at)?;
+                if to == id || !dependencies.insert(to) {
+                    return Err(format!("`{text}` cannot be added to {of}"));
+                }
+            }
+            if let Some(entry) = lock.packages.get_mut(&id) {
+                entry.dependencies = dependencies;
+            }
+        }
+
+        // Ordered by name, then version: two of a range are neighbours.
+        let io = |id: &&Id| id.source.as_deref() == Some(CRATES_IO[0]);
+        let ids: Vec<&Id> = lock.packages.keys().filter(io).collect();
+        for pair in ids.windows(2) {
+            let (a, b) = (pair[0], pair[1]);
+            if a.name == b.name && range(&a.version) == range(&b.version) {
+                return Err(format!(
+                    "`{}` is also locked, in the range of {}",
+                    a.label(),
+                    b.version
+                ));
+            }
+        }
+
+        let reached = lock.reached();
+        let before = self.reached();
+        let needless = adds.iter().find(|&id| !reached.contains(id));
+        let lost = (before.contains(old) && !reached.contains(&new)).then_some(&new);
+        if let Some(id) = needless.or(lost) {
+            return Err(format!("nothing needs {}", id.label()));
+        }
+        let gone: BTreeSet<Id> = before
+            .into_iter()
+            .map(|id| moves.get(id).unwrap_or(id))
+            .filter(|&id| !reached.contains(id))
+            .cloned()
+            .collect();
+        lock.packages.retain(|id, _| !gone.contains(id));
+        Ok((lock, moves))
+    }
+
+    /// What makes `self` into `new`. `moves` has each entry that moves, `old` included, and where
+    /// to.
+    pub fn changes(&self, new: &Lock, old: &Id, moves: &BTreeMap<Id, Id>) -> LockChange {
+        let moved = |id: &Id| moves.get(id).unwrap_or(id).clone();
         let labels = |of: &BTreeSet<Id>, but: &BTreeSet<Id>| {
             let mut labels: Vec<String> = of.difference(but).map(Id::label).collect();
             labels.sort();
             labels
         };
-        let mut change = LockChange {
-            added: labels(&dependencies, &entry.dependencies),
-            dropped: labels(&entry.dependencies, &dependencies),
-            removed: Vec::new(),
-        };
-
-        let new = Id {
-            version: new,
-            ..old.clone()
-        };
-        let mut lock = self.clone();
-        lock.packages.remove(old);
-        let checksum = Some(pin.into());
-        let entry = Entry {
-            checksum,
-            dependencies,
-        };
-        lock.packages.insert(new.clone(), entry);
-        for entry in lock.packages.values_mut() {
-            if entry.dependencies.remove(old) {
-                entry.dependencies.insert(new.clone());
+        let mut change = LockChange::default();
+        let mut were = BTreeMap::new();
+        for (id, entry) in &self.packages {
+            let to = moved(id);
+            if new.packages.contains_key(&to) {
+                were.insert(to, (id, entry));
+            } else {
+                change.removed.push(id.label());
             }
         }
-        let reached = lock.reached();
-        let gone = self.reached().into_iter();
-        let gone: BTreeSet<Id> = gone
-            .filter(|&id| id != old && !reached.contains(id))
-            .cloned()
-            .collect();
-        lock.packages.retain(|id, _| !gone.contains(id));
-        change.removed = gone.iter().map(Id::label).collect();
         change.removed.sort();
-        Ok((lock, change))
+        let p = moved(old);
+        for (id, entry) in &new.packages {
+            let was = were.get(id);
+            let before = was.map(|(_, entry)| entry.dependencies.iter().map(moved).collect());
+            let before: BTreeSet<Id> = before.unwrap_or_default();
+            let added = labels(&entry.dependencies, &before);
+            let dropped = labels(&before, &entry.dependencies);
+            if *id == p {
+                (change.added, change.dropped) = (added, dropped);
+                continue;
+            }
+            let stays = was.is_some_and(|(was, _)| *was == id);
+            if stays && added.is_empty() && dropped.is_empty() {
+                continue;
+            }
+            change.entries.push(EntryChange {
+                name: id.name.clone(),
+                from: was.map(|(was, _)| was.version.to_string()),
+                version: id.version.to_string(),
+                checksum: entry.checksum.clone().filter(|_| !stays),
+                added,
+                dropped,
+            });
+        }
+        change
     }
 }

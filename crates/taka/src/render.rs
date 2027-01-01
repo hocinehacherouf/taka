@@ -78,6 +78,14 @@ pub fn terminal(report: &Report) -> String {
         let text = format!("{path}: {count} more transitive, verdict allow");
         line(&mut out, &text);
     }
+    if !report.entering.is_empty() {
+        line(&mut out, "");
+        line(&mut out, "Entering with these updates");
+    }
+    for one in &report.entering {
+        line(&mut out, "");
+        dependency(&mut out, one, report.generated_at);
+    }
     if !report.errors.is_empty() {
         line(&mut out, "");
         line(&mut out, "Errors and unknowns");
@@ -128,10 +136,28 @@ fn edit_line(out: &mut String, edit: &Edit) {
     let Some(lock) = &edit.lock else {
         return;
     };
+    let entries = &lock.entries;
+    let moves = entries.iter().filter_map(|one| {
+        let from = one.from.as_ref().filter(|&from| *from != one.version)?;
+        Some(format!("{} {from} -> {}", one.name, one.version))
+    });
+    let new = entries.iter().filter(|one| one.from.is_none());
+    let new = new.map(|one| format!("{} {}", one.name, one.version));
+    let rewired = entries.iter().filter_map(|one| {
+        let added = one.added.iter().map(|to| format!("+{to}"));
+        let all: Vec<String> = added
+            .chain(one.dropped.iter().map(|to| format!("-{to}")))
+            .collect();
+        let kept = one.from.is_some() && !all.is_empty();
+        kept.then(|| format!("{} {} ({})", one.name, one.version, all.join(", ")))
+    });
     for (what, packages) in [
-        ("now depends on", &lock.added),
-        ("no longer depends on", &lock.dropped),
-        ("removed from the lock file", &lock.removed),
+        ("now depends on", lock.added.clone()),
+        ("no longer depends on", lock.dropped.clone()),
+        ("also moves", moves.collect()),
+        ("added to the lock file", new.collect()),
+        ("also changes the dependencies of", rewired.collect()),
+        ("removed from the lock file", lock.removed.clone()),
     ] {
         if !packages.is_empty() {
             line(out, &format!("      {what}: {}", packages.join(", ")));
@@ -341,8 +367,8 @@ mod tests {
     use std::path::Path;
 
     use taka_core::actions::GithubActions;
-    use taka_core::ecosystem::{Ecosystem, LockChange};
-    use taka_core::model::{Facts, Location};
+    use taka_core::ecosystem::{Ecosystem, EntryChange, LockChange};
+    use taka_core::model::{DateOrigin, Dated, Facts, Location};
     use taka_core::report::{ReportError, SCHEMA_VERSION, Summary};
 
     use super::*;
@@ -390,6 +416,7 @@ mod tests {
                     ..one("o/unread", Action::Allow, true)
                 },
             ],
+            entering: Vec::new(),
             errors: Vec::new(),
             plan: None,
         };
@@ -400,6 +427,25 @@ mod tests {
         );
         assert!(!shown.contains("o/fine"), "{shown}");
         assert!(shown.contains("\na.lock: 2 more transitive"), "{shown}");
+        assert!(!shown.contains("Entering"), "{shown}");
+
+        // What enters is shown as `check` shows it.
+        let mut enters = one("o/enters", Action::Allow, false);
+        enters.dependency.location = None;
+        enters.adoption = Some(enters.finding.clone());
+        enters.release_date = Signal::Value(Dated {
+            at: report.generated_at - jiff::SignedDuration::from_hours(30 * 24),
+            origin: DateOrigin::Registry,
+        });
+        let shown = terminal(&Report {
+            entering: vec![enters],
+            ..report
+        });
+        let want = "\nEntering with these updates\n\no/enters  v1\n";
+        assert!(shown.contains(want), "{shown}");
+        let (_, entering) = shown.split_once(want).unwrap();
+        let shows = ["adoption", "ALLOW", "age 30 days"];
+        assert!(shows.iter().all(|text| entering.contains(text)), "{shown}");
     }
 
     #[test]
@@ -410,6 +456,7 @@ mod tests {
             generated_at: jiff::Timestamp::UNIX_EPOCH,
             summary: Summary::default(),
             dependencies: Vec::new(),
+            entering: Vec::new(),
             errors: vec![ReportError {
                 scope: "a\u{1b}[2J\u{9b}".into(),
                 message: "b\r\nc\u{202e}".into(),
@@ -422,6 +469,12 @@ mod tests {
 
         // A lock edit says what else it changes, also from text taka did not write.
         let names = |all: &[&str]| all.iter().map(|&one| one.to_string()).collect::<Vec<_>>();
+        let entry = |name: &str, from: Option<&str>, version: &str| EntryChange {
+            name: name.into(),
+            from: from.map(Into::into),
+            version: version.into(),
+            ..EntryChange::default()
+        };
         let edit = Edit {
             ecosystem: GithubActions.id(),
             name: "p".into(),
@@ -436,6 +489,20 @@ mod tests {
             lock: Some(LockChange {
                 added: names(&["a 1.0.0", "b 2.0.0"]),
                 dropped: names(&["c\u{1b} 1.0.0"]),
+                entries: vec![
+                    EntryChange {
+                        added: names(&["x 1.0.0"]),
+                        ..entry("d\u{1b}", Some("1.0.0"), "1.1.0")
+                    },
+                    EntryChange {
+                        added: names(&["d 1.1.0"]),
+                        ..entry("e", None, "1.0.0")
+                    },
+                    EntryChange {
+                        dropped: names(&["y 1.0.0"]),
+                        ..entry("q", Some("1.0.0"), "1.0.0")
+                    },
+                ],
                 removed: names(&["d 1.0.0"]),
             }),
             verdict: Action::Allow,
@@ -453,6 +520,10 @@ mod tests {
         });
         let want = "\n      now depends on: a 1.0.0, b 2.0.0\n      \
                     no longer depends on: c\u{fffd} 1.0.0\n      \
+                    also moves: d\u{fffd} 1.0.0 -> 1.1.0\n      \
+                    added to the lock file: e 1.0.0\n      \
+                    also changes the dependencies of: d\u{fffd} 1.1.0 (+x 1.0.0), \
+                    q 1.0.0 (-y 1.0.0)\n      \
                     removed from the lock file: d 1.0.0\n";
         assert!(shown.ends_with(want), "{shown:?}");
     }

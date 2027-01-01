@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use serde::Deserialize;
 
-use crate::ecosystem::{Ecosystem, ExtractedFile, LockChange, Net};
+use crate::ecosystem::{Ecosystem, ExtractedFile, LockChange, MayEnter, Net};
 use crate::engine::in_parallel;
 use crate::fetch::{Method, Request, SourceError, check_status, transport_error};
 use crate::model::{
@@ -19,6 +19,7 @@ use crate::model::{
     Release, Signal,
 };
 use crate::parse::{MAX_BYTES, MAX_LOCKFILE_BYTES, made_of};
+use crate::policy::Action;
 use crate::report::ReportError;
 use crate::version::VersionOrder;
 
@@ -30,7 +31,7 @@ struct Said {
     yanked: bool,
     cksum: String,
     rust_version: Option<String>,
-    package: Result<graph::Package, String>,
+    package: Result<Arc<graph::Package>, String>,
 }
 
 /// None for a version the index does not list; Err when the source did not answer.
@@ -39,11 +40,16 @@ type Answer = Result<Option<Arc<Said>>, String>;
 /// A crate and a version.
 type Asked = (String, String);
 
+/// The versions of a crate that cargo could lock, newest first; Err when the index did not answer.
+type Listed = Result<Arc<Vec<(semver::Version, Arc<IndexLine>)>>, String>;
+
 /// Keeps what the index said for the run, failures included: each update of a lock file is
 /// checked against all of it.
 #[derive(Default)]
 pub struct Cargo {
     said: Mutex<BTreeMap<Asked, Answer>>,
+    /// Only of the crates a search looks at: those of a whole lock file are hundreds of MB.
+    listed: Mutex<BTreeMap<String, Listed>>,
 }
 
 impl Cargo {
@@ -67,7 +73,7 @@ impl Cargo {
                         yanked: line.yanked,
                         cksum: line.cksum.clone(),
                         rust_version: line.rust_version.clone(),
-                        package: graph::listed(line),
+                        package: graph::listed(line).map(Arc::new),
                     })
                 }))
             };
@@ -80,6 +86,24 @@ impl Cargo {
         let known = wanted.iter();
         let known = known.filter_map(|key| Some((key.clone(), said.get(key)?.clone())));
         known.collect()
+    }
+
+    fn listed(&self, name: &str, net: &Net) -> Listed {
+        let mut listed = self.listed.lock().unwrap();
+        let read = || {
+            let lines = index(name, net).map_err(|e| e.to_string())?;
+            let usable = lines
+                .into_iter()
+                .filter(|line| !line.yanked && line.v.is_none_or(|v| v <= 2));
+            let parsed = usable.filter_map(|line| {
+                let version = semver::Version::parse(&line.vers).ok()?;
+                Some((version, Arc::new(line)))
+            });
+            let mut versions: Vec<_> = parsed.collect();
+            versions.sort_by(|(a, _), (b, _)| b.cmp(a));
+            Ok(Arc::new(versions))
+        };
+        listed.entry(name.into()).or_insert_with(read).clone()
     }
 }
 
@@ -168,6 +192,24 @@ fn with_command(dep: &Dependency, version: &str, why: String) -> String {
     }
     let name = &dep.name;
     format!("{why}; run cargo update -p {name}@{old} --precise {version}")
+}
+
+/// Why a version with this `rust-version` is too new for the project, if so.
+fn too_new(
+    needs: Option<&str>,
+    declared: Option<&semver::Version>,
+) -> Result<Option<String>, String> {
+    let (Some(needs), Some(declared)) = (needs, declared) else {
+        return Ok(None);
+    };
+    let needs = graph::rust_version(needs)?;
+    let short = |v: &semver::Version| match v.patch {
+        0 => format!("{}.{}", v.major, v.minor),
+        _ => v.to_string(),
+    };
+    let (new, old) = (short(&needs), short(declared));
+    Ok((needs > *declared)
+        .then(|| format!("needs Rust {new}, more than the {old} a manifest declares")))
 }
 
 fn is_crate_name(name: &str) -> bool {
@@ -348,12 +390,7 @@ impl Ecosystem for Cargo {
             let lock = lock::Lock::read(content)?;
             let old = dep.reference.version.as_deref().unwrap_or_default();
             let old = lock.entry(&dep.name, old)?;
-            let (new, computed) =
-                lock.updated(&old, version, pin, &change.added, &change.dropped)?;
-            if computed != *change {
-                return Err("the change is not the one this lock file gives".into());
-            }
-            Ok(new.text())
+            Ok(lock.updated(&old, version, pin, change)?.text())
         };
         written().map_err(|why| with_command(dep, version, why))
     }
@@ -364,6 +401,7 @@ impl Ecosystem for Cargo {
         lock: &str,
         version: &str,
         manifests: &[(&Path, &str)],
+        judge: &MayEnter,
         net: &Net,
     ) -> Result<LockChange, (String, Option<ReportError>)> {
         if let Some(why) = held_back_by(dep, version) {
@@ -391,7 +429,7 @@ impl Ecosystem for Cargo {
             .map(|id| {
                 let found = members.packages.get(&(id.name.clone(), id.version.clone()));
                 let why = || format!("no manifest that was read is of {}", id.label());
-                Ok((id.clone(), found.ok_or_else(why)?))
+                Ok((id.clone(), found.ok_or_else(why)?.clone()))
             })
             .collect();
         let own = own.map_err(cargo)?;
@@ -413,7 +451,8 @@ impl Ecosystem for Cargo {
                         scope: id.name.clone(),
                         message: message.clone(),
                     };
-                    return Err((with_command(dep, version, why), Some(failed)));
+                    // No command: cargo could lock what could not be judged.
+                    return Err((why, Some(failed)));
                 }
                 _ => return Err(cargo(format!("{} is not in the index", id.label()))),
             }
@@ -422,7 +461,7 @@ impl Ecosystem for Cargo {
         for &(id, one) in &said {
             let package = one.package.as_ref();
             let package = package.map_err(|why| cargo(format!("{}: {why}", id.label())))?;
-            packages.insert(id.clone(), package);
+            packages.insert(id.clone(), package.clone());
         }
 
         // The new version is the last asked.
@@ -432,23 +471,51 @@ impl Ecosystem for Cargo {
         if next.yanked {
             return Err(cargo(format!("{} is yanked", new.label())));
         }
-        if let (Some(needs), Some(declared)) = (&next.rust_version, &members.rust) {
-            let needs = graph::rust_version(needs).map_err(cargo)?;
-            if needs > *declared {
-                let short = |v: &semver::Version| match v.patch {
-                    0 => format!("{}.{}", v.major, v.minor),
-                    _ => v.to_string(),
-                };
-                let why = format!(
-                    "{} {version} needs Rust {}, more than the {} a manifest declares",
-                    dep.name,
-                    short(&needs),
-                    short(declared)
-                );
-                // No command: cargo would lock it too.
-                return Err((why, None));
-            }
+        let rust = members.rust.as_ref();
+        if let Some(why) = too_new(next.rust_version.as_deref(), rust).map_err(cargo)? {
+            // No command: cargo would lock it too.
+            return Err((format!("{} {version} {why}", dep.name), None));
         }
-        graph::change(&lock, &packages, &old, version, &next.cksum).map_err(cargo)
+
+        let failed = |error: ReportError| graph::Stop {
+            why: format!("{}: {}", error.scope, error.message),
+            failed: Some(error),
+        };
+        let line = |id: &lock::Id| -> Result<Arc<IndexLine>, String> {
+            let listed = self.listed(&id.name, net)?;
+            let line = listed.iter().find(|(version, _)| *version == id.version);
+            let line = line.map(|(_, line)| line.clone());
+            line.ok_or_else(|| "it is not in the index".into())
+        };
+        let offers = graph::Offers {
+            versions: &|name| {
+                let listed = self.listed(name, net).map_err(|message| {
+                    failed(ReportError {
+                        scope: name.into(),
+                        message,
+                    })
+                })?;
+                Ok(listed.iter().map(|(version, _)| version.clone()).collect())
+            },
+            package: &|id| graph::listed(&*line(id)?).map(Arc::new),
+            kept_out: &|from, id| {
+                let newer = line(id).and_then(|line| too_new(line.rust_version.as_deref(), rust));
+                Ok(match newer {
+                    Err(why) => Some(format!("cannot be read: {why}")),
+                    Ok(Some(why)) => Some(why),
+                    Ok(None) => {
+                        let from = from.map(|from| from.version.to_string());
+                        let verdict = judge(&id.name, from.as_deref(), &id.version.to_string());
+                        let verdict = verdict.map_err(failed)?;
+                        let (action, rule) = (verdict.action, verdict.rule);
+                        let why = || format!("is {} ({rule})", action.name());
+                        (action != Action::Allow).then(why)
+                    }
+                })
+            },
+        };
+        let found = graph::solve(&lock, &packages, &old, version, &next.cksum, &offers);
+        // No command: most would fail, and the others would lock versions nobody judged.
+        found.map_err(|stop| (stop.why, stop.failed))
     }
 }

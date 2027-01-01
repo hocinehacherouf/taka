@@ -1,6 +1,6 @@
 //! Cargo manifests and lock files.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -8,10 +8,10 @@ use serde_json::{Value, json};
 use taka_core::cargo::Cargo;
 use taka_core::config;
 use taka_core::discovery::discover;
-use taka_core::ecosystem::{Ecosystem, Env, LockChange, Net};
+use taka_core::ecosystem::{Ecosystem, EntryChange, Env, LockChange, MayEnter, Net};
 use taka_core::engine::{self, Mode};
 use taka_core::fetch::FixtureFetch;
-use taka_core::model::{Declared, Dependency, Facts, LockEntry, Signal};
+use taka_core::model::{Declared, Dependency, Fact, Facts, LockEntry, Signal};
 use taka_core::plan::{self, Plan};
 use taka_core::policy::{Action, Verdict};
 use taka_core::report::{DependencyReport, Proposal, Report, ReportError, SCHEMA_VERSION, Summary};
@@ -295,6 +295,18 @@ fn locked(lock: &str, name: &str, version: &str) -> Dependency {
     found.find(dep).unwrap()
 }
 
+/// An entry that moves or enters in a golden case, with the checksum cargo wrote.
+fn golden_entry(case: &str, name: &str, from: Option<&str>, version: &str) -> EntryChange {
+    let after = fs::read_to_string(fixtures("relock").join(case).join("after.lock")).unwrap();
+    EntryChange {
+        name: name.into(),
+        from: from.map(Into::into),
+        version: version.into(),
+        checksum: locked(&after, name, version).reference.pin,
+        ..EntryChange::default()
+    }
+}
+
 /// What `relocks` finds for a golden case whose update adds or drops edges.
 fn golden_change(case: &str) -> LockChange {
     let names = |all: &[&str]| all.iter().map(|&one| one.to_string()).collect();
@@ -306,6 +318,23 @@ fn golden_change(case: &str) -> LockChange {
         },
         "added-edge" => LockChange {
             added: names(&["rustversion 1.0.23"]),
+            ..LockChange::default()
+        },
+        "moved-and-added" => LockChange {
+            added: names(&["serde_core 1.0.228"]),
+            dropped: names(&["serde_derive 1.0.228"]),
+            entries: vec![
+                EntryChange {
+                    added: names(&["serde_derive 1.0.228"]),
+                    ..golden_entry(case, "serde_core", None, "1.0.228")
+                },
+                golden_entry(case, "serde_derive", Some("1.0.219"), "1.0.228"),
+            ],
+            ..LockChange::default()
+        },
+        "added-package" => LockChange {
+            added: names(&["rustversion 1.0.23"]),
+            entries: vec![golden_entry(case, "rustversion", None, "1.0.23")],
             ..LockChange::default()
         },
         _ => LockChange::default(),
@@ -320,6 +349,8 @@ fn relock_writes_what_cargo_writes() {
         "changed-requirement",
         "dropped-edge",
         "added-edge",
+        "moved-and-added",
+        "added-package",
     ] {
         let dir = fixtures("relock").join(case);
         let read = |path: &str| fs::read_to_string(dir.join(path)).unwrap();
@@ -423,26 +454,29 @@ fn relock_refuses() {
     assert!(new.contains("version = \"1.0.15\"\r\n"));
 }
 
+/// A lock file entry: `app` is the project's own, each other one is from crates.io.
+fn block(name: &str, version: &str, checksum: &str, dependencies: &[&str]) -> String {
+    let mut block = format!("\n[[package]]\nname = \"{name}\"\nversion = \"{version}\"\n");
+    if name != "app" {
+        block += &format!(
+            "source = \"{IO}\"\nchecksum = \"{}\"\n",
+            checksum.repeat(64)
+        );
+    }
+    if !dependencies.is_empty() {
+        let list: String = dependencies
+            .iter()
+            .map(|d| format!(" \"{d}\",\n"))
+            .collect();
+        block += &format!("dependencies = [\n{list}]\n");
+    }
+    block
+}
+
 /// `p` 1.1.0 names `e`, no longer `d` 1.0.0, which alone needed `x`.
 #[test]
 fn relock_follows_the_edges() {
-    let package = |name: &str, version: &str, checksum: &str, dependencies: &[&str]| {
-        let mut block = format!("\n[[package]]\nname = \"{name}\"\nversion = \"{version}\"\n");
-        if name != "app" {
-            block += &format!(
-                "source = \"{IO}\"\nchecksum = \"{}\"\n",
-                checksum.repeat(64)
-            );
-        }
-        if !dependencies.is_empty() {
-            let list: String = dependencies
-                .iter()
-                .map(|d| format!(" \"{d}\",\n"))
-                .collect();
-            block += &format!("dependencies = [\n{list}]\n");
-        }
-        block
-    };
+    let package = block;
     let app = package("app", "0.1.0", "", &["p", "q"]);
     let e = package("e", "1.0.0", "a", &[]);
     let lock = lock_file(&[
@@ -466,6 +500,7 @@ fn relock_follows_the_edges() {
         added: names(&["e 1.0.0"]),
         dropped: names(&["d 1.0.0"]),
         removed: names(&["d 1.0.0", "x 1.0.0"]),
+        ..LockChange::default()
     };
     let dep = locked(&lock, "p", "1.0.0");
     let pin = "b".repeat(64);
@@ -487,6 +522,112 @@ fn relock_follows_the_edges() {
     }
 }
 
+/// `p` goes to 1.1.0, `d` with it, `e` comes in and `q` lets `y` go.
+#[test]
+fn relock_changes_other_entries() {
+    let app = block("app", "0.1.0", "", &["p", "q"]);
+    let q = |deps: &[&str]| block("q", "1.0.0", "a", deps);
+    let x = block("x", "1.0.0", "a", &[]);
+    let lock = lock_file(&[
+        app.clone(),
+        block("d", "1.0.0", "a", &[]),
+        block("p", "1.0.0", "a", &["d"]),
+        q(&["d", "y"]),
+        x.clone(),
+        block("y", "1.0.0", "a", &["x"]),
+    ]);
+    let after = lock_file(&[
+        app,
+        block("d", "1.1.0", "e", &["x"]),
+        block("e", "1.0.0", "e", &["d"]),
+        block("p", "1.1.0", "b", &["d", "e"]),
+        q(&["d"]),
+        x,
+    ]);
+
+    let names = |all: &[&str]| all.iter().map(|&one| one.to_string()).collect::<Vec<_>>();
+    fn entry(name: &str, from: Option<&str>, version: &str) -> EntryChange {
+        EntryChange {
+            name: name.into(),
+            from: from.map(Into::into),
+            version: version.into(),
+            checksum: (from != Some(version)).then(|| "e".repeat(64)),
+            ..EntryChange::default()
+        }
+    }
+    let change = LockChange {
+        added: names(&["e 1.0.0"]),
+        entries: vec![
+            EntryChange {
+                added: names(&["x 1.0.0"]),
+                ..entry("d", Some("1.0.0"), "1.1.0")
+            },
+            EntryChange {
+                added: names(&["d 1.1.0"]),
+                ..entry("e", None, "1.0.0")
+            },
+            EntryChange {
+                dropped: names(&["y 1.0.0"]),
+                ..entry("q", Some("1.0.0"), "1.0.0")
+            },
+        ],
+        removed: names(&["y 1.0.0"]),
+        ..LockChange::default()
+    };
+    let dep = locked(&lock, "p", "1.0.0");
+    let pin = "b".repeat(64);
+    let relock =
+        |change: &LockChange| Cargo::default().relock(&dep, &lock, "1.1.0", Some(&pin), change);
+    assert_eq!(relock(&change), Ok(after));
+
+    type Case = (&'static str, fn(&mut LockChange));
+    let cases: [Case; 13] = [
+        ("more than 2,000 packages", |c| {
+            let more = (0..2000).map(|i| entry(&format!("n{i}"), None, "1.0.0"));
+            c.entries.extend(more);
+        }),
+        ("not a crate name", |c| {
+            c.entries[1].name = "e\"\n[[package]]".into()
+        }),
+        ("64 lowercase hexadecimal", |c| {
+            c.entries[1].checksum = Some("E".repeat(64))
+        }),
+        ("64 lowercase hexadecimal", |c| c.entries[0].checksum = None),
+        ("is not newer than", |c| {
+            c.entries[0].version = "0.9.0".into()
+        }),
+        ("is not in the range of", |c| {
+            c.entries[0].version = "2.0.0".into()
+        }),
+        ("is not locked exactly once", |c| {
+            c.entries[0].from = Some("1.0.1".into())
+        }),
+        ("not from crates.io", |c| {
+            c.entries[2] = EntryChange {
+                dropped: vec!["q 1.0.0".into()],
+                ..entry("app", Some("0.1.0"), "0.1.0")
+            }
+        }),
+        ("in the range of", |c| {
+            c.entries.push(entry("d", None, "1.2.0"))
+        }),
+        ("is not a dependency of", |c| {
+            c.entries[2].dropped = vec!["x 1.0.0".into()]
+        }),
+        ("nothing needs", |c| c.added.clear()),
+        ("the change is not the one", |c| c.removed.clear()),
+        ("the change is not the one", |c| {
+            c.entries.push(entry("x", Some("1.0.0"), "1.0.0"))
+        }),
+    ];
+    for (why, tamper) in cases {
+        let mut forged = change.clone();
+        tamper(&mut forged);
+        let error = relock(&forged).expect_err(why);
+        assert!(error.contains(why), "{error}, not {why}");
+    }
+}
+
 /// What `relocks` says about `dep`, to `version`, with the answers of `fetch`.
 fn relocks(
     dep: &Dependency,
@@ -494,6 +635,7 @@ fn relocks(
     version: &str,
     manifests: &[(&Path, &str)],
     fetch: &FixtureFetch,
+    judge: &MayEnter,
 ) -> Result<LockChange, (String, Option<ReportError>)> {
     let env = Env::new();
     let net = Net {
@@ -502,7 +644,15 @@ fn relocks(
         now: "2026-12-31T00:00:00Z".parse().unwrap(),
         env: &env,
     };
-    Cargo::default().relocks(dep, lock, version, manifests, &net)
+    Cargo::default().relocks(dep, lock, version, manifests, judge, &net)
+}
+
+fn allowed() -> Verdict {
+    Verdict {
+        action: Action::Allow,
+        rule: "r".into(),
+        origin: "o".into(),
+    }
 }
 
 #[test]
@@ -539,6 +689,19 @@ fn relocks_accepts_the_golden_cases() {
         ),
         ("dropped-edge", &dropped_edge),
         ("added-edge", &["in/do/indoc", "ru/st/rustversion"]),
+        (
+            "moved-and-added",
+            &[
+                "pr/oc/proc-macro2",
+                "qu/ot/quote",
+                "se/rd/serde",
+                "se/rd/serde_core",
+                "se/rd/serde_derive",
+                "3/s/syn",
+                "un/ic/unicode-ident",
+            ],
+        ),
+        ("added-package", &["in/do/indoc", "ru/st/rustversion"]),
     ] {
         let dir = fixtures("relock").join(case);
         let update = fs::read_to_string(dir.join("case.txt")).unwrap();
@@ -557,18 +720,16 @@ fn relocks_accepts_the_golden_cases() {
         let fetch = FixtureFetch::new(&fixtures("http/cargo"));
         let manifests = [(Path::new("Cargo.toml"), manifest.as_str())];
         assert_eq!(
-            relocks(dep, &lock, b, &manifests, &fetch),
+            relocks(dep, &lock, b, &manifests, &fetch, &|_, _, _| Ok(allowed())),
             Ok(golden_change(case)),
             "{case}"
         );
-        // Each once, in no order.
-        let mut sent: Vec<_> = fetch.requests().into_iter().map(|r| r.url).collect();
-        let mut asked: Vec<_> = asked
+        // In no order; a crate the search looks at is read again.
+        let sent: BTreeSet<_> = fetch.requests().into_iter().map(|r| r.url).collect();
+        let asked: BTreeSet<_> = asked
             .iter()
             .map(|path| format!("https://index.crates.io/{path}"))
             .collect();
-        sent.sort();
-        asked.sort();
         assert_eq!(sent, asked, "{case}");
     }
 }
@@ -622,7 +783,7 @@ fn world() -> World {
 fn relocks_refuses() {
     type Case = (&'static str, fn(&mut World));
     // What the reason names, or nothing when the update is still accepted.
-    let cases: [Case; 16] = [
+    let cases: [Case; 17] = [
         ("", |_| {}),
         // Another entry's declaration: it admits neither version.
         ("", |w| w.declared = Ok(vec!["1", "^2"])),
@@ -669,6 +830,10 @@ fn relocks_refuses() {
         ("index.crates.io", |w| {
             w.answer = Some(json!({"status": 200, "body": "not json"}))
         }),
+        // A crate that would enter.
+        ("n: index.crates.io unreachable", |w| {
+            w.p[1]["deps"] = json!([{"name": "n", "req": "^1", "kind": "normal"}])
+        }),
     ];
     let timeout: Case = ("timed out", |w| {
         w.answer = Some(json!({"error": "timeout"}))
@@ -714,7 +879,9 @@ fn relocks_refuses() {
         fs::write(dir.path().join("index.json"), json!(answers).to_string()).unwrap();
         let fetch = FixtureFetch::new(dir.path());
         let manifests = [(Path::new("Cargo.toml"), app)];
-        let result = relocks(&dep, &w.lock, "1.0.1", &manifests, &fetch);
+        let judge =
+            |name: &str, _: Option<&str>, version: &str| panic!("{name} {version} would enter");
+        let result = relocks(&dep, &w.lock, "1.0.1", &manifests, &fetch, &judge);
         if why == "not from crates.io" {
             assert!(fetch.requests().is_empty());
         }
@@ -722,16 +889,19 @@ fn relocks_refuses() {
             assert_eq!(result, Ok(LockChange::default()));
         } else {
             let (error, source) = result.expect_err(why);
-            let outage = ["index.crates.io", "timed out"].contains(&why);
-            assert_eq!(
-                source.map(|e| e.scope),
-                outage.then(|| "p".into()),
-                "{error}"
-            );
+            let outage = match why {
+                "index.crates.io" | "timed out" => Some("p"),
+                "n: index.crates.io unreachable" => Some("n"),
+                _ => None,
+            };
+            let source = source.map(|e| e.scope);
+            assert_eq!(source.as_deref(), outage, "{error}");
             assert!(error.contains(why), "{error}, not {why}");
             let command = "; run cargo update -p p@1.0.0 --precise 1.0.1";
             // Cargo cannot do an update a manifest keeps out either.
             let no_command = why.ends_with("requirement first") || why.contains("needs Rust");
+            // Nor is it known what cargo would lock when a source fails.
+            let no_command = no_command || outage.is_some();
             assert_eq!(!error.ends_with(command), no_command, "{error}");
         }
     }
@@ -1095,7 +1265,7 @@ fn written(root: &Path, plan: &Plan) -> Result<Vec<plan::Edit>, String> {
     })
 }
 
-/// The recorded answers, after OSV's for two packages of the golden case: nothing known.
+/// The recorded answers, after OSV's for some packages of the golden cases: nothing known.
 fn clean_answers() -> FixtureFetch {
     clean_answers_and(json!([]))
 }
@@ -1109,7 +1279,7 @@ fn clean_answers_and(more: Value) -> FixtureFetch {
             entry["body_file"] = json!(dir.join(file));
         }
     }
-    for name in ["itoa", "serde_json", "quote"] {
+    for name in ["itoa", "serde_json", "quote", "indoc", "rustversion"] {
         index.push(
             json!({"method": "POST", "url": "https://api.osv.dev/v1/query",
             "body_contains": format!("\"{name}\""), "status": 200, "body": "{}"}),
@@ -1139,6 +1309,28 @@ fn read(root: &Path, name: &str) -> String {
     fs::read_to_string(root.join(name)).unwrap()
 }
 
+/// The golden case where an older version than the newest enters, its plan and the report.
+fn added_older() -> (tempfile::TempDir, Plan, Report) {
+    let repo = tempfile::tempdir().unwrap();
+    for name in ["Cargo.toml", "Cargo.lock", ".taka.yaml"] {
+        let from = fixtures("relock/added-older/before").join(name);
+        fs::copy(from, repo.path().join(name)).unwrap();
+    }
+    let config = config::load(repo.path(), None).unwrap();
+    let fetch = clean_answers();
+    let env = Env::new();
+    let net = Net {
+        fetch: &fetch,
+        github_api_url: &config.github_api_url,
+        now: "2026-12-31T00:00:00Z".parse().unwrap(),
+        env: &env,
+    };
+    let cargo = Cargo::default();
+    let mut report = engine::run(repo.path(), &config, &[&cargo], &net, Mode::Plan);
+    let plan = planned(repo.path(), &fetch, Some(&mut report));
+    (repo, plan, report)
+}
+
 #[test]
 fn plan_and_apply_write_the_lock_file() {
     let (repo, plan) = golden();
@@ -1150,6 +1342,22 @@ fn plan_and_apply_write_the_lock_file() {
     let after = read(&fixtures("relock/two-versions"), "after.lock");
     assert_eq!(read(repo.path(), "Cargo.lock"), after);
     assert_eq!(read(repo.path(), "Cargo.toml"), manifest);
+
+    // rustversion 1.0.23 is too young: 1.0.22 enters in its place.
+    let (older, plan, report) = added_older();
+    assert_eq!(plan.edits.len(), 1, "{:?}", plan.skipped);
+    let entering: Vec<_> = report
+        .entering
+        .iter()
+        .map(|one| {
+            let dep = &one.dependency;
+            (dep.name.as_str(), dep.reference.version.as_deref().unwrap())
+        })
+        .collect();
+    assert_eq!(entering, [("rustversion", "1.0.22")]);
+    written(older.path(), &plan).unwrap();
+    let after = read(&fixtures("relock/added-older"), "after.lock");
+    assert_eq!(read(older.path(), "Cargo.lock"), after);
 
     // One too large to parse again for each update is read and judged, not written.
     let before = read(&fixtures("relock/two-versions/before"), "Cargo.lock");
@@ -1206,6 +1414,37 @@ fn apply_refuses_a_lock_edit_it_would_not_compute() {
     assert_eq!(read(repo.path(), "Cargo.lock"), lock);
 }
 
+#[test]
+fn apply_checks_a_plan_that_adds_a_package_against_the_lock_file_alone() {
+    let (repo, good, _) = added_older();
+    let lock = read(repo.path(), "Cargo.lock");
+    type Case = (&'static str, fn(&mut LockChange));
+    let cases: [Case; 2] = [
+        ("is not locked exactly once", |c| c.entries.clear()),
+        ("is not locked exactly once", |c| {
+            c.entries[0].name = "itoa".into()
+        }),
+    ];
+    for (why, tamper) in cases {
+        let mut plan = good.clone();
+        tamper(plan.edits[0].lock.as_mut().unwrap());
+        let error = written(repo.path(), &plan).unwrap_err();
+        assert!(error.contains(why), "{error}, not {why}");
+        assert_eq!(read(repo.path(), "Cargo.lock"), lock);
+    }
+
+    // `apply` has no index: a version edited in the plan is written with the checksum the plan
+    // carries, here 1.0.22's for 1.0.23. Cargo refuses it when it downloads the package.
+    let mut plan = good;
+    let change = plan.edits[0].lock.as_mut().unwrap();
+    change.added = vec!["rustversion 1.0.23".into()];
+    change.entries[0].version = "1.0.23".into();
+    written(repo.path(), &plan).unwrap();
+    let after = read(&fixtures("relock/added-older"), "after.lock");
+    let forged = after.replace("version = \"1.0.22\"", "version = \"1.0.23\"");
+    assert_eq!(read(repo.path(), "Cargo.lock"), forged);
+}
+
 /// A repository of the package `app`, which declares `declared`, with the lock file of `locked`: each
 /// package at 1.0.0 and what it names.
 fn hand_made(declared: &[&str], locked: &[(&str, &[&str])]) -> tempfile::TempDir {
@@ -1216,18 +1455,19 @@ fn hand_made(declared: &[&str], locked: &[(&str, &[&str])]) -> tempfile::TempDir
             _ => format!("dependencies = [\n{lines}]\n"),
         }
     };
-    let mut lock = format!(
-        "version = 4\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\n{}",
+    let mut packages = vec![format!(
+        "\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\n{}",
         list(declared)
-    );
+    )];
     for (name, deps) in locked {
-        lock += &format!(
+        packages.push(format!(
             "\n[[package]]\nname = \"{name}\"\nversion = \"1.0.0\"\nsource = \"{IO}\"\n\
              checksum = \"{}\"\n{}",
             "b".repeat(64),
             list(deps)
-        );
+        ));
     }
+    packages.sort();
     let mut manifest =
         String::from("[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\n");
     for name in declared {
@@ -1235,39 +1475,46 @@ fn hand_made(declared: &[&str], locked: &[(&str, &[&str])]) -> tempfile::TempDir
     }
     let repo = tempfile::tempdir().unwrap();
     fs::write(repo.path().join("Cargo.toml"), manifest).unwrap();
-    fs::write(repo.path().join("Cargo.lock"), lock).unwrap();
+    fs::write(repo.path().join("Cargo.lock"), lock_file(&packages)).unwrap();
     repo
 }
 
-/// The index file of each one-letter crate in `lines`, one line per version with what it depends on.
-fn hand_index(lines: &[(&str, &str, Value)], down: &str) -> FixtureFetch {
+/// The index file of each one-letter crate in `lines`, one line per version with what it depends on
+/// or, as an object, the fields that differ. OSV knows nothing of them. `first` answers before.
+fn hand_index(lines: &[(&str, &str, Value)], first: &[Value]) -> FixtureFetch {
     let mut files: BTreeMap<&str, String> = BTreeMap::new();
-    for (name, version, deps) in lines {
-        let line = json!({"name": name, "vers": version, "cksum": "b".repeat(64), "deps": deps});
+    for (name, version, rest) in lines {
+        let mut line = json!({"name": name, "vers": version, "cksum": "b".repeat(64), "deps": [],
+            "pubtime": "2026-12-01T00:00:00Z"});
+        match rest {
+            Value::Object(fields) => line.as_object_mut().unwrap().extend(fields.clone()),
+            deps => line["deps"] = deps.clone(),
+        }
         *files.entry(name).or_default() += &format!("{line}\n");
     }
-    let answers: Vec<_> = files
-        .into_iter()
-        .map(|(name, body)| {
-            let status = if name == down { 503 } else { 200 };
+    let mut answers = first.to_vec();
+    for (name, body) in files {
+        answers.push(
             json!({"method": "GET", "url": format!("https://index.crates.io/1/{name}"),
-                "status": status, "body": body})
-        })
-        .collect();
+            "status": 200, "body": body}),
+        );
+        answers.push(osv(name, 200, "{}"));
+    }
     let http = tempfile::tempdir().unwrap();
     fs::write(http.path().join("index.json"), json!(answers).to_string()).unwrap();
     FixtureFetch::new(http.path())
+}
+
+fn osv(name: &str, status: u16, body: &str) -> Value {
+    json!({"method": "POST", "url": "https://api.osv.dev/v1/query",
+        "body_contains": format!("\"{name}\""), "status": status, "body": body})
 }
 
 /// A report that proposes 1.0.1 for every direct dependency of `root`.
 fn all_proposed(root: &Path) -> Report {
     let config = config::load(root, None).unwrap();
     let found = discover(root, &config, &[&Cargo::default()]).dependencies;
-    let verdict = Verdict {
-        action: Action::Allow,
-        rule: "r".into(),
-        origin: "o".into(),
-    };
+    let verdict = allowed();
     let direct = found.into_iter().filter(|d| !d.transitive);
     let dependencies = direct.map(|dependency| DependencyReport {
         dependency,
@@ -1296,6 +1543,7 @@ fn all_proposed(root: &Path) -> Report {
         generated_at: "2026-12-31T00:00:00Z".parse().unwrap(),
         summary: Summary::default(),
         dependencies: dependencies.collect(),
+        entering: Vec::new(),
         errors: Vec::new(),
         plan: None,
     }
@@ -1314,30 +1562,294 @@ fn a_second_update_sees_the_first() {
         ("r", "1.0.0", json!([])),
         ("r", "1.0.1", json!([])),
     ];
-    let planned_with = |down: &str| {
+    let planned_with = |first: &[Value]| {
         let mut report = all_proposed(repo.path());
-        let plan = planned(repo.path(), &hand_index(&lines, down), Some(&mut report));
+        let plan = planned(repo.path(), &hand_index(&lines, first), Some(&mut report));
         (plan, report.errors)
     };
 
-    let (plan, errors) = planned_with("");
+    let (plan, errors) = planned_with(&[]);
     let names: Vec<_> = plan.edits.iter().map(|e| e.name.as_str()).collect();
     assert_eq!(names, ["p", "r"], "{:?}", plan.skipped);
     assert!(errors.is_empty(), "{errors:?}");
     let [skipped] = &plan.skipped[..] else {
         panic!("{:?}", plan.skipped);
     };
-    let why = "q 1.0.1 needs p =1.0.0, which no locked version fits; \
-               run cargo update -p q@1.0.0 --precise 1.0.1";
+    let why = "q 1.0.1 needs p =1.0.0, and none of the versions that fit can enter: \
+               p 1.0.0 is older than the 1.0.1 locked";
     assert_eq!((&*skipped.name, &*skipped.reason), ("q", why));
 
     // One index file that does not answer: nothing in that lock is proven. A refusal is only a
     // skip; a source that fails is also an error, once, as in `scan`.
-    let (plan, errors) = planned_with("r");
+    let down = json!({"method": "GET", "url": "https://index.crates.io/1/r", "status": 503});
+    let (plan, errors) = planned_with(&[down]);
     assert!(plan.edits.is_empty(), "{:?}", plan.edits);
     let errors = errors.iter().map(|e| (&*e.scope, &*e.message));
     let failed = ("r", "index.crates.io: unexpected status 503");
     assert_eq!(errors.collect::<Vec<_>>(), [failed]);
+}
+
+/// `p` and `q` 1.0.1 need `d` ^1.0.1; 1.0.0 is locked, and 1.0.4 is yanked. With the default policy.
+#[test]
+fn what_enters_is_judged() {
+    struct World {
+        lines: Vec<(&'static str, &'static str, Value)>,
+        /// Instead of what a crate's index file or OSV answers.
+        first: Vec<Value>,
+        rust: &'static str,
+        rules: &'static str,
+        declared: &'static [&'static str],
+    }
+    // The versions that enter, or why `p` is left out.
+    type Want = Result<&'static [&'static str], &'static str>;
+    type Case = (&'static str, Want, fn(&mut World));
+    const YOUNG: &str = "d 1.0.2 is wait (cooldown)";
+    let cases: [Case; 7] = [
+        ("sound", Ok(&["d 1.0.1"]), |_| {}),
+        ("d 1.0.1 has an advisory in OSV", Err(YOUNG), |w| {
+            let known = json!({"vulns": [{"id": "RUSTSEC-1", "affected": [{
+                "package": {"ecosystem": "crates.io", "name": "d"}, "versions": ["1.0.1"]}]}]});
+            let kev = "https://www.cisa.gov/sites/default/files/feeds/\
+                       known_exploited_vulnerabilities.json";
+            w.first = vec![
+                osv("d", 200, &known.to_string()),
+                json!({"method": "GET", "url": kev, "status": 200,
+                    "body": json!({"vulnerabilities": []}).to_string()}),
+            ];
+        }),
+        (
+            "d 1.0.1 needs Rust 1.80, app declares 1.70",
+            Err(YOUNG),
+            |w| {
+                w.rust = "rust-version = \"1.70\"\n";
+                w.lines[1].2 = json!({"rust_version": "1.80"});
+            },
+        ),
+        (
+            "a rule blocks the name d",
+            Err("d 1.0.2 is block (no-d)"),
+            |w| w.rules = "  - { name: no-d, match: { name: d }, action: block }\n",
+        ),
+        ("OSV answers 503 for d", Err("503"), |w| {
+            w.first = vec![osv("d", 503, "")];
+        }),
+        (
+            "d 1.0.3, 30 days old, is in index format 3",
+            Ok(&["d 1.0.1"]),
+            |w| w.lines.push(("d", "1.0.3", json!({"v": 3}))),
+        ),
+        // The update of `d` to 1.0.1 comes first: the other ones would move it on.
+        (
+            "d goes to 1.0.1, and its minor updates are reviewed",
+            Err("d 1.1.0 is review (d-by-hand)"),
+            |w| {
+                w.declared = &["d", "p", "q"];
+                w.rules = "  - { name: d-by-hand, match: { name: d, update_type: minor }, \
+                           action: review }\n";
+                w.lines[2] = ("d", "1.1.0", json!([]));
+                for at in [5, 7] {
+                    w.lines[at].2 = json!([{"name": "d", "req": "^1.1", "kind": "normal"}]);
+                }
+            },
+        ),
+    ];
+    let on_d = |req: &str| json!([{"name": "d", "req": req, "kind": "normal"}]);
+    for (case, want, change) in cases {
+        let mut w = World {
+            lines: vec![
+                ("d", "1.0.0", json!([])),
+                ("d", "1.0.1", json!([])),
+                ("d", "1.0.2", json!({"pubtime": "2026-12-29T00:00:00Z"})),
+                ("d", "1.0.4", json!({"yanked": true})),
+                ("p", "1.0.0", on_d("^1")),
+                ("p", "1.0.1", on_d("^1.0.1")),
+                ("q", "1.0.0", on_d("^1")),
+                ("q", "1.0.1", on_d("^1.0.1")),
+            ],
+            first: Vec::new(),
+            rust: "",
+            rules: "",
+            declared: &["p", "q"],
+        };
+        change(&mut w);
+        let repo = hand_made(w.declared, &[("d", &[]), ("p", &["d"]), ("q", &["d"])]);
+        let manifest = read(repo.path(), "Cargo.toml");
+        let manifest = manifest.replace("\n[dep", &format!("{}\n[dep", w.rust));
+        fs::write(repo.path().join("Cargo.toml"), manifest).unwrap();
+        if !w.rules.is_empty() {
+            let policy = format!("extends: [balanced]\nrules:\n{}", w.rules);
+            fs::write(repo.path().join(".taka.yaml"), policy).unwrap();
+        }
+        let fetch = hand_index(&w.lines, &w.first);
+        let plan_of = || {
+            let mut report = all_proposed(repo.path());
+            let plan = planned(repo.path(), &fetch, Some(&mut report));
+            (plan, report)
+        };
+        let (plan, report) = plan_of();
+        let reasons: Vec<_> = plan.skipped.iter().map(|s| s.reason.as_str()).collect();
+        let entering = report.entering.iter().map(|one| {
+            let version = one.dependency.reference.version.as_deref().unwrap();
+            assert_eq!(one.verdict().action, Action::Allow, "{case}");
+            let age = engine::age(&one.release_date, report.generated_at);
+            assert!(matches!(age, Fact::Age { days: 30, .. }), "{case}: {age:?}");
+            format!("{} {version}", one.dependency.name)
+        });
+        let entering: Vec<_> = entering.collect();
+        let outage = want == Err("503");
+        match want {
+            Ok(versions) => {
+                assert_eq!(entering, versions, "{case}: {reasons:?}");
+                assert_eq!(plan.edits.len(), 2, "{case}: {reasons:?}");
+                assert_eq!(plan_of(), (plan.clone(), report), "{case}");
+                written(repo.path(), &plan).unwrap();
+                assert_eq!(
+                    locked(&read(repo.path(), "Cargo.lock"), "d", "1.0.1").name,
+                    "d"
+                );
+            }
+            Err(why) => {
+                let mut edits = plan.edits.iter().map(|edit| edit.name.as_str());
+                assert!(
+                    edits.all(|name| name == "d") && entering.is_empty(),
+                    "{case}"
+                );
+                let refused = |reason: &&str| reason.contains(why);
+                assert!(reasons.iter().any(refused), "{case}: {reasons:?}");
+                let proposes = |reason: &&str| reason.contains("run cargo");
+                assert!(!reasons.iter().any(proposes), "{case}: {reasons:?}");
+                let errors = report.errors.iter().map(|e| e.scope.as_str());
+                let failed: &[&str] = if outage { &["d"] } else { &[] };
+                assert_eq!(errors.collect::<Vec<_>>(), failed, "{case}");
+                if outage {
+                    let sent = fetch.requests();
+                    let osv = sent.iter().filter(|r| r.url.contains("osv.dev"));
+                    assert_eq!(osv.count(), 1, "{case}");
+                }
+            }
+        }
+    }
+}
+
+/// The update of `a`, first in the lock file, moves `d`, another direct dependency, to 1.0.1 or
+/// 1.1.0: only as the policy lets `d` itself go there.
+#[test]
+fn a_direct_dependency_moves_as_its_own_update_may() {
+    // What the rules say of patches and of minors, what is accepted, what `a` needs, and the edits
+    // and what enters with them.
+    type Row = (
+        &'static str,
+        &'static str,
+        &'static [&'static str],
+        &'static str,
+        &'static [&'static str],
+    );
+    let rows: [Row; 4] = [
+        (
+            "allow",
+            "review",
+            &[],
+            "^1.0.1",
+            &["a 1.0.1", "with d 1.0.1"],
+        ),
+        ("block", "allow", &[], "~1.0.1", &["d 1.1.0"]),
+        ("block", "review", &["d"], "~1.0.1", &["d 1.1.0"]),
+        (
+            "block",
+            "review",
+            &["d"],
+            "^1.0.1",
+            &["a 1.0.1", "with d 1.1.0"],
+        ),
+    ];
+    for row @ (patch, minor, accept, needs, want) in rows {
+        let repo = hand_made(&["a", "d"], &[("a", &["d"]), ("d", &[])]);
+        let rules = format!(
+            "extends: [balanced]\nrules:\n  \
+             - {{ name: patch, match: {{ name: d, update_type: patch }}, action: {patch} }}\n  \
+             - {{ name: minor, match: {{ name: d, update_type: minor }}, action: {minor} }}\n"
+        );
+        fs::write(repo.path().join(".taka.yaml"), rules).unwrap();
+        let on_d = |req: &str| json!([{"name": "d", "req": req, "kind": "normal"}]);
+        let lines = [
+            ("a", "1.0.0", on_d("^1")),
+            ("a", "1.0.1", on_d(needs)),
+            ("d", "1.0.0", json!([])),
+            ("d", "1.0.1", json!([])),
+            ("d", "1.1.0", json!([])),
+        ];
+        let fetch = hand_index(&lines, &[]);
+        let config = config::load(repo.path(), None).unwrap();
+        let env = Env::new();
+        let net = Net {
+            fetch: &fetch,
+            github_api_url: &config.github_api_url,
+            now: "2026-12-31T00:00:00Z".parse().unwrap(),
+            env: &env,
+        };
+        let cargo = Cargo::default();
+        let accept: Vec<String> = accept.iter().map(|name| name.to_string()).collect();
+        let mut report = engine::run(repo.path(), &config, &[&cargo], &net, Mode::Plan);
+        let plan = plan::build(repo.path(), &mut report, &config, &[&cargo], &accept, &net);
+        let plan = plan.unwrap();
+        let edits = plan
+            .edits
+            .iter()
+            .map(|e| format!("{} {}", e.name, e.version));
+        let entering = report.entering.iter().map(|one| &one.dependency);
+        let entering = entering.map(|d| format!("with {}", d.raw.replace('@', " ")));
+        let got: Vec<_> = edits.chain(entering).collect();
+        assert_eq!(got, want, "{row:?}: {:?}", plan.skipped);
+    }
+}
+
+/// `two` declares `d`, whose patches are reviewed: that says nothing of the `d` that `one` only
+/// has through `p`.
+#[test]
+fn a_refusal_stays_with_its_lock_file() {
+    let repo = tempfile::tempdir().unwrap();
+    let one = hand_made(&["p"], &[("d", &[]), ("p", &["d"])]);
+    let two = hand_made(&["d"], &[("d", &[])]);
+    for (dir, made) in [("one", &one), ("two", &two)] {
+        fs::create_dir(repo.path().join(dir)).unwrap();
+        for file in ["Cargo.toml", "Cargo.lock"] {
+            fs::copy(made.path().join(file), repo.path().join(dir).join(file)).unwrap();
+        }
+    }
+    let rules = "extends: [balanced]\nrules:\n  \
+                 - { name: patch, match: { name: d, update_type: patch }, action: review }\n";
+    fs::write(repo.path().join(".taka.yaml"), rules).unwrap();
+    let on_d = |req: &str| json!([{"name": "d", "req": req, "kind": "normal"}]);
+    let lines = [
+        ("d", "1.0.0", json!([])),
+        ("d", "1.0.1", json!([])),
+        ("p", "1.0.0", on_d("^1")),
+        ("p", "1.0.1", on_d("^1.0.1")),
+    ];
+    let plan = planned(repo.path(), &hand_index(&lines, &[]), None);
+    let edits = plan.edits.iter().map(|e| (&*e.path, &*e.name));
+    let edits: Vec<_> = edits.collect();
+    assert_eq!(edits, [("one/Cargo.lock", "p")], "{:?}", plan.skipped);
+}
+
+/// `a` 1.0.1 needs `b` ^1.0.1: its update does that of `b` too.
+#[test]
+fn an_update_an_earlier_one_did_is_left_out() {
+    let repo = hand_made(&["a", "b"], &[("a", &["b"]), ("b", &[])]);
+    let on_b = |req: &str| json!([{"name": "b", "req": req, "kind": "normal"}]);
+    let lines = [
+        ("a", "1.0.0", on_b("^1")),
+        ("a", "1.0.1", on_b("^1.0.1")),
+        ("b", "1.0.0", json!([])),
+        ("b", "1.0.1", json!([])),
+    ];
+    let mut report = all_proposed(repo.path());
+    let plan = planned(repo.path(), &hand_index(&lines, &[]), Some(&mut report));
+    let edits: Vec<_> = plan.edits.iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(edits, ["a"], "{:?}", plan.skipped);
+    let skipped = plan.skipped.iter().map(|s| (&*s.name, &*s.reason));
+    let why = "an earlier update of this lock file moves it to 1.0.1";
+    assert_eq!(skipped.collect::<Vec<_>>(), [("b", why)]);
 }
 
 /// `p` 1.0.1 no longer needs `b`, which stands above both entries: the second edit finds its own
@@ -1357,7 +1869,7 @@ fn apply_writes_an_update_after_one_that_removes_entries() {
         ("r", "1.0.1", json!([])),
     ];
     let mut report = all_proposed(repo.path());
-    let plan = planned(repo.path(), &hand_index(&lines, ""), Some(&mut report));
+    let plan = planned(repo.path(), &hand_index(&lines, &[]), Some(&mut report));
     let removed: Vec<_> = plan
         .edits
         .iter()

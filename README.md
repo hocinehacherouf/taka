@@ -114,8 +114,8 @@ of direct dependencies, on six large projects with every version allowed, and no
 
 Every version that enters a lock file beside the updated package is judged like the package
 itself, as [`taka check`](#before-you-download) does, and only an allowed one enters. It is the
-newest such version that fits, among the 20 newest that do, and need not be the one
-`cargo update` takes. With the presets,
+newest such version that fits, among the 20 newest that do, not counting those that need a newer
+Rust, and need not be the one `cargo update` takes. With the presets,
 a version with any known advisory never enters, even when the locked one has the same advisory,
 nor does one younger than the cooldown. Neither does a yanked one, or one that needs a newer Rust
 than the `rust-version` the project declares. The update of another package moves a direct

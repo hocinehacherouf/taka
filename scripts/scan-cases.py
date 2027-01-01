@@ -275,8 +275,6 @@ under==6.0 # via requests
     # via -r requirements.in
 --editable=git+https://example.com/e#egg=edited
 file:./a.tar.gz
-file:///abs/a
-~/a
 a\b
 x.tar.gz
 x.zip
@@ -310,6 +308,8 @@ CASES.update({
         "comment/requirements.txt": "a==1.0 \\\n# note \\\n--index-url https://example.com/simple\n",
         "via/requirements.txt": "# via before\na==1\n    # via\nb==1\n    #   c\n    # via x\n    #   ./here\nc==1  # via\n# not indented\n    #   d\n",
     },
+    # The Rust version leaves out a path that is not the project's.
+    "pypi-outside": {"requirements.txt": "file:///abs/a\n~/a\n-e ../b\n/opt/c.whl\nd==1.0\n"},
     "pypi-indexes": {
         f"{at}/requirements.txt": f"a==1.0\n{option}\n"
         for at, option in enumerate([
@@ -322,6 +322,16 @@ CASES.update({
     },
     # pip takes an abbreviated option: a known difference, see the report.
     "pypi-abbreviated-index": {"requirements.txt": "a==1.0\n--index https://example.com/simple\n"},
+    # The Rust version does not say that it does not read the included file.
+    "pypi-unread": {
+        "f/requirements.txt": "-r missing.txt\nsecret-q==1\n",
+        "g/requirements.txt": "-r ../../outside.txt\nsecret-r==1\n",
+        "h/requirements.txt": "-r https://example.com/r.txt\nsecret-s==1\n",
+        "i/requirements.txt": "-r /etc/r.txt\nsecret-t==1\n",
+        "j/requirements.txt": "-r base.in\nsecret-u==1\n",
+        "j/base.in": "b==1\n",
+        "n/requirements.txt": "-r ~/x.txt\nsecret-x==1\n",
+    },
     "pypi-includes": {
         "a/requirements.txt": "--index-url https://example.com\n-r requirements/base.txt\nsecret-a==1\n",
         "a/requirements/base.txt": "secret-b==1\n-c ../requirements-pins.txt\n",
@@ -339,18 +349,11 @@ CASES.update({
         "e/requirements.txt": "-r requirements-common.txt\npublic==1\n",
         "e/requirements-private.txt": "-r requirements-common.txt\n-i https://example.com\n",
         "e/requirements-common.txt": "secret-common==1\n",
-        "f/requirements.txt": "-r missing.txt\nsecret-q==1\n",
-        "g/requirements.txt": "-r ../../outside.txt\nsecret-r==1\n",
-        "h/requirements.txt": "-r https://example.com/r.txt\nsecret-s==1\n",
-        "i/requirements.txt": "-r /etc/r.txt\nsecret-t==1\n",
-        "j/requirements.txt": "-r base.in\nsecret-u==1\n",
-        "j/base.in": "b==1\n",
         "k/requirements.txt": "-r requirements-loop.txt\nlooped==1\n",
         "k/requirements-loop.txt": "-r requirements.txt\nlooped-two==1\n",
         "l/requirements.txt": "-r requirements-big.txt\nsecret-v==1\n",
         "l/requirements-big.txt": "#" * (1 << 20) + "\n",
         "m/requirements.txt": b"secret-w==1\n\xff\n",
-        "n/requirements.txt": "-r ~/x.txt\nsecret-x==1\n",
     },
     "pypi-settings": {
         "p/pyproject.toml": '[tool.uv.pip]\nextra-index-url = ["https://example.com"]\n',
@@ -435,8 +438,8 @@ Inside = { path = "./pkgs/inside" }
     },
     "pypi-lock": {
         "uv.lock": 'version = 1\nrequires-python = ">=3.12"\n'
-        + py_package("public", rest='sdist = { url = "u", hash = "sha256:aa" }\nwheels = [{ url = "w", hash = "sha256:bb" }]\n')
-        + py_package("Wheel_Only", rest='wheels = [\n { url = "w" },\n { url = "w", hash = "sha256:cc" },\n]\n')
+        + py_package("public", rest='sdist = { url = "https://files.pythonhosted.org/packages/public-1.0.tar.gz", hash = "sha256:aa" }\nwheels = [{ url = "https://files.pythonhosted.org/packages/public-1.0-py3-none-any.whl", hash = "sha256:bb" }]\n')
+        + py_package("Wheel_Only", rest='wheels = [\n { url = "https://files.pythonhosted.org/packages/a/wheel_only-1.0-py3-none-any.whl" },\n { url = "https://files.pythonhosted.org/packages/b/wheel_only-1.0-py3-none-any.whl", hash = "sha256:cc" },\n]\n')
         + py_package("slash", source='registry = "%s//"' % PY)
         + py_package("mirror", source='registry = "https://example.com/simple"')
         + py_package("git", source='git = "https://example.com/r"')
@@ -789,11 +792,16 @@ def _npm_cases():
     pub = "https://registry.npmjs.org/"
     priv = "https://npm.acme.example/"
 
-    def entry(version=None, url=pub + "a.tgz", integrity="sha512-a", **more):
+    def entry(version=None, url=pub, integrity="sha512-a", **more):
         found = {"version": version, "resolved": url, "integrity": integrity, **more}
         return {k: v for k, v in found.items() if v is not None}
 
     def lock(packages, version=3):
+        for key, one in packages.items():
+            # Its own archive, unless the case gives another URL.
+            if isinstance(one, dict) and one.get("resolved") == pub:
+                name = one.get("name") or key.split("node_modules/")[-1]
+                one["resolved"] = f"{pub}{name}/-/{name.split('/')[-1]}-{one.get('version')}.tgz"
         return j({"name": "app", "lockfileVersion": version, "packages": packages}, indent=2)
 
     def manifest(**sections):
@@ -833,7 +841,7 @@ def _npm_cases():
                               "git": "github:a/b", "nores": "1.0.0", "tgz": "file:vendor/t.tgz", "far": "file:../far.tgz"},
              "devDependencies": {"d": "1.0.0"}, "optionalDependencies": {"o": "1.0.0"}},
         "node_modules/a": entry("1.1.0", dependencies={"t": "1.0.0"}),
-        "node_modules/@s/b": entry("1.0.0", url="http://REGISTRY.npmjs.org:443/b.tgz"),
+        "node_modules/@s/b": entry("1.0.0", url="http://REGISTRY.npmjs.org:443/@s/b/-/b-1.0.0.tgz"),
         "node_modules/alias": entry("1.0.0", name="real"),
         "node_modules/ws": {"resolved": "packages/ws", "link": True},
         "node_modules/out": {"resolved": "../out", "link": True},
@@ -913,7 +921,7 @@ def _npm_cases():
         "p/.npmrc": "registry=https://npm.acme.example/\n@acme:registry=https://registry.npmjs.org/\n",
         "p/q/package.json": manifest(dependencies={"@acme/a": "1.0.0", "@ok/a": "1.0.0", "plain": "1.0.0"}),
         "p/q/package-lock.json": lock({"": {}, "node_modules/said": entry("1.0.0"), "node_modules/unsaid": entry("1.0.0", url=None),
-                                       "node_modules/unsaid/node_modules/k": entry("1.0.0", url=pub + "k", inBundle=True),
+                                       "node_modules/unsaid/node_modules/k": entry("1.0.0", url=pub + "k/-/k-1.0.0.tgz", inBundle=True),
                                        "node_modules/said/node_modules/k2": entry("1.0.0", url=None, inBundle=True)}),
         "w/pnpm-workspace.yaml": "packages: ['*']\nregistries:\n  default: https://registry.npmjs.org/\n"
                                  "  '@acme': https://npm.acme.example/\n  https://npm.other.example/: {scopes: ['@other']}\n"
@@ -945,7 +953,7 @@ def _npm_cases():
         "  'far@file:../far':\n    resolution: {directory: ../far}\n  'tar@file:t.tgz':\n    resolution: {tarball: 'file:t.tgz'}\n"
         "    version: 1.0.0\n  git@https://codeload.github.com/o/r/tar.gz/abc:\n    resolution: {tarball: https://codeload.github.com/o/r/tar.gz/abc}\n"
         "    version: 1.2.3\n  repo@1.0.0:\n    resolution: {repo: https://acme.example/r, commit: abc, type: git}\n"
-        "  evil@1.0.0:\n    resolution: {tarball: https://evil.example/e.tgz}\n  fine@1.0.0:\n    resolution: {tarball: https://registry.npmjs.org/f.tgz}\n"
+        "  evil@1.0.0:\n    resolution: {tarball: https://evil.example/e.tgz}\n  fine@1.0.0:\n    resolution: {tarball: https://registry.npmjs.org/fine/-/fine-1.0.0.tgz}\n"
         "  d@1.0.0: {}\n  o@1.0.0:\n  other@1.0.0:\n    name: renamed\n    integrity: sha512-beside\n    resolution: {}\n  nover: {}\n"
     )
     ws = manifest(dependencies={"a": "^1", "inner": "link:../../lib"})

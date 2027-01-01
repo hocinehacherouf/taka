@@ -226,9 +226,9 @@ also cannot know that a new version was yanked after the plan was made.
   taka does not read them. Inside the scanned directory, `.npmrc`, `pnpm-workspace.yaml`,
   `.cargo/config.toml`, `uv.toml`, `pip.conf` and `pip.ini` hold for all below them, and the
   index options of a `pyproject.toml` for the requirements files below it. When one
-  of them, an included requirements file or a manifest above cannot be read, or a
-  `.cargo/config.toml` uses `include`, the packages that depend on it are
-  `source-not-assessed` and their names are not sent.
+  of them, an included requirements file or a manifest above cannot be read, a
+  `.cargo/config.toml` uses `include`, or an environment variable is in the name of an `.npmrc`
+  setting, the packages that depend on it are `source-not-assessed` and their names are not sent.
 - A package from git, a URL, a path outside the scanned directory or another registry, or
   under a Cargo `paths` override, is not judged: it is `review` (`source-not-assessed`). So is a
   direct Cargo dependency whose locked checksum is not that of crates.io; that entry is then not
@@ -240,7 +240,9 @@ also cannot know that a new version was yanked after the plan was made.
   (`registry = "..."`): their names are not sent.
 - Code of the project itself (workspace members, local paths inside it) is not judged.
 - pip: a requirements file that includes one taka does not read, such as `base.in` or a URL,
-  is `source-not-assessed` as a whole.
+  is `source-not-assessed` as a whole, and the one it installs with `-r` is an error of the report.
+- A package of a `package-lock.json`, `pnpm-lock.yaml` or `uv.lock` whose URL is that of another package,
+  another version or another host is `source-not-assessed`: that URL is what gets installed.
 - A name that one declaration takes from git, a URL, a path or another index is not sent for the
   other declarations of the project either, when no lock file says where they come from: they are
   `source-not-assessed`. It may be a private name.

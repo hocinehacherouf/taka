@@ -186,7 +186,11 @@ priv fn js_package_lock(path: str, content: str) -> JsLock fails { Refused } {
         let dep = js_dependency(
             name, entry.1.version.clone(), entry.1.integrity.clone(), path, line, "$lockfile#$key")
         dep.transitive = true
-        if !public { dep.foreign = .Some(NOT_NPM.clone()) }
+        if !public {
+            dep.foreign = .Some(NOT_NPM.clone())
+        } else if resolved is .Some(url) && !is_archive_of(url, name, entry.1.version.clone() ?? "") {
+            dep.foreign = .Some(OTHER_ARCHIVE.clone())
+        }
         if unsaid && public { lock.unsaid.push(at) }
         index.insert(key.clone(), at)
         modules.insert(js_module(parent, installed_as), .Some(at))
@@ -348,7 +352,11 @@ priv fn js_locked(
     }
     let name: str = named ?? from_key.clone()
     let dep = js_dependency(name, version, if integrity.is_some() { integrity } else { beside }, path, line, raw)
-    if !public { dep.foreign = .Some(NOT_NPM.clone()) }
+    if !public {
+        dep.foreign = .Some(NOT_NPM.clone())
+    } else if tarball is .Some(url) && !is_archive_of(url, name, located) {
+        dep.foreign = .Some(OTHER_ARCHIVE.clone())
+    }
     .Some(dep)
 }
 

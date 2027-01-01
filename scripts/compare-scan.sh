@@ -67,9 +67,10 @@ done
 wait
 # Where the Blood version says more than the Rust one, on purpose: a name that one declaration takes from
 # elsewhere is not sent for another (npm-hardened, npm-specs), pip's shortened options for an index are seen
-# (pypi-abbreviated-index). In npm-lock-forms, npm-lock-two and npm-lock-two-for-one the Rust version takes the
+# (pypi-abbreviated-index), and so are a path outside the project (pypi-outside) and an included file that is not
+# read (pypi-unread). In npm-lock-forms, npm-lock-two and npm-lock-two-for-one the Rust version takes the
 # lock files in the order of the disk, so it depends on the system, and this one by path.
-intended=" npm-hardened npm-lock-forms npm-lock-two npm-lock-two-for-one npm-specs pypi-abbreviated-index "
+intended=" npm-hardened npm-lock-forms npm-lock-two npm-lock-two-for-one npm-specs pypi-abbreviated-index pypi-outside pypi-unread "
 same=0 meant=0 wrong=0
 for result in "$work"/result-*; do
   last=$(tail -n 1 "$result")

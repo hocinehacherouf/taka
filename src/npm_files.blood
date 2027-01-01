@@ -254,7 +254,7 @@ struct JsSettings {
 priv fn js_settings(name: str, text: str) -> JsSettings fails { Refused } {
     let s = JsSettings {}
     if name == JS_NPMRC {
-        s.project = read_npmrc(text, mut s.npmrc)
+        s.project = read_npmrc(text, mut s.npmrc)?
     } else {
         let catalog: Vec<(str, str)> = []
         read_workspace(text, mut s.workspace, mut catalog)?

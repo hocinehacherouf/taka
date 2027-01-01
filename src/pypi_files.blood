@@ -44,6 +44,8 @@ struct PyEntry {
     lock: Option<PyLock> = .None
     /// See `Found.declared`.
     elsewhere: Vec<str> = []
+    /// The files it installs and taka does not read.
+    unread: Vec<str> = []
 }
 
 /// What a lock file says of the project.
@@ -87,6 +89,9 @@ pub fn python_in(files: [RepoFile]) -> Found {
         if entries[i].error is .Some(why) {
             found.errors.push(ReportError { scope: path.clone(), message: why.clone() })
             continue
+        }
+        for one in entries[i].unread {
+            found.errors.push(ReportError { scope: path.clone(), message: "installs $one, which taka does not read" })
         }
         // The settings of a directory hold for all below it, but for what a lock file says. Those of a
         // `pyproject.toml` are for requirements files.
@@ -135,7 +140,7 @@ priv fn py_extract(f: RepoFile) -> PyEntry {
         }
     } else if f.path.ends_with(".txt") {
         // A constraints file is read for its options alone: what it pins is not installed by it.
-        if !file.starts_with("constraints") || file_name(py_dir(f.path)) == "requirements" {
+        if !py_options_alone(f.path) {
             let (found, other) = py_txt(f.path, e.text)
             e.dependencies = found.clone()
             e.elsewhere = py_foreign_names(e.dependencies)
@@ -241,7 +246,7 @@ priv fn py_txt(path: str, content: str) -> (Vec<Dependency>, bool) {
         if !code.is_empty() {
             if py_option_names_index(py_words(code)) { other = true }
             current = .None
-            if py_line_requirement(code) is .Some(read) {
+            if py_line_requirement(py_dir(path), code) is .Some(read) {
                 let (rest, requirement, by_url) = read
                 let dep = py_required(requirement, path, number)
                 if !by_url && py_hash(rest) is .Some(hash) {
@@ -506,6 +511,19 @@ priv fn py_artifact_hash(artifact: toml.Value, at: str) -> Option<str> fails { P
     py_text_of(artifact, "hash", at)?
 }
 
+/// Whether the file that uv downloads for a package of PyPI is of `name` at `version`. uv follows its
+/// URL, whatever the package is called.
+priv fn py_artifact_of(artifact: toml.Value, name: str, version: str, at: str) -> bool fails { PyShape } {
+    let .Some(url) = py_text_of(artifact, "url", at)? else { return py_text_of(artifact, "path", at)?.is_none() }
+    if !url.starts_with("https://files.pythonhosted.org/") { return false }
+    let parts = url.split("/")
+    let file = parts[parts.len() - 1].replace("%21", "!").replace("%2B", "+")
+    // Each dash of it is tried as the end of the name.
+    if file.len() > 512 { return false }
+    let .Some(found) = pypi_version_in(file, python_key(name)) else { return false }
+    Pep440.parse(found) is .Some(a) && Pep440.parse(version) is .Some(b) && a.cmp(b) is .Equal
+}
+
 /// A locked package, before it is known whether the project asks for it.
 struct PyPackage {
     dependency: Dependency
@@ -574,17 +592,27 @@ priv fn py_lock(path: str, doc: toml.Value, text: str) -> (PyLock, Vec<Dependenc
             .Some(one) => py_artifact_hash(one, "$at\0sdist")?
             .None => .None
         }
+        // Whether all it may download is this version of this package.
+        let same = match packages[i].get("sdist") {
+            .Some(one) => py_artifact_of(one, name, version ?? "", "$at\0sdist")?
+            .None => true
+        }
         let wheel: Option<str> = .None
         for one in py_items(packages[i].get("wheels"), "$at\0wheels")? {
             let hash = py_artifact_hash(one, "$at\0wheels")?
             if wheel.is_none() { wheel = hash }
+            if !py_artifact_of(one, name, version ?? "", "$at\0wheels")? { same = false }
         }
         let raw = "$name==${version ?? "?"}"
         let dep = py_dependency(name, raw, path, lines.get_cloned(i) ?? 0)
         dep.version = version.clone()
         dep.pin = if sdist.is_some() { sdist } else { wheel }
         if dep.pin.is_some() { dep.pin_source = .Some(.Lockfile) }
-        if !(registry is .Some(r) && py_strip(r, "", "/") == PY_REGISTRY) { dep.foreign = .Some(NOT_PYPI) }
+        if !(registry is .Some(r) && py_strip(r, "", "/") == PY_REGISTRY) {
+            dep.foreign = .Some(NOT_PYPI)
+        } else if !same {
+            dep.foreign = .Some(OTHER_ARCHIVE)
+        }
         if own is .Some(member) {
             let _ = lock.covered.insert(member.clone())
             let _ = lock.own.insert(python_key(name))
@@ -634,8 +662,8 @@ priv fn py_inherit(mut entries: Vec<PyEntry>, held: [(str, bool)]) {
         if entries[i].path.ends_with(".txt") {
             let (other, included) = py_options(entries[i].text)
             let may = other || entries[i].error.is_some()
-            for path in included {
-                let at: Option<u64> = match py_inside(py_dir(entries[i].path), path) {
+            for (written, installed) in included {
+                let at: Option<u64> = match py_inside(py_dir(entries[i].path), written) {
                     .Some(path) => places.get_cloned(path)
                     .None => .None
                 }
@@ -645,6 +673,11 @@ priv fn py_inherit(mut entries: Vec<PyEntry>, held: [(str, bool)]) {
                         installed_by[at].push(i)
                     }
                     .None => may = true
+                }
+                let read = at is .Some(at) && !py_options_alone(entries[at].path)
+                if installed && !read {
+                    // A URL can hold a password.
+                    entries[i].unread.push(if written.contains("://") { "a URL" } else { written.clone() })
                 }
             }
             if may { bad.push(i) }

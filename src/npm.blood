@@ -6,6 +6,8 @@ const NPM_HOST: str = "registry.npmjs.org"
 const NPM_TTL: u64 = 3600
 /// Why a package is `source-not-assessed`.
 const NOT_NPM: str = "not from registry.npmjs.org"
+/// npm, pnpm and uv download from the URL of the lock file, whatever the entry is called.
+const OTHER_ARCHIVE: str = "its lock file entry downloads something else"
 /// The full document, as the abbreviated one has no release dates. Only what is used of it: it
 /// can weigh tens of megabytes.
 @derive(std.Json)
@@ -116,7 +118,7 @@ priv fn routed_by_files(root: str, name: str) -> bool needs { std.sys.Fs } fails
     let workspace: std.BTreeMap<str, bool> = std.BTreeMap.new()
     let project = ""
     let catalog: Vec<(str, str)> = []
-    if project_file(root, ".npmrc")? is .Some(text) { project = read_npmrc(text, mut npmrc) }
+    if project_file(root, ".npmrc")? is .Some(text) { project = read_npmrc(text, mut npmrc)? }
     if project_file(root, "pnpm-workspace.yaml")? is .Some(text) { read_workspace(text, mut workspace, mut catalog)? }
     if project_file(root, "package.json")? is .Some(text) {
         if package_json_routes(text, name)? { return true }
@@ -162,17 +164,34 @@ priv fn is_public(url: str) -> bool {
     parts.len() <= 2 && std.text.eq_ignore_ascii_case(parts[0], NPM_HOST)
 }
 
+/// Whether `url`, on the public registry, is the archive of `name` at `version`.
+priv fn is_archive_of(url: str, name: str, version: str) -> bool {
+    // What follows `?` or `#` may hold another URL.
+    let parts = url.split("?")[0].split("#")[0].split("://")
+    if parts.len() != 2 { return false }
+    let after = parts[1][parts[1].split("/")[0].len()..].clone()
+    let path = after.replace("%2f", "/").replace("%2F", "/").replace("%40", "@")
+    let words = name.split("/")
+    // Some old scoped packages have their scope twice.
+    [words[words.len() - 1].clone(), name.clone()].any { file => path == "/$name/-/$file-$version.tgz" }
+}
+
 /// Adds the registries, and returns the `scope` setting, empty without one.
-priv fn read_npmrc(text: str, mut registries: std.BTreeMap<str, bool>) -> str {
+priv fn read_npmrc(text: str, mut registries: std.BTreeMap<str, bool>) -> str fails { Refused } {
     let project = ""
     for line in without_bom(text).replace("\r", "\n").split("\n") {
         // What follows a section is in it, and npm reads none.
         if trim_spaces(line).starts_with("[") { break }
+        if trim_spaces(line).starts_with("#") || trim_spaces(line).starts_with(";") { continue }
         let parts = line.split("=")
         if parts.len() < 2 { continue }
         let key = std.text.trim_matches(trim_spaces(parts[0]), "\"'")
         let rest = line[parts[0].len() + 1..].clone()
         let value = std.text.trim_matches(trim_spaces(rest), "\"'")
+        // npm fills in `${NAME}`, in keys too. One that starts with `//` is the login of a registry.
+        if (key.contains("$${") && !key.starts_with("//")) || (key == "scope" && value.contains("$${")) {
+            fail Refused { why: "an environment variable says what a setting is for" }
+        }
         if key == "scope" {
             project = if value.is_empty() || value.starts_with("@") { value } else { "@$value" }
             continue

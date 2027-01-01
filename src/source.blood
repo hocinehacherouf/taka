@@ -92,10 +92,14 @@ pub fn is_next(link: str) -> bool {
     false
 }
 
+/// The links of an answer: a server can send them in one header or in several.
+pub fn links_of(headers: [(str, str)]) -> str {
+    std.text.join([value.clone() for (key, value) in headers if std.text.eq_ignore_ascii_case(key, "link") && !value.is_empty()], ", ")
+}
+
 /// The URL of the next page of a listing, refused when it leaves `base`.
 pub fn next_page(base: str, headers: [(str, str)]) -> Option<str> fails { SourceError } {
-    let .Some(link) = header(headers, "link") else { return .None }
-    for one in link.replace(", <", ",<").split(",<") {
+    for one in links_of(headers).replace(", <", ",<").split(",<") {
         if !is_next(one) { continue }
         let target = one.clone()
         while target.starts_with("<") { target = target[1..].clone() }

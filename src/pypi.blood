@@ -92,7 +92,7 @@ priv fn pypi_files(name: str) -> Vec<PypiFile> needs { Fetch } fails { SourceErr
     // Not `ask_json`: the list of a large project is over its 8 MiB. `Fetch` caps it at 32 MiB.
     let project = decode_json<PypiProject>("pypi.org", response.body)?
     // A list in several pages is not read: one page could hide the newest version.
-    if header(response.headers, "link") is .Some(link) && (link.split(",").any { one => is_next(one) }) {
+    if (links_of(response.headers).split(",").any { one => is_next(one) }) {
         fail .Unexpected("pypi.org: more than 1 pages of tags")
     }
     project.files.clone()

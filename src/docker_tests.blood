@@ -122,3 +122,27 @@ test "a Compose file cannot hold gigabytes through its aliases" {
     let found = images_in([RepoFile { path: "compose.yaml", text: .Ok(text) }])
     assert found.dependencies.is_empty() && found.errors.len() == 1
 }
+
+test "an image that only a later build or the end of a heredoc shows is listed" {
+    for (text, image) in [
+        ("ONBUILD COPY --from=a/b:1 /x /x", "a/b"), ("ONBUILD RUN --mount=type=bind,from=a/b:1 true", "a/b"),
+        ("RUN <<E\n E\nCOPY --from=c:1 / /\nE\nCOPY --from=a/b:1 / /", "a/b"),
+        ("RUN <<E\n E\nRUN <<Z\nE\nCOPY --from=a/b:1 / /\nRUN echo \\\n Z", "a/b"),
+        ("RUN <<-E\n\tE\nCOPY --from=a/b:1 / /", "a/b"),
+        ("ONBUILD RUN <<E\nCOPY --from=c:1 / /\nE\nCOPY --from=a/b:1 / /", "a/b"),
+    ] {
+        let found = dockerfile_images("Dockerfile", "FROM scratch\n$text\n")
+        assert found.len() == 1 && found[0].name.ends_with(image)
+    }
+    // The stage is one of the other file.
+    for from in ["FROM scratch AS b", "FROM scratch"] {
+        let found = dockerfile_images("Dockerfile", "$from\nONBUILD COPY --from=b / /\n")
+        assert found.len() == 1 && found[0].unresolved
+    }
+    assert dockerfile_images("Dockerfile", "FROM scratch\r\nRUN <<E\r\nCOPY --from=c:1 / /\r\nE\r").is_empty()
+}
+
+test "the next page is found in any of the Link headers" {
+    let headers = [("Link", "</v2/a?n=1>; rel=\"first\""), ("link", "</v2/a?n=2>; rel=\"next\""), ("Link", "")]
+    assert next_page("https://h", headers)? == .Some("https://h/v2/a?n=2")
+}

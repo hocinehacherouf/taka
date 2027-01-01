@@ -63,7 +63,7 @@ pub fn python_routed(root: str, name: str) -> Option<str> needs { std.sys.Fs } {
             installs.push(next)
             continue
         }
-        for path in included {
+        for (path, _) in included {
             let at: Option<u64> = match py_inside(py_dir(f.path), path) {
                 .Some(path) => places.get_cloned(path)
                 .None => .None
@@ -95,12 +95,10 @@ pub fn python_routed(root: str, name: str) -> Option<str> needs { std.sys.Fs } {
     // What the files themselves declare of this package.
     for i in 0..files.len() {
         let path = files[i].path.clone()
-        let file = file_name(path)
         if files[i].unread || !path.ends_with(".txt") { continue }
-        // A constraints file outside `requirements/` is read for its options alone.
-        if file.starts_with("constraints") && file_name(py_dir(path)) != "requirements" { continue }
+        if py_options_alone(path) { continue }
         let all = marked.contains(i) || (held.any { h => py_under(path, h.0) })
-        for (found, url) in py_requirements(files[i].content) {
+        for (found, url) in py_requirements(path, files[i].content) {
             if found == name && (url || all) { return .Some(NOT_PYPI) }
         }
     }
@@ -166,7 +164,7 @@ priv fn py_read(root: str) -> Vec<PyFile> needs { std.sys.Fs } {
         }
         if path.ends_with(".txt") {
             let dir = py_dir(path)
-            for included in py_options(content).1 {
+            for (included, _) in py_options(content).1 {
                 let .Some(next) = py_inside(dir, included) else { continue }
                 // A scan also reads the settings beside and above an included file.
                 let wanted: Vec<str> = []
@@ -453,10 +451,10 @@ priv fn py_option_names_index(words: [str]) -> bool {
     }
 }
 
-/// Whether the file names another index, and the files it installs with `-r` and `-c`.
-priv fn py_options(content: str) -> (bool, Vec<str>) {
+/// Whether the file names another index, and the files it takes: with `-r`, which installs them, or `-c`.
+priv fn py_options(content: str) -> (bool, Vec<(str, bool)>) {
     let other = false
-    let included: Vec<str> = []
+    let included: Vec<(str, bool)> = []
     for (_, line) in py_logical_lines(content) {
         let words = py_words(py_code(line))
         if py_option_names_index(words) { other = true }
@@ -464,37 +462,44 @@ priv fn py_options(content: str) -> (bool, Vec<str>) {
         while i < words.len() {
             let word = words[i].clone()
             i += 1
+            let installed = py_is_option(word, "--requirement") || word.starts_with("-r")
             let long = py_is_option(word, "--requirement") || py_is_option(word, "--constraint")
             let pair = word.split("=")
             if long && pair.len() > 1 {
-                included.push(word[pair[0].len() + 1..].clone())
+                included.push((word[pair[0].len() + 1..].clone(), installed))
             } else if long || word == "-r" || word == "-c" {
                 if i < words.len() {
-                    included.push(words[i].clone())
+                    included.push((words[i].clone(), installed))
                     i += 1
                 }
             } else if word.starts_with("-r") || word.starts_with("-c") {
-                included.push(word[2..].clone())
+                included.push((word[2..].clone(), installed))
             }
         }
     }
     (other, included)
 }
 
-/// The packages the lines of a requirements file name, and whether each comes from a URL.
-priv fn py_requirements(content: str) -> Vec<(str, bool)> {
+/// Whether a file is read for its options alone: a constraints file outside `requirements/`.
+priv fn py_options_alone(path: str) -> bool {
+    file_name(path).starts_with("constraints") && file_name(py_dir(path)) != "requirements"
+}
+
+/// The packages the lines of the requirements file at `path` name, and whether each comes from a URL or from
+/// a path that is not the project's.
+priv fn py_requirements(path: str, content: str) -> Vec<(str, bool)> {
     let found: Vec<(str, bool)> = []
     for (_, line) in py_logical_lines(content) {
         let code = trim_spaces(py_code(line))
-        if py_line_requirement(code) is .Some(read) { found.push(py_declared(read.1)) }
+        if py_line_requirement(py_dir(path), code) is .Some(read) { found.push(py_declared(read.1)) }
     }
     found
 }
 
-/// The requirement of a line without its comment: the line from where it starts, the requirement without
-/// its options, and whether it is a URL that names no package. `.None` for an option or a line that is
-/// skipped, such as a local path.
-priv fn py_line_requirement(line: str) -> Option<(str, str, bool)> {
+/// The requirement of a line without its comment, in a file of `dir`: the line from where it starts, the
+/// requirement without its options, and whether it is a URL or a path that names no package. `.None` for an
+/// option or a line that is skipped: a path of the project.
+priv fn py_line_requirement(dir: str, line: str) -> Option<(str, str, bool)> {
     let code = line.clone()
     if code.starts_with("-") {
         let word = words_of(code)[0].split("=")[0].clone()
@@ -516,15 +521,26 @@ priv fn py_line_requirement(line: str) -> Option<(str, str, bool)> {
     let by_url = false
     if !named_url {
         if first.contains("://") || py_is_vcs(first) {
-            if first.starts_with("file:") { return .None }
+            if first.starts_with("file:") && py_own_path(dir, first) { return .None }
             by_url = true
         } else if first.starts_with(".") || first.starts_with("/") || first.starts_with("~")
             || first.contains("/") || first.contains("\\") || first.ends_with(".whl")
             || first.ends_with(".tar.gz") || first.ends_with(".zip") {
-            return .None
+            if py_own_path(dir, first) { return .None }
+            // As a URL, so that what reads the requirement sees that it is not a name.
+            requirement = "file://${first.replace("\\", "/")}"
+            by_url = true
         }
     }
     .Some((code, requirement, by_url))
+}
+
+/// Whether `written`, in a file of `dir`, is a path under the scanned directory.
+priv fn py_own_path(dir: str, written: str) -> bool {
+    let path = (if written.starts_with("file:") { written[5..].clone() } else { written.clone() }).replace("\\", "/")
+    // pip fills in `${NAME}`. `C:/a` is another disk.
+    if path.contains("$${") || (path.len() > 1 && path.byte(1) == ':') { return false }
+    py_inside(dir, path).is_some()
 }
 
 priv fn py_is_vcs(word: str) -> bool {

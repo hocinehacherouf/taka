@@ -351,6 +351,11 @@ fn relock_writes_what_cargo_writes() {
         "added-edge",
         "moved-and-added",
         "added-package",
+        // Git packages and a `[patch]`, with `itoa` locked from crates.io and from git. Made by
+        // cargo 1.100.1: `generate-lockfile`, `update -p proc-macro2 --precise 1.0.113`,
+        // `update -p quote --precise 1.0.33` (before), `update -p quote@1.0.33 --precise 1.0.34`
+        // (after), then `update --workspace --locked` and `metadata --locked`.
+        "patched",
     ] {
         let dir = fixtures("relock").join(case);
         let read = |path: &str| fs::read_to_string(dir.join(path)).unwrap();
@@ -439,12 +444,36 @@ fn relock_refuses() {
         refused(itoa(&lock, "1.0.15"), "as cargo did");
     }
 
-    let q = |source: &str| {
-        format!("\n[[package]]\nname = \"q\"\nversion = \"1.0.0\"\nsource = \"{source}\"\n")
+    // What `q`, from git, needs stays as it is: taka does not have its manifest.
+    let app = |p: &str| block("app", "0.1.0", "", &[p, "q"]);
+    let q = |needs: &str| {
+        let source = "git+https://example.com/q#abc";
+        format!("\n[[package]]\nname = \"q\"\nversion = \"1.0.0\"\nsource = \"{source}\"\n{needs}")
     };
-    let lock = two(["1.0.0", "2.0.0"], " \"p 1.0.0\",\n") + &q("git+https://example.com/q#abc");
-    let result = relock(&lock, "p", "1.0.0", "1.0.1", Some(&pin));
-    refused(result, "not from crates.io");
+    let needed = "dependencies = [\n \"p\",\n]\n";
+    let lock = lock_file(&[app("p"), package("1.0.0"), q(needed)]);
+    let why = "may be needed by a package not from crates.io";
+    refused(relock(&lock, "p", "1.0.0", "1.0.1", Some(&pin)), why);
+    let lock = lock_file(&[app("p"), package("1.0.0"), q("")]);
+    let moved = lock.replace(
+        "version = \"1.0.0\"\nsource = \"reg",
+        "version = \"1.0.1\"\nsource = \"reg",
+    );
+    assert_eq!(relock(&lock, "p", "1.0.0", "1.0.1", Some(&pin)), Ok(moved));
+    // Nor may it go: here `p` alone takes it, and the change drops that.
+    let lock = lock_file(&[
+        block("app", "0.1.0", "", &["p"]),
+        package("1.0.0") + "dependencies = [\n \"q\",\n]\n",
+        q(""),
+    ]);
+    let dropped = LockChange {
+        dropped: vec!["q 1.0.0".into()],
+        removed: vec!["q 1.0.0".into()],
+        ..LockChange::default()
+    };
+    let dep = locked(&lock, "p", "1.0.0");
+    let result = Cargo::default().relock(&dep, &lock, "1.0.1", Some(&pin), &dropped);
+    refused(result, why);
 
     // Endings are kept.
     let lock = plain.replace('\n', "\r\n");

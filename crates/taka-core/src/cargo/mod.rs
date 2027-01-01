@@ -428,6 +428,11 @@ impl Ecosystem for Cargo {
             return Err(cargo(files::FOREIGN.into()));
         }
         let lock = lock::Lock::read(lock).map_err(cargo)?;
+        // The search asks the index for every package with a source.
+        if lock.packages.keys().any(lock::Id::elsewhere) {
+            let why = format!("the lock file has a package {}", files::FOREIGN);
+            return Err(cargo(why));
+        }
         let old = dep.reference.version.as_deref().unwrap_or_default();
         let old = lock.entry(&dep.name, old).map_err(cargo)?;
         let root = entry.at.path.parent().unwrap_or(Path::new(""));

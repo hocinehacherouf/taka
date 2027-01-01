@@ -5,16 +5,25 @@ Each breaking change is listed here.
 
 ## Unreleased
 
+- **Breaking:** for Cargo and npm, an update to another semver range is `major`: under 1.0,
+  another minor (`0.12` to `0.13`) or, under 0.1, another patch. A rule on `minor` or `patch` no
+  longer matches these updates, and the presets send them to `review`. Docker images, GitHub
+  Actions and Python packages do not change.
+- `plan` and `apply` write the requirement in `Cargo.toml` with `Cargo.lock` when the new version
+  needs another one, for a bare or `^` requirement. A plan edit has `requirements`, and
+  `lock.kept` when the old version stays beside the new one. The report of `apply` has `written`,
+  the files written when a failure left the others as they were.
 - `scan`, `plan` and `check` read Cargo, npm, pnpm, pip and uv projects. The ecosystems
   `cargo`, `npm` and `pypi` are enabled by default. Locked transitive packages are checked
   against advisories only. `apply` does not write the files of npm, pnpm, pip or uv yet.
-- `plan` and `apply` write `Cargo.lock` for updates that the requirement already allows. Packages
+- `plan` and `apply` write `Cargo.lock`. Packages
   may move within their range, be added (at most 20 in all for one update) or be removed. Only a
   version that `check` allows enters, whatever `--accept` says. The whole lock file is checked
-  against the manifests and the crates.io index: if cargo accepts it before, it accepts it after.
+  against the manifests and the crates.io index: if cargo accepts the project before, it accepts
+  it after.
   Projects with packages from git, from another registry or from a path outside the workspace, and
   with a `[patch.crates-io]`, are written too: taka fetches none of them, sends their names to
-  no service, and `plan` changes nothing they may need. `apply`, which has only the lock file,
+  no service, and `plan` changes nothing they may need. `apply`, which reads only the files the plan lists,
   refuses a plan that touches what a package from git or another registry reaches, but not what a
   path package outside the workspace reaches. A plan edit of a lock file has `lock`: the
   dependencies the updated entry gains and loses, the other entries that change and the packages
@@ -22,9 +31,6 @@ Each breaking change is listed here.
   a lock file has `locked`.
 - A direct Cargo dependency whose locked checksum is not that of crates.io is `review`
   (`source-not-assessed`).
-- An update to another semver range is `major`: under 1.0, another minor (`0.12` to `0.13`) or,
-  under 0.1, another patch. The presets send it to `review`. Docker images, GitHub Actions and
-  Python packages do not change.
 - New fact `withdrawn` (yanked or deprecated). The presets send it to `review`.
 - The JSON report summary has `advisories_only`, and a report can show the rule
   `source-not-assessed`.

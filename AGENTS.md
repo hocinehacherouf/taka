@@ -59,11 +59,12 @@ cargo test --workspace --locked
 cargo deny check advisories licenses sources  # taka's own dependencies, see deny.toml
 ```
 
-CI also runs the referee, `scripts/referee-cargo.sh <taka binary>`, on the two projects of
+CI also runs the referee, `scripts/referee-cargo.sh <taka binary>`, on the three projects of
 `crates/taka-core/tests/fixtures/referee/`. taka must change the `Cargo.lock` of `cargo`, removing a
 package that nothing needs any more, and moving one and adding another that an update brings in. In
 that of `cargo-patched`, which has a git package and a `[patch]`, it must update a crates.io package
-and leave the git packages as they were. Real cargo must accept each result and leave it byte for
+and leave the git packages as they were. In that of `cargo-major` it must change the requirements of
+`Cargo.toml` with the lock file, keeping the old version of a crate that another package needs. Real cargo must accept each result and leave it byte for
 byte (it needs the network and `jq`; only cargo fetches git).
 
 A report snapshot lives in `crates/taka-core/tests/snapshots/`. When a test shows a change

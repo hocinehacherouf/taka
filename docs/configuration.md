@@ -123,6 +123,12 @@ judged too. With the presets, a candidate
 that is itself known to be exploited is `block`; one that keeps a known vulnerability of the
 version in use, not exploited, can be allowed, and the report shows how many it has.
 
+## Update types
+
+For a newer version, `update_type` is `major`, `minor` or `patch` by the first part of the version
+that changes. For Cargo and npm, an update to another semver range is `major` too: under 1.0 another minor (`0.12`
+to `0.13`), under 0.1 another patch (`0.0.5` to `0.0.7`). The presets send `major` to `review`.
+
 ## Plan and apply
 
 ```sh
@@ -135,9 +141,13 @@ and `.github/workflows/actions.lock` is looked up under the scanned directory an
 
 The plan is the `plan` field of the JSON report: `files` (with their SHA-256), `edits`
 (the line `before` and `after`) and `skipped`. An update of `Cargo.lock` is at the
-entry's `name` line, which does not change. Its `lock` names, as `name version`, the packages the
+entry's `name` line, which does not change. Its `requirements`, absent when none changes, are the
+manifest lines that change with it, each with `path`, `line`, `before` and `after` (see
+[Writing `Cargo.lock`](../README.md#writing-cargolock)). `lock.kept` is `true` when the version
+updated stays beside the new one. Its `lock` names, as `name version`, the packages the
 entry depends on from now on (`added`), those it no longer does (`dropped`) and the entries that go
-(`removed`); `files` then has every manifest the lock file covers too.
+(`removed`); `files` then has every manifest the lock file covers too. The terminal report ends
+with `Plan: N edits in M files`, which counts the files that are written.
 
 The other entries that change are in `lock.entries`, sorted by name and version, each with:
 
@@ -153,8 +163,8 @@ Such a version is judged by the `on: current` rules and by the `on: candidate` r
 `vulnerabilities`, `malicious` and `exploited`, so rules on `update_type`,
 `introduces_vulnerability` and `fixes.exploited` do not apply to it, unless it moves a direct
 dependency: then it must be allowed as that dependency's own update too, or accepted for it. Only
-an `allow` one enters, `--accept` or not. A plan file can be edited to pick another version in
-range, which `apply` cannot judge: trust it as you would a pull request.
+an `allow` one enters, `--accept` or not. A plan file can be edited to pick another version, also in
+another range, which `apply` cannot judge: trust it as you would a pull request.
 
 In the report, a Cargo dependency paired with a
 lock file has `locked`: where the lock file names it (`at`) and what declares it
@@ -180,10 +190,13 @@ The reasons include:
 - the new line would not read back as this dependency and version (the text on the line
   is not the reference);
 - two dependencies share the line: neither is edited;
-- a Cargo update that `Cargo.lock` alone cannot take, with the cargo command to run when there is one to propose, or, when
-  a requirement in `Cargo.toml` keeps the version out, the file and requirement to change first
-  (see [Writing `Cargo.lock`](../README.md#writing-cargolock)), and one of a dependency
-  without a lock file;
+- a Cargo update that taka cannot write, with the cargo command to run when there is one to
+  propose (never to another range), and one of a dependency without a lock file
+  (see [Writing `Cargo.lock`](../README.md#writing-cargolock));
+- a requirement that holds the version on purpose (`=`, `~`, `<`, `>`, a list, a wildcard) or
+  whose text taka does not rewrite;
+- a requirement to change while another `Cargo.lock` takes a package of this project by its path;
+- an exploited version that would stay in the lock file, without `--accept`;
 - a Cargo update beside a package from git, from another registry or from a path outside the
   workspace, whose requirements taka does not know: the package to update or one that would have to
   move may be needed by it, it would be asked other features, a `links` library would come in that it
@@ -212,6 +225,9 @@ It also refuses:
 - an update of a lock file whose `lock` is not what taka computes from the file, that
   is of a transitive package, or `lock` on another kind of edit, or line edits and lock file
   updates in one file;
+- `requirements` that are not those taka recomputes from the manifests the plan lists (another
+  text, a line missing or added), a lock file update that no listed manifest declares, and
+  `requirements` on another kind of edit;
 - an entry of `lock.entries` that names no crate or no version written in full, is listed twice,
   moves to an older version or out of its range, has a checksum that is not 64 lowercase
   hexadecimal characters (or one while its version stays), adds a version already locked or a
@@ -227,8 +243,12 @@ It also refuses:
 `apply` reads the configuration only to know which ecosystems are enabled, which must be
 pinned and which paths are ignored. It does not look at git: nothing is committed.
 
+It checks only the files the plan lists: it does not look for a lock file or a manifest that the
+plan leaves out, nor repeat the check of the other lock files.
+
 Each file is replaced by a rename. If a rename fails after another succeeded, the report
-says which files were written: the directory is then partly updated.
+says which files were written (`written` in JSON; `applied` then has only the edits whose files
+are all written): the directory is then partly updated.
 
 ## Before you download
 

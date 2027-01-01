@@ -658,6 +658,18 @@ pub(super) fn check<'a>(
         if !origins.iter().all(locked) {
             return Err(format!("no package is locked for the patch of {name}"));
         }
+        // A path is locked without its address: two local packages of one name look the same.
+        let paths = origins
+            .iter()
+            .filter(|origin| **origin == Origin::Path)
+            .count();
+        let local = lock.packages.keys();
+        let local = local.filter(|id| id.name == *name && id.source.is_none());
+        if paths > 0 && local.count() > paths {
+            return Err(format!(
+                "{name} is patched by a path, and another local package has its name"
+            ));
+        }
     }
     let (found, unmet) = walk(lock, known)?;
     if let Some((id, needs, _)) = unmet {
@@ -1850,6 +1862,9 @@ mod tests {
             "{p}\nb = {{ package = \"x\", git = \"https://g.example/other\" }}\nq = \"1\"\n{patch}"
         );
         let p_q_path = format!("{p}\nq = \"1\"\n[patch.crates-io]\nx = {{ path = \"vendor/x\" }}");
+        let p_b_q_path = format!(
+            "{p}\nb = {{ package = \"x\", path = \"other/x\" }}\nq = \"1\"\n[patch.crates-io]\nx = {{ path = \"vendor/x\" }}"
+        );
         let p_path = format!("{p}\nx = {{ path = \"vendor/x\" }}");
         let p_registry = format!("{p}\nx = {{ version = \"1\", registry = \"r\" }}");
         let (p_h, p_l) = (format!("{p}\n{}", git("h")), format!("{p}\n{}", git("l")));
@@ -1986,6 +2001,14 @@ mod tests {
                 [needs_x("^1"), none()],
                 "q 1.0.0",
                 Err("x 1.0.5 would go"),
+            ),
+            // Refused: the other `x` from a path is not the patch.
+            (
+                &p_b_q_path,
+                "*app 0.1.0:p,q,x 1.0.9\n/x 1.0.5:\n/x 1.0.9:\np 1.0.0:\nq 1.0.0:x 1.0.5",
+                [none(), needs_x("^1.0.7")],
+                &q,
+                Err("x is patched by a path, and another local package has its name"),
             ),
             (
                 &p_h,

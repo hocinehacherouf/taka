@@ -52,8 +52,8 @@ newest such version that fits, among the 20 newest that do, and need not be the 
 `cargo update` takes. With the presets,
 a version with any known advisory never enters, even when the locked one has the same advisory,
 nor does one younger than the cooldown. Neither does a yanked one, or one that needs a newer Rust
-than the `rust-version` the project declares. A version that the report holds back for a direct
-dependency does not enter through the update of another package either. `--accept` does not reach
+than the `rust-version` the project declares. The update of another package does not move a
+direct dependency to a version that the report holds back. `--accept` does not reach
 the entering versions. A policy that extends no preset and has no `on: current` rule that allows
 them lets nothing enter.
 

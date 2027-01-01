@@ -85,7 +85,7 @@ move, are added or are removed, and lists each entering version with its verdict
 update it reads the index file of every crates.io package in the lock file, and of those that
 would enter: their names go to index.crates.io and to OSV, as those of the locked packages already
 go to OSV at `scan`. Nothing is downloaded. Entering versions are judged one after the other: on
-the largest lock file measured, of 877 packages, `plan` takes about 40 seconds on a first run and
+the largest lock file measured, of 877 packages, `plan` takes up to about a minute on a first run and
 about 7 from the cache.
 
 `apply` uses no network and recomputes the lock file only, so trust a plan file as you would a

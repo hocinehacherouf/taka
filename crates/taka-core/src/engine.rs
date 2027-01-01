@@ -349,6 +349,7 @@ fn assess(
     };
 
     let judged = mode == Mode::Plan && !dep.transitive;
+    let mut refused = Vec::new();
     let (proposal, held_back) = match &current {
         Some(current) if judged => Judge {
             dep,
@@ -360,6 +361,7 @@ fn assess(
             advisories: &advisories,
             affecting: &affecting,
             errors: &mut errors,
+            refused: &mut refused,
         }
         .propose(&newer, &newest_date, &release_date),
         _ => (None, None),
@@ -378,6 +380,7 @@ fn assess(
         newest,
         proposal,
         held_back,
+        refused,
         candidates_capped: judged && newer.len() > CANDIDATE_CAP,
     };
     Assessed {
@@ -499,6 +502,7 @@ fn not_assessed(dep: &Dependency, rule: &str) -> Assessed {
         newest: None,
         proposal: None,
         held_back: None,
+        refused: Vec::new(),
         candidates_capped: false,
     };
     Assessed {
@@ -618,6 +622,7 @@ struct Judge<'a> {
     /// Those that affect the current reference.
     affecting: &'a Affecting<'a>,
     errors: &'a mut BTreeSet<String>,
+    refused: &'a mut Vec<String>,
 }
 
 impl Judge<'_> {
@@ -651,6 +656,12 @@ impl Judge<'_> {
             let kind = order.update_type(self.current, &release.version);
             let mut proposal = self.judge(release, kind, &date);
             let allowed = proposal.verdict.action == Action::Allow;
+            // shortcut: candidates older than the proposed one are not judged, so a rule that
+            // blocks patches but allows minors can still be passed through another update. Judge
+            // them too when a policy needs it.
+            if !allowed {
+                self.refused.push(release.version.clone());
+            }
             // Asked only for what is shown: it may cost a request.
             if index == 0 || allowed {
                 proposal.pin = self.pin(release);

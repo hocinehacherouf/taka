@@ -286,17 +286,25 @@ pub fn build(
             })
         };
         let chosen = chosen(one, accept);
+        let accepted = matches!(chosen, Some((_, true)));
+        // Nor may a refused version enter through the update of another package.
+        if !accepted {
+            let from = dep.reference.version.clone().unwrap_or_default();
+            let held = one.held_back.as_ref().map(|held| &held.version);
+            for version in one.refused.iter().chain(held) {
+                let update = (
+                    dep.ecosystem,
+                    dep.name.clone(),
+                    from.clone(),
+                    version.clone(),
+                );
+                held_back.insert(update);
+            }
+        }
         // What is held back is left out even when an older version becomes an edit.
         if let Some(held) = &one.held_back
-            && !matches!(chosen, Some((_, true)))
+            && !accepted
         {
-            let version = dep.reference.version.clone().unwrap_or_default();
-            held_back.insert((
-                dep.ecosystem,
-                dep.name.clone(),
-                version,
-                held.version.clone(),
-            ));
             let action = held.verdict.action;
             let mut reason = format!("verdict is {}", action.name());
             if action == Action::Review {
@@ -1046,6 +1054,7 @@ mod tests {
                 newest: None,
                 proposal: None,
                 held_back: None,
+                refused: Vec::new(),
                 candidates_capped: false,
             })
             .collect()

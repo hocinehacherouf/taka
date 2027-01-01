@@ -1509,6 +1509,19 @@ fn osv(name: &str, status: u16, body: &str) -> Value {
         "body_contains": format!("\"{name}\""), "status": status, "body": body})
 }
 
+/// The report `plan` makes of `root`.
+fn scanned(root: &Path, fetch: &FixtureFetch) -> Report {
+    let config = config::load(root, None).unwrap();
+    let env = Env::new();
+    let net = Net {
+        fetch,
+        github_api_url: &config.github_api_url,
+        now: "2026-12-31T00:00:00Z".parse().unwrap(),
+        env: &env,
+    };
+    engine::run(root, &config, &[&Cargo::default()], &net, Mode::Plan)
+}
+
 /// A report that proposes 1.0.1 for every direct dependency of `root`.
 fn all_proposed(root: &Path) -> Report {
     let config = config::load(root, None).unwrap();
@@ -1534,6 +1547,7 @@ fn all_proposed(root: &Path) -> Report {
             fixes: Vec::new(),
         }),
         held_back: None,
+        refused: Vec::new(),
         candidates_capped: false,
     });
     Report {
@@ -1599,12 +1613,14 @@ fn what_enters_is_judged() {
         rules: &'static str,
         /// The version of `d`, then a direct dependency too, that the report holds back.
         held: Option<&'static str>,
+        /// `d` is a direct dependency, and the report is the one `plan` makes.
+        scanned: bool,
     }
     // The versions that enter, or why `p` is left out.
     type Want = Result<&'static [&'static str], &'static str>;
     type Case = (&'static str, Want, fn(&mut World));
     const YOUNG: &str = "d 1.0.2 is wait (cooldown)";
-    let cases: [Case; 7] = [
+    let cases: [Case; 8] = [
         ("sound", Ok(&["d 1.0.1"]), |_| {}),
         ("d 1.0.1 has an advisory in OSV", Err(YOUNG), |w| {
             let known = json!({"vulns": [{"id": "RUSTSEC-1", "affected": [{
@@ -1650,6 +1666,21 @@ fn what_enters_is_judged() {
                 }
             },
         ),
+        // 1.1.0 is not the newest refused one.
+        (
+            "minor updates of d are reviewed, and 1.2.0 is young",
+            Err("the policy holds back the update of d to 1.1.0"),
+            |w| {
+                w.scanned = true;
+                w.rules = "  - { name: d-by-hand, match: { name: d, update_type: minor }, \
+                           action: review }\n";
+                w.lines[1].1 = "1.1.0";
+                w.lines[2].1 = "1.2.0";
+                for at in [5, 7] {
+                    w.lines[at].2 = json!([{"name": "d", "req": "^1.1", "kind": "normal"}]);
+                }
+            },
+        ),
     ];
     let on_d = |req: &str| json!([{"name": "d", "req": req, "kind": "normal"}]);
     for (case, want, change) in cases {
@@ -1668,9 +1699,10 @@ fn what_enters_is_judged() {
             rust: "",
             rules: "",
             held: None,
+            scanned: false,
         };
         change(&mut w);
-        let declared = if w.held.is_some() {
+        let declared = if w.held.is_some() || w.scanned {
             &["d", "p", "q"][..]
         } else {
             &["p", "q"]
@@ -1685,7 +1717,10 @@ fn what_enters_is_judged() {
         }
         let fetch = hand_index(&w.lines, &w.first);
         let plan_of = || {
-            let mut report = all_proposed(repo.path());
+            let mut report = match w.scanned {
+                true => scanned(repo.path(), &fetch),
+                false => all_proposed(repo.path()),
+            };
             if let Some(version) = w.held {
                 let d = &mut report.dependencies[0];
                 let mut held = d.proposal.clone().unwrap();

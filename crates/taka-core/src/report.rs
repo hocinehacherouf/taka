@@ -62,6 +62,9 @@ pub struct DependencyReport {
     pub proposal: Option<Proposal>,
     /// The newest candidate, when it is not the proposal.
     pub held_back: Option<Proposal>,
+    /// Every candidate judged and not allowed.
+    #[serde(skip)]
+    pub refused: Vec<String>,
     pub candidates_capped: bool,
 }
 

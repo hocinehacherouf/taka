@@ -953,6 +953,11 @@ impl Search<'_> {
                 return Ok(Err(format!("is older than the {} locked", from.version)));
             }
         }
+        // Before it is read and any holder lifted: such versions do not count among the 20, so
+        // nothing else bounds them. `judge` still asks for those that lift a holder.
+        if let Some(why) = (self.offers.too_new)(new) {
+            return Ok(Err(why));
+        }
         let package = match (self.offers.package)(new) {
             Ok(package) => package,
             Err(why) => return Ok(Err(format!("cannot be read: {why}"))),
@@ -1672,6 +1677,9 @@ mod tests {
                 Ok(offered)
             },
             package: &|id| {
+                // One that needs a newer Rust is refused without being read or lifted.
+                let newer = format!("{} newer", id.label());
+                assert!(!kept.contains(&newer.as_str()), "{} is read", id.label());
                 let found = lines.iter().find(|(one, _)| one == id);
                 Ok(found.unwrap().1.clone())
             },

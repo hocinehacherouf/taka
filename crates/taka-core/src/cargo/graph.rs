@@ -836,6 +836,9 @@ struct Search<'a> {
     /// As it was before the update.
     lock: &'a Lock,
     known: &'a Known,
+    old: &'a Id,
+    /// Whether `old` leaves its range: it may then stay, as it is.
+    apart: bool,
     /// [`Known::cone`]: nothing of it changes.
     cone: BTreeSet<&'a Id>,
     offers: &'a Offers<'a>,
@@ -911,6 +914,13 @@ impl Search<'_> {
         (_, _, asked): &Unmet,
         new: &Id,
     ) -> Result<Result<Vec<Enters>, String>, Stop> {
+        let old = self.old;
+        if self.apart && new.name == old.name && range(&new.version) == range(&old.version) {
+            return Ok(Err(format!(
+                "is in the range of the {} this update replaces",
+                old.label()
+            )));
+        }
         // P, or one that this search moved: no longer locked, or it would do.
         if self.lock.packages.contains_key(new) {
             return Ok(Err("is the version this update replaces".into()));
@@ -999,8 +1009,9 @@ impl Search<'_> {
         holder: &Id,
         new: &Id,
     ) -> Result<Vec<(Id, Arc<Package>)>, Stop> {
-        // Not from crates.io, what a fixed package may need, or what already moved.
-        if !holder.listed()
+        // P that stays, not from crates.io, what a fixed package may need, or what already moved.
+        if holder == self.old
+            || !holder.listed()
             || self.known.patches.contains_key(&holder.name)
             || self.cone.contains(holder)
             || !self.lock.packages.contains_key(holder)
@@ -1038,18 +1049,46 @@ fn holds<'a>(lock: &'a Lock, known: &Known, id: &'a Id) -> &'a Id {
     fixed.get(before).copied().unwrap_or(id)
 }
 
-/// What `old` at `version` changes, with as few other changes as this search finds.
+/// Puts `old` back in `after`, with those from crates.io that named it and still admit it.
+fn stay(lock: &Lock, now: &Known, old: &Id, moves: &BTreeMap<Id, Id>, after: &mut Lock) {
+    let moved = |id: &Id| moves.get(id).unwrap_or(id).clone();
+    let new = moved(old);
+    for (id, entry) in &lock.packages {
+        if id == old {
+            let mut entry = entry.clone();
+            entry.dependencies = entry.dependencies.iter().map(moved).collect();
+            after.packages.insert(old.clone(), entry);
+        } else if id.listed() && entry.dependencies.contains(old) {
+            let id = moved(id);
+            let needs = now.packages.get(&id).into_iter();
+            let mut needs = needs.flat_map(|package| &package.dependencies);
+            if needs.any(|needs| now.fits(needs, old))
+                && let Some(entry) = after.packages.get_mut(&id)
+            {
+                entry.dependencies.remove(&new);
+                entry.dependencies.insert(old.clone());
+            }
+        }
+    }
+}
+
+/// What `old` at `version` changes, with as few other changes as this search finds. `was` has the
+/// members as they are, `known` those of the manifests as the update leaves them.
 pub(super) fn solve(
     lock: &Lock,
+    was: &Known,
     known: &Known,
     old: &Id,
     version: &str,
     checksum: &str,
     offers: &Offers,
 ) -> Result<LockChange, Stop> {
+    let new = version_of(version).map_err(|why| Stop { why, failed: None })?;
     let mut search = Search {
         lock,
         known,
+        old,
+        apart: range(&new) != range(&old.version),
         cone: known.cone(lock),
         offers,
         entered: 0,
@@ -1066,7 +1105,7 @@ pub(super) fn solve(
             old.label()
         )));
     }
-    let before = check(lock, known).map_err(|why| {
+    let before = check(lock, was).map_err(|why| {
         search.stop(format!(
             "taka does not resolve this lock file as cargo does: {why}"
         ))
@@ -1111,6 +1150,15 @@ pub(super) fn solve(
         if search.cone.contains(&by) {
             let why = format!("which a package {FOREIGN} may not ask of it");
             return Err(search.stop(unmet.1.unmet(&by, &why)));
+        }
+        let stays = search.apart
+            && by.listed()
+            && unmet.1.origin == Origin::CratesIo
+            && now.fits(unmet.1, old)
+            && !after.packages.contains_key(old);
+        if stays {
+            stay(lock, &now, old, &moves, &mut after);
+            continue;
         }
         let locked = now.fitting(unmet.1, after.packages.keys());
         let locked = locked.map_err(|why| search.stop(why))?;
@@ -1566,7 +1614,7 @@ mod tests {
     }
 
     /// `+a 1.0.0 -b 1.0.0 | d 1.0.0>1.1.0 +x 1.0.0 | new e 1.0.0 +d 1.1.0 | gone o 1.0.0`: P's
-    /// lists, each entry, what is removed; empty parts left out.
+    /// lists, each entry, what is removed, `kept`; empty parts left out.
     fn shown(change: &LockChange) -> String {
         let lists = |added: &[String], dropped: &[String]| {
             let added = added.iter().map(|to| format!(" +{to}"));
@@ -1583,23 +1631,28 @@ mod tests {
             id + &lists(&one.added, &one.dropped)
         }));
         parts.extend(change.removed.iter().map(|gone| format!("gone {gone}")));
+        parts.extend(change.kept.then(|| "kept".into()));
         parts.retain(|part| !part.is_empty());
         parts.join(" | ").trim_start().into()
     }
 
     /// `p` from 1.0.0 to the last one listed, when all that is listed is offered, and what was
-    /// asked of `kept_out`, which answers `is wait (cooldown)` to those of `kept`.
+    /// asked of `kept_out`, which answers `is wait (cooldown)` to those of `kept`. The dependencies
+    /// of `app` are those before and after.
     fn solved(
-        (dependencies, lock, lines): (&str, &str, &str),
+        ([before, after], lock, lines): ([&str; 2], &str, &str),
         kept: &[&str],
     ) -> (Result<LockChange, Stop>, Vec<String>) {
         let (lock, lines) = (locked(lock), index(lines));
         let old = lock.entry("p", "1.0.0").unwrap();
         let new = lines.iter().rfind(|(id, _)| id.name == "p").unwrap();
         // The search has to add what it brings in.
-        let mut known = known(&app(dependencies), &lines);
         let asked = |id: &Id| lock.packages.contains_key(id) || *id == new.0;
-        known.packages.retain(|id, _| asked(id));
+        let [was, known] = [before, after].map(|dependencies| {
+            let mut known = known(&app(dependencies), &lines);
+            known.packages.retain(|id, _| asked(id));
+            known
+        });
         let judged = std::cell::RefCell::new(Vec::new());
         let offers = Offers {
             versions: &|name| {
@@ -1624,6 +1677,7 @@ mod tests {
         };
         let found = solve(
             &lock,
+            &was,
             &known,
             &old,
             &new.0.version.to_string(),
@@ -1844,12 +1898,113 @@ mod tests {
                 "*app 0.1.0:h,p\nh 1.0.0:p\np 1.0.0:",
                 "p 1.0.0\np 2.0.0\nh 1.0.0 {\"deps\":[{\"name\":\"p\",\"req\":\"^1\"}]}".into(),
                 &[],
-                Err("p 1.0.0 is the version this update replaces"),
+                Ok("kept"),
             ),
         ];
         for (dependencies, lock, lines, kept, expected) in rows {
-            let (found, _) = solved((dependencies, lock, &lines), kept);
+            let (found, _) = solved(([dependencies; 2], lock, &lines), kept);
             as_expected(found, expected, &lines);
+        }
+    }
+
+    #[test]
+    fn the_old_version_stays_when_something_needs_it() {
+        // `p` goes from 1.0.0 to 2.0.0, and `app` from `p = "1"` to `p = "2"`. Real cargo accepts
+        // the lock file of each `Ok`.
+        let p = ["p = \"1\"", "p = \"2\""];
+        let with = |more: &str| p.map(|p| format!("{p}\n{more}"));
+        let with_f = ["1", "2"].map(|v| format!("p = {{ version = \"{v}\", features = [\"f\"] }}"));
+        let needs =
+            |name: &str, req: &str| format!(r#"{{"deps":[{{"name":"{name}","req":"{req}"}}]}}"#);
+        let ps = "p 1.0.0\np 2.0.0";
+        let (q, r) = (
+            format!("q 1.0.0 {}", needs("p", "^1")),
+            format!("r 1.0.0 {}", needs("p", ">=1, <3")),
+        );
+        let (pinned, e) = (needs("d", "=1.0.0"), needs("d", "=1.1.0"));
+        let rows = [
+            (
+                with("q = \"1\""),
+                "*app 0.1.0:p,q\np 1.0.0:\nq 1.0.0:p",
+                format!("{ps}\n{q}"),
+                Ok("kept"),
+            ),
+            // `r` admits both, and stays too.
+            (
+                with("q = \"1\"\nr = \"1\""),
+                "*app 0.1.0:p,q,r\np 1.0.0:\nq 1.0.0:p\nr 1.0.0:p",
+                format!("{ps}\n{q}\n{r}"),
+                Ok("kept"),
+            ),
+            (
+                with("r = \"1\""),
+                "*app 0.1.0:p,r\np 1.0.0:\nr 1.0.0:p",
+                format!("{ps}\n{r}"),
+                Ok(""),
+            ),
+            (
+                with(""),
+                "*app 0.1.0:p\np 1.0.0:",
+                format!("p 1.0.0\np 2.0.0 {}", needs("p", "^1")),
+                Ok("+p 1.0.0 | kept"),
+            ),
+            // Only `app` asked for what took `o`.
+            (
+                with_f.each_ref().map(|p| format!("{p}\nq = \"1\"")),
+                "*app 0.1.0:p,q\no 1.0.0:\np 1.0.0:o\nq 1.0.0:p",
+                format!(
+                    "p 1.0.0 {}\np 2.0.0 {}\n{q}\no 1.0.0",
+                    r#"{"deps":[{"name":"o","req":"^1","optional":true}],"features":{"f":["dep:o"]}}"#,
+                    r#"{"features":{"f":[]}}"#
+                ),
+                Ok("-o 1.0.0 | p 1.0.0>1.0.0 -o 1.0.0 | gone o 1.0.0 | kept"),
+            ),
+            // No other version of its range enters.
+            (
+                with(""),
+                "*app 0.1.0:p\np 1.0.0:",
+                format!(
+                    "p 1.0.0\np 1.5.0\np 2.0.0 {}\ne 1.0.0 {}",
+                    needs("e", "^1"),
+                    needs("p", "^1.5")
+                ),
+                Err("is in the range of the p 1.0.0 this update replaces"),
+            ),
+            // Nor in its place, for a package it holds.
+            (
+                with("q = \"1\""),
+                "*app 0.1.0:p,q\nd 1.0.0:\np 1.0.0:d\nq 1.0.0:p",
+                format!(
+                    "p 1.0.0 {pinned}\np 1.5.0 {e}\np 2.0.0 {}\n{q}\ne 1.0.0 {e}\nd 1.0.0\nd 1.1.0",
+                    needs("e", "^1")
+                ),
+                Err("d 1.1.0 is not admitted by p 1.0.0"),
+            ),
+            (
+                with_f,
+                "*app 0.1.0:p\np 1.0.0:",
+                "p 1.0.0 {\"features\":{\"f\":[]}}\np 2.0.0".into(),
+                Err("p 2.0.0 has no feature `f`"),
+            ),
+            (
+                with("h = { git = \"https://g.example/h\" }"),
+                "*app 0.1.0:h,p\n+h 1.0.0:p\np 1.0.0:",
+                ps.into(),
+                Err("may need p 1.0.0"),
+            ),
+            (
+                ["p = \"1\""; 2].map(String::from),
+                "*app 0.1.0:p\np 1.0.0:",
+                ps.into(),
+                Err("app 0.1.0 needs p ^1"),
+            ),
+        ];
+        for (row, (dependencies, lock, lines, expected)) in rows.into_iter().enumerate() {
+            let dependencies = dependencies.each_ref().map(String::as_str);
+            let (found, judged) = solved((dependencies, lock, &lines), &[]);
+            as_expected(found, expected, &lines);
+            // It was locked already.
+            assert!(row > 1 || judged.is_empty(), "{judged:?}");
         }
     }
 
@@ -2040,7 +2195,7 @@ mod tests {
         for (dependencies, lock, [old, new], rest, expected) in rows {
             let lines = format!("p 1.0.0 {old}\np 1.1.0 {new}\n{rest}");
             as_expected(
-                solved((dependencies, lock, &lines), &[]).0,
+                solved(([dependencies; 2], lock, &lines), &[]).0,
                 expected,
                 &lines,
             );
@@ -2059,7 +2214,7 @@ mod tests {
                 "p 1.0.0\np 1.1.0 {{\"deps\":[{}]}}{listed}",
                 needs.join(",")
             );
-            let (found, judged) = solved((dependencies, lock, &lines), &[]);
+            let (found, judged) = solved(([dependencies; 2], lock, &lines), &[]);
             assert_eq!(judged.len(), 20);
             match found {
                 Ok(change) => assert_eq!((change.entries.len(), count), (20, 20)),
@@ -2077,7 +2232,7 @@ mod tests {
             fit.join("\n")
         );
         let kept: Vec<_> = fit.iter().map(String::as_str).collect();
-        let (found, judged) = solved((dependencies, lock, &lines), &kept[1..]);
+        let (found, judged) = solved(([dependencies; 2], lock, &lines), &kept[1..]);
         assert_eq!(judged.len(), 20);
         let stop = found.unwrap_err();
         assert!(stop.why.contains("d 1.0.21 is wait"), "{stop:?}");
@@ -2100,7 +2255,7 @@ mod tests {
             kept_out: &|_, _| unreachable!(),
         };
         let known = known(&app(dependencies), &lines);
-        let stop = solve(&lock, &known, &old, "1.1.0", PIN, &offers).unwrap_err();
+        let stop = solve(&lock, &known, &known, &old, "1.1.0", PIN, &offers).unwrap_err();
         assert_eq!(stop.failed.map(|failed| failed.scope).as_deref(), Some("d"));
         assert_eq!(stop.why, "no answer");
     }

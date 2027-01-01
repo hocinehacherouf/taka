@@ -551,7 +551,7 @@ impl Ecosystem for Cargo {
                 })
             },
         };
-        let found = graph::solve(&lock, &known, &old, version, &next.cksum, &offers);
+        let found = graph::solve(&lock, &known, &known, &old, version, &next.cksum, &offers);
         // No command: most would fail, and the others would lock versions nobody judged.
         found.map_err(|stop| (stop.why, stop.failed))
     }
